@@ -257,8 +257,9 @@ pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     if s.len() > MAX_URL_BYTES {
         return Err(format!("URL exceeds maximum length of {MAX_URL_BYTES} bytes"));
     }
-    if s.chars().any(|c| c.is_control()) {
-        return Err("URL contains invalid control characters".to_owned());
+    // Round 3 Finding 5: BiDi overrides/isolates are refused too (address bar / Back-Forward spoofing).
+    if s.chars().any(is_bidi_or_control) {
+        return Err("URL contains invalid control or BiDi characters".to_owned());
     }
     if s.len() >= 6 && s[..6].eq_ignore_ascii_case("cid://") {
         let rest = &s[6..];

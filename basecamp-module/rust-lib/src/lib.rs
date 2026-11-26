@@ -5096,6 +5096,20 @@ mod tests {
         let clean = "Bank fdp.exex Login";
         assert_eq!(clean_display_text(rlo, 200), clean);
         assert_eq!(clean_display_text(&"a".repeat(300), 200).chars().count(), 200);
+        assert!(crate::links::parse_url("lns://site/\u{202E}x").is_err(), "navigation refuses BiDi in URLs");
+        assert!(crate::links::parse_url("lns://site/\u{2066}x\u{2069}").is_err());
+        // Stored canonical URLs match the QML (logic.mjs parseUrl) canonical form, so the
+        // Favorites star and history_remove keep matching (same expectations as the JS side).
+        for (input, want) in [
+            ("lns://Site/About/", "lns://site/About/"),
+            ("lns://site/A%20b", "lns://site/A%20b"),
+            ("lns://site.lez/x", "lns://site/x"),
+            ("lns://site/p?q=1", "lns://site/p"),
+            ("lns://site/a/../b", "lns://site/b"),
+            ("cid://zAbcdef12345678/x/", "cid://zAbcdef12345678/x/"),
+        ] {
+            assert_eq!(sanitize_stored_url(input).as_deref(), Some(want), "canonical of {input}");
+        }
 
         // Every title source
         let html = format!("<html><head><title>{rlo}</title></head><body><p>x</p></body></html>");

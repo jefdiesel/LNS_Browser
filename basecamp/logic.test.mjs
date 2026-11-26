@@ -217,6 +217,7 @@ import {
   seedInlineImagePixels,
   shouldDialStoragePeers,
   STAGED_SAVE_TIMEOUT_MS,
+  STORAGE_PEER_REDIAL_MS,
   storagePeersKey,
 } from "./qml/logic.mjs";
 
@@ -2631,6 +2632,8 @@ test("Round 3 Finding 4: built-in seed peer can be turned off and is not rediale
   assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOn), false, "later navigations reuse the connection");
   assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOff), true);
   assert.equal(shouldDialStoragePeers("http", null, keyOn), false);
+  assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOn, 1000, 1000 + 60000), false, "recent dial reused");
+  assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOn, 1000, 1000 + STORAGE_PEER_REDIAL_MS + 1), true, "old dial refreshed after a few minutes");
 
   const src = round3MainQml();
   assert.ok(!src.includes("peersConnectedForNavSeq"), "the per-navigation redial is gone");
@@ -2651,6 +2654,17 @@ test("Round 3 Finding 5: BiDi/control characters never reach tabs, Favorites, Hi
 
   assert.equal(sanitizeStoredUrl("lns://NamesWallet/About"), "lns://nameswallet/About");
   assert.equal(sanitizeStoredUrl("lns://site/‮exe"), "");
+  assert.equal(parseUrl("lns://site/\u202Ex").ok, false, "navigation refuses BiDi in URLs");
+  assert.equal(parseUrl("lns://site/\u2066x\u2069").ok, false);
+  // Same canonical expectations as the Rust test (Favorites star / history_remove parity)
+  for (const [input, want] of [
+    ["lns://Site/About/", "lns://site/About/"],
+    ["lns://site/A%20b", "lns://site/A%20b"],
+    ["lns://site.lez/x", "lns://site/x"],
+    ["lns://site/p?q=1", "lns://site/p"],
+    ["lns://site/a/../b", "lns://site/b"],
+    ["cid://zAbcdef12345678/x/", "cid://zAbcdef12345678/x/"],
+  ]) assert.equal(sanitizeStoredUrl(input), want, input);
   assert.equal(sanitizeStoredUrl("javascript:alert(1)"), "");
   assert.equal(sanitizeStoredUrl("https://example.com"), "");
   assert.equal(sanitizeStoredUrl("site"), "", "a scheme is required");

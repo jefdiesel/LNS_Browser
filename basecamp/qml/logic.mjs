@@ -62,6 +62,8 @@ export const STORAGE_RETRY_MAX_MS = 30000;
 // Round 3 Finding 7: the core's storage download call may run up to 60 s, so QML must not
 // abort a staged save before that (plus slack), or the `.part` file outlives its owner.
 export const STAGED_SAVE_TIMEOUT_MS = 70000;
+// Round 3 Finding 4: a successful peer dial is reused for this long before it is refreshed.
+export const STORAGE_PEER_REDIAL_MS = 5 * 60 * 1000;
 // Round 3 Finding 7: the core reaps orphaned `.part` staging files older than this.
 export const STALE_PART_MAX_AGE_SECS = 15 * 60;
 
@@ -561,7 +563,9 @@ export function parseUrl(raw) {
   if (s.length > MAX_URL_BYTES || utf8ToBytes(s).length > MAX_URL_BYTES) {
     return { ok: false, error: "URL exceeds maximum length of " + MAX_URL_BYTES + " bytes" };
   }
-  if (CTRL_RE.test(s)) return { ok: false, error: "URL contains invalid control characters" };
+  // Round 3 Finding 5: BiDi overrides/isolates are refused too, so the address bar and Back/Forward
+  // menus can never show a visually reversed URL.
+  if (BIDI_OR_CTRL_RE.test(s)) return { ok: false, error: "URL contains invalid control or BiDi characters" };
 
   if (/^cid:\/\//i.test(s)) {
     const rest = s.slice(6);
@@ -5386,11 +5390,17 @@ export function forgetSiteAfterHistoryRemove(lastVerifiedSites, avatarMap, histo
  * and reused across navigations; only a Storage failure, a settings change, or a Storage restart
  * clears `connectedKey` and forces a new dial.
  */
-export function shouldDialStoragePeers(storageBackend, connectedKey, wantedKey) {
+export function shouldDialStoragePeers(storageBackend, connectedKey, wantedKey, connectedAtMs, nowMs) {
   if (storageBackend !== "basecamp") return false;
   const want = String(wantedKey === undefined || wantedKey === null ? "" : wantedKey);
   const have = connectedKey === undefined || connectedKey === null ? null : String(connectedKey);
-  return have === null || have !== want;
+  if (have === null || have !== want) return true;
+  // A dial older than STORAGE_PEER_REDIAL_MS is refreshed (the link may have dropped on sleep or a
+  // network change); that is still at most one dial per few minutes, never one per navigation.
+  const at = Number(connectedAtMs);
+  const now = Number(nowMs);
+  if (isFinite(at) && at > 0 && isFinite(now) && now - at > STORAGE_PEER_REDIAL_MS) return true;
+  return false;
 }
 
 /** Stable key for a resolved peer set, so a settings change forces a redial. */

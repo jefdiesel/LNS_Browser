@@ -80,6 +80,7 @@ Item {
     // Round 3 Finding 4: peers are dialed once and reused across navigations. The key names the peer
     // set last dialed successfully; null forces a redial (Storage failure, settings change, restart).
     property var storagePeersConnectedKey: null
+    property real storagePeersConnectedAt: 0
     property string peerDialAttemptNav: ""
     property bool useDefaultSeedPeer: true
     // Round 3 Finding 2: while a cached older version is drawn, its navigation may only use
@@ -1600,6 +1601,7 @@ Item {
             lastAttemptedPeerCount = 0
             peerConnectStatus = eff.seedDisabled ? "Built-in seed peer is off; no peers to dial (Storage uses its own peer discovery)." : ""
             storagePeersConnectedKey = effKey
+            storagePeersConnectedAt = Date.now()
             if (onDone) onDone(true, "")
             return
         }
@@ -1644,6 +1646,7 @@ Item {
             var waiters = q.waiters || []
             var connOk = q.errors.length === 0 || q.connected > 0
             storagePeersConnectedKey = connOk ? q.key : null
+            storagePeersConnectedAt = connOk ? Date.now() : 0
             for (var wi = 0; wi < waiters.length; wi++) {
                 waiters[wi](connOk, errMsg)
             }
@@ -1725,7 +1728,7 @@ Item {
 
     function ensurePeersThen(tabId, navSeq, fn) {
         var navKey = tabId + ":" + navSeq
-        if (!Logic.shouldDialStoragePeers(storageBackend, storagePeersConnectedKey, currentStoragePeersKey()) || peerDialAttemptNav === navKey) {
+        if (!Logic.shouldDialStoragePeers(storageBackend, storagePeersConnectedKey, currentStoragePeersKey(), storagePeersConnectedAt, Date.now()) || peerDialAttemptNav === navKey) {
             fn()
             return
         }
