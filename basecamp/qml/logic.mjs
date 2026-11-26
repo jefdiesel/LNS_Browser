@@ -59,6 +59,11 @@ export const STORAGE_ASSET_TIMEOUT_MS = 25000;
 export const STORAGE_MAX_RETRIES = 6;
 export const STORAGE_RETRY_BASE_MS = 2000;
 export const STORAGE_RETRY_MAX_MS = 30000;
+// Round 3 Finding 7: the core's storage download call may run up to 60 s, so QML must not
+// abort a staged save before that (plus slack), or the `.part` file outlives its owner.
+export const STAGED_SAVE_TIMEOUT_MS = 70000;
+// Round 3 Finding 7: the core reaps orphaned `.part` staging files older than this.
+export const STALE_PART_MAX_AGE_SECS = 15 * 60;
 
 export function hasBidiOrControlChars(raw) {
   return BIDI_OR_CTRL_RE.test(String(raw === undefined || raw === null ? "" : raw));
@@ -224,13 +229,17 @@ export function parseStoragePeers(rawText) {
  * When the user's setting is empty (or comments/whitespace only), falls back to
  * `DEFAULT_STORAGE_SEED_PEERS`. Any non-empty user list completely replaces the default.
  */
-export function resolveEffectiveStoragePeers(rawText) {
+export function resolveEffectiveStoragePeers(rawText, useDefaultSeed) {
   const parsed = parseStoragePeers(rawText);
   if (!parsed.ok) {
-    return { ok: false, peers: [], errors: parsed.errors, usingDefault: false };
+    return { ok: false, peers: [], errors: parsed.errors, usingDefault: false, seedDisabled: false };
   }
   if (parsed.peers.length > 0) {
-    return { ok: true, peers: parsed.peers, errors: [], usingDefault: false };
+    return { ok: true, peers: parsed.peers, errors: [], usingDefault: false, seedDisabled: false };
+  }
+  // Round 3 Finding 4: the built-in seed peer can be switched off in Settings (on by default).
+  if (useDefaultSeed === false) {
+    return { ok: true, peers: [], errors: [], usingDefault: false, seedDisabled: true };
   }
   const defParsed = parseStoragePeers(DEFAULT_STORAGE_SEED_PEERS.join("\n"));
   return {
@@ -238,6 +247,7 @@ export function resolveEffectiveStoragePeers(rawText) {
     peers: defParsed.peers,
     errors: defParsed.errors,
     usingDefault: true,
+    seedDisabled: false,
   };
 }
 
@@ -608,7 +618,7 @@ export function isCandidateAvatarDataUrl(raw) {
   return /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(s);
 }
 
-export function extractSiteInfo(record) {
+export function extractSiteInfo(record, requestedName) {
   const texts = (record && record.texts) || {};
   const rawCid =
     typeof texts.cid === "string"
@@ -625,9 +635,16 @@ export function extractSiteInfo(record) {
       ? texts.avatar.trim()
       : (record && typeof record.avatar === "string" ? record.avatar.trim() : "");
   const avatar = isCandidateAvatarDataUrl(rawAvatar) ? rawAvatar : "";
+  // Security (Round 3 Finding 1): the name this record is used for is ALWAYS the name the user
+  // asked for, never the RPC-supplied `record.name`, so a hostile lookup cannot point one
+  // name's "older version" cache (or avatar, or display) at another name.
+  const reqName = normalizeName(requestedName || "");
+  const boundName = (requestedName !== undefined && requestedName !== null)
+    ? (isValidName(reqName) ? reqName : "")
+    : String((record && record.name) || "");
   return {
-    name: (record && record.name) || "",
-    display: texts.display || (record && record.name) || "",
+    name: boundName,
+    display: sanitizeDisplayText(typeof texts.display === "string" ? texts.display : "", 200) || boundName,
     bio: texts.bio || "",
     cid: cid,
     sha256: sha256,
@@ -1157,7 +1174,7 @@ export function sweepExpiredSaves(reg, nowMs, timeoutMs) {
   const expired = [];
   if (!reg || !reg.byId) return expired;
   const now = Number(nowMs || Date.now());
-  const limit = Number(timeoutMs || 30000);
+  const limit = Number(timeoutMs || STAGED_SAVE_TIMEOUT_MS);
   for (const k in reg.byId) {
     if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
     const sv = reg.byId[k];
@@ -3119,6 +3136,9 @@ export function formatStaleVersionBanner(staleInfo, nowMs, useUtc) {
   if (status === "failed") {
     return "Showing the version from " + timeStr + " — this name now points to a newer version that could not be fetched yet.";
   }
+  if (status === "waiting_storage") {
+    return "Showing the version from " + timeStr + " — this name now points to a newer version; it will load once Basecamp's Storage node has started.";
+  }
   return "Showing the version from " + timeStr + " — this name now points to a newer version that is still loading.";
 }
 
@@ -3243,8 +3263,8 @@ export function pushTabHistory(tab, canonical, title, name) {
     if (title || name) {
       meta[idx] = {
         url: canonical,
-        title: String(title || meta[idx].title || ""),
-        name: String(name || meta[idx].name || ""),
+        title: sanitizeDisplayText(title || meta[idx].title || "", 200),
+        name: sanitizeEntryName(name || meta[idx].name || ""),
       };
     }
     return { history: hist, historyIdx: idx, historyMeta: meta };
@@ -3254,8 +3274,8 @@ export function pushTabHistory(tab, canonical, title, name) {
   next.push(canonical);
   nextMeta.push({
     url: canonical,
-    title: String(title || ""),
-    name: String(name || ""),
+    title: sanitizeDisplayText(title || "", 200),
+    name: sanitizeEntryName(name || ""),
   });
   while (next.length > 100) {
     next.shift();
@@ -3281,8 +3301,8 @@ export function updateTabHistoryMeta(tab, title, name) {
   if (idx >= 0 && idx < out.length) {
     out[idx] = {
       url: hist[idx],
-      title: String(title || out[idx].title || ""),
-      name: String(name || out[idx].name || ""),
+      title: sanitizeDisplayText(title || out[idx].title || "", 200),
+      name: sanitizeEntryName(name || out[idx].name || ""),
     };
   }
   return out;
@@ -3299,7 +3319,8 @@ function buildNavDropdownEntry(url, meta, index) {
   const parsed = parseUrl(s);
   const resolvedName = (meta && meta.name) ? String(meta.name) : (parsed.ok && parsed.kind === "lns" ? parsed.name : "");
   const fallbackTitle = resolvedName || (parsed.ok && parsed.kind === "cid" ? shortHash(parsed.cid, 10, 6) : s);
-  const title = (meta && meta.title && String(meta.title).trim()) ? String(meta.title).trim() : fallbackTitle;
+  const cleanMetaTitle = meta && meta.title ? sanitizeDisplayText(meta.title, 200) : "";
+  const title = cleanMetaTitle || sanitizeDisplayText(fallbackTitle, 200);
   return {
     index: index,
     url: s,
@@ -3350,8 +3371,9 @@ export function formatWindowTitle(tab) {
   if (tab.kind === "cid" && tab.host) {
     return shortHash(tab.host, 10, 6) + " — LNS Browser";
   }
-  if (tab.title && String(tab.title).trim()) {
-    return String(tab.title).trim() + " — LNS Browser";
+  const cleanTitle = sanitizeDisplayText(tab.title || "", 200);
+  if (cleanTitle) {
+    return cleanTitle + " — LNS Browser";
   }
   return "LNS Browser";
 }
@@ -3361,8 +3383,9 @@ export function formatTabTitle(tab) {
   if (tab.host) {
     return tab.kind === "cid" ? shortHash(tab.host, 8, 4) : tab.host;
   }
-  if (tab.title && String(tab.title).trim()) {
-    return String(tab.title).trim();
+  const cleanTitle = sanitizeDisplayText(tab.title || "", 200);
+  if (cleanTitle) {
+    return cleanTitle;
   }
   return "New Tab";
 }
@@ -3398,7 +3421,7 @@ export function isBookmarked(bookmarks, url) {
 
 export function toggleBookmark(bookmarks, entry) {
   const list = toArray(bookmarks).slice();
-  const url = String((entry && entry.url) || "").trim();
+  const url = sanitizeStoredUrl((entry && entry.url) || "");
   if (!url) return { bookmarks: list, bookmarked: false };
   for (let i = 0; i < list.length; i++) {
     if (list[i] && list[i].url === url) {
@@ -3408,8 +3431,8 @@ export function toggleBookmark(bookmarks, entry) {
   }
   list.unshift({
     url: url,
-    title: String((entry && entry.title) || url).slice(0, 200),
-    name: String((entry && entry.name) || ""),
+    title: sanitizeDisplayText((entry && entry.title) || "", 200) || url,
+    name: sanitizeEntryName((entry && entry.name) || ""),
     added_at: Number((entry && (entry.added_at || entry.addedAt)) || Math.floor(Date.now() / 1000)),
   });
   return { bookmarks: list.slice(0, 500), bookmarked: true };
@@ -3649,8 +3672,8 @@ export function groupHistoryByDay(historyList, nowMs, useUtc) {
     const rawTs = it.visited_at !== undefined ? it.visited_at : it.visitedAt;
     const ms = normalizeTimestampMs(rawTs);
     const enriched = Object.assign({}, it, {
-      title: String(it.title || it.name || it.url),
-      name: String(it.name || siteNameForUrl(it.url, "")),
+      title: sanitizeDisplayText(it.title || it.name || it.url, 200) || sanitizeDisplayText(it.url, MAX_URL_BYTES),
+      name: sanitizeEntryName(it.name || siteNameForUrl(it.url, "")),
       visited_at: ms > 0 ? Math.floor(ms / 1000) : 0,
       timeLabel: formatHistoryTime(ms, useUtc),
       _tsMs: ms,
@@ -3714,13 +3737,13 @@ export function groupHistoryByDay(historyList, nowMs, useUtc) {
 
 export function recordHistoryEntry(historyList, entry, maxEntries) {
   const limit = maxEntries || 200;
-  const url = String((entry && entry.url) || "").trim();
+  const url = sanitizeStoredUrl((entry && entry.url) || "");
   if (!url) return toArray(historyList);
   const existing = toArray(historyList);
   const out = [{
     url: url,
-    title: String((entry && entry.title) || url).slice(0, 200),
-    name: String((entry && entry.name) || ""),
+    title: sanitizeDisplayText((entry && entry.title) || "", 200) || url,
+    name: sanitizeEntryName((entry && entry.name) || ""),
     visited_at: Number((entry && (entry.visited_at || entry.visitedAt)) || Math.floor(Date.now() / 1000)),
   }];
   for (let i = 0; i < existing.length && out.length < limit; i++) {
@@ -5225,4 +5248,223 @@ export function buildFallbackStaticTree(rawHtml, siteBase, currentPath, colorSch
       runs: [],
     },
   };
+}
+
+// ── Round 3 security fixes (RECHECK3 section 2) ─────────────────────────
+
+/**
+ * Round 3 Finding 5: text shown in chrome (tab labels, window title, Favorites, History,
+ * Back/Forward menus) never carries BiDi overrides, isolates, zero-width marks, or controls.
+ * Whitespace runs collapse to one space; the result is trimmed and capped at `maxLen` chars.
+ */
+export function sanitizeDisplayText(raw, maxLen) {
+  const limit = Number(maxLen) > 0 ? Math.floor(Number(maxLen)) : 200;
+  const s = String(raw === undefined || raw === null ? "" : raw)
+    .replace(BIDI_OR_CTRL_GLOBAL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s.length > limit ? s.slice(0, limit).trim() : s;
+}
+
+/** Round 3 Finding 5: entry `name` fields are LNS names or empty. */
+export function sanitizeEntryName(raw) {
+  const n = normalizeName(sanitizeDisplayText(raw || "", 128));
+  return isValidName(n) ? n : "";
+}
+
+/**
+ * Round 3 Finding 5: only a well-formed `lns://` or `cid://` URL (no BiDi/control chars) may be
+ * stored in Favorites or History. Returns the canonical form, or "" when invalid.
+ */
+export function sanitizeStoredUrl(raw) {
+  const s = String(raw === undefined || raw === null ? "" : raw).trim();
+  if (!s || hasBidiOrControlChars(s)) return "";
+  if (!/^(?:lns|cid):\/\//i.test(s)) return "";
+  const parsed = parseUrl(s);
+  if (!parsed.ok) return "";
+  return parsed.canonical;
+}
+
+function sanitizeStoredEntry(item, tsField) {
+  if (!item || typeof item !== "object") return null;
+  const url = sanitizeStoredUrl(item.url);
+  if (!url) return null;
+  const rawTs = Number(item[tsField] !== undefined ? item[tsField] : item[tsField === "added_at" ? "addedAt" : "visitedAt"]);
+  const out = {
+    url: url,
+    title: sanitizeDisplayText(item.title || "", 200) || url,
+    name: sanitizeEntryName(item.name || ""),
+  };
+  out[tsField] = isFinite(rawTs) && rawTs > 0 ? Math.floor(rawTs) : 0;
+  return out;
+}
+
+/** Round 3 Finding 5: re-validate Favorites loaded from disk (drops bad URLs, strips BiDi). */
+export function sanitizeBookmarkList(list) {
+  const arr = toArray(list);
+  const out = [];
+  const seen = createSafeMap();
+  for (let i = 0; i < arr.length && out.length < 500; i++) {
+    const e = sanitizeStoredEntry(arr[i], "added_at");
+    if (!e || safeMapGet(seen, e.url)) continue;
+    safeMapSet(seen, e.url, true);
+    out.push(e);
+  }
+  return out;
+}
+
+/** Round 3 Finding 5: re-validate History loaded from disk (drops bad URLs, strips BiDi). */
+export function sanitizeHistoryList(list) {
+  const arr = toArray(list);
+  const out = [];
+  const seen = createSafeMap();
+  for (let i = 0; i < arr.length && out.length < 500; i++) {
+    const e = sanitizeStoredEntry(arr[i], "visited_at");
+    if (!e || safeMapGet(seen, e.url)) continue;
+    safeMapSet(seen, e.url, true);
+    out.push(e);
+  }
+  return out;
+}
+
+/** Names that are Favorites (their avatars survive "Clear history"). */
+export function favoriteNameSet(bookmarks) {
+  const set = createSafeMap();
+  const list = toArray(bookmarks);
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (!b) continue;
+    const n = siteNameForUrl(b.url, b.name || "");
+    if (n && isValidName(n)) safeMapSet(set, n, true);
+  }
+  return set;
+}
+
+/**
+ * Round 3 Finding 3: what "Clear history" leaves in memory. Every last-verified site record is
+ * dropped (the stale-version lookup must stop working at once), and only Favorites keep avatars.
+ */
+export function clearHistoryMemoryState(avatarMap, bookmarks) {
+  const favs = favoriteNameSet(bookmarks);
+  const keptAvatars = createSafeMap();
+  if (avatarMap && typeof avatarMap === "object") {
+    for (const k in avatarMap) {
+      if (!Object.prototype.hasOwnProperty.call(avatarMap, k)) continue;
+      if (safeMapGet(favs, k) && typeof avatarMap[k] === "string" && avatarMap[k].indexOf("file://") === 0) {
+        safeMapSet(keptAvatars, k, avatarMap[k]);
+      }
+    }
+  }
+  return { lastVerifiedSites: createSafeMap(), avatarMap: keptAvatars };
+}
+
+/**
+ * Round 3 Finding 3: after one History entry is removed, forget that site's last-verified record
+ * (and its avatar unless it is a Favorite) once no History entry for that name remains.
+ * Returns { name, forget, lastVerifiedSites, avatarMap } — `name` is "" when nothing applies.
+ */
+export function forgetSiteAfterHistoryRemove(lastVerifiedSites, avatarMap, historyAfter, bookmarks, removedUrl) {
+  const name = siteNameForUrl(removedUrl, "");
+  const sites = Object.assign(createSafeMap(), lastVerifiedSites || {});
+  const avatars = Object.assign(createSafeMap(), avatarMap || {});
+  if (!name || !isValidName(name)) {
+    return { name: "", forget: false, lastVerifiedSites: sites, avatarMap: avatars };
+  }
+  const hist = toArray(historyAfter);
+  for (let i = 0; i < hist.length; i++) {
+    if (hist[i] && siteNameForUrl(hist[i].url, "") === name) {
+      return { name: name, forget: false, lastVerifiedSites: sites, avatarMap: avatars };
+    }
+  }
+  delete sites[name];
+  if (!safeMapGet(favoriteNameSet(bookmarks), name)) delete avatars[name];
+  return { name: name, forget: true, lastVerifiedSites: sites, avatarMap: avatars };
+}
+
+/**
+ * Round 3 Finding 4: whether a navigation must (re)dial the Storage peers. Peers are dialed once
+ * and reused across navigations; only a Storage failure, a settings change, or a Storage restart
+ * clears `connectedKey` and forces a new dial.
+ */
+export function shouldDialStoragePeers(storageBackend, connectedKey, wantedKey) {
+  if (storageBackend !== "basecamp") return false;
+  const want = String(wantedKey === undefined || wantedKey === null ? "" : wantedKey);
+  const have = connectedKey === undefined || connectedKey === null ? null : String(connectedKey);
+  return have === null || have !== want;
+}
+
+/** Stable key for a resolved peer set, so a settings change forces a redial. */
+export function storagePeersKey(eff) {
+  if (!eff || !eff.ok) return "";
+  const lines = [];
+  const peers = toArray(eff.peers);
+  for (let i = 0; i < peers.length; i++) lines.push(String(peers[i].line || ""));
+  return (eff.seedDisabled ? "noseed|" : (eff.usingDefault ? "seed|" : "custom|")) + lines.join("\n");
+}
+
+/**
+ * Round 3 Finding 2: while a cached older version is drawn, it may only use sub-assets that are
+ * already cached and verified locally; any network fetch for that navigation is refused unless it
+ * belongs to the background fetch of the NEW version (`dl.bgUpdate`).
+ */
+export function isNetworkFetchBlockedForStale(cacheOnlyNav, dl) {
+  if (!cacheOnlyNav || !dl) return false;
+  if (dl.bgUpdate) return false;
+  return cacheOnlyNav.tabId === dl.tabId && cacheOnlyNav.navSeq === dl.navSeq;
+}
+
+/**
+ * Round 3 Findings 2 & 6: start a fresh navigation sequence for a tab that keeps its URL — used when
+ * the verified new version replaces the cached older one, and when the tab switches to the Home or
+ * History page. Everything keyed to the old sequence (late renders, in-flight downloads, CSS waits,
+ * images, fonts) is then dropped, so nothing from the old version can draw into the new page.
+ */
+export function advanceTabNavSeq(tab, extraPatch) {
+  if (!tab) return tab;
+  return Object.assign({}, tab, extraPatch || {}, {
+    navSeq: Number(tab.navSeq || 0) + 1,
+    stylesheetsMap: createSafeMap(),
+    imageDataMap: createSafeMap(),
+    fontUrlMap: createSafeMap(),
+    assetBudget: createPageAssetBudget(0, 0),
+  });
+}
+
+/**
+ * Round 3 Findings 2 & 6: a rendered page may attach to a tab only when the tab is still on the same
+ * navigation, is a real site tab (not Home/History), and a cached older version never replaces a
+ * verified current version drawn under the same sequence.
+ */
+export function canAttachPageToTab(tab, navSeq, meta) {
+  if (!tab || tab.navSeq !== navSeq) return false;
+  if (tab.kind === "internal" || tab.internalPage) return false;
+  if (!tab.url) return false;
+  const incomingStale = Boolean(meta && meta.staleVersion);
+  if (incomingStale && tab.staticDoc && tab.verified && !tab.staleVersion) return false;
+  return true;
+}
+
+/**
+ * Round 3 Finding 7: a background update that hits a same-CID conflict must keep the cached older
+ * version on screen (retryable failure), never wipe it with an error page.
+ */
+export function conflictActionForDownload(dl) {
+  if (!dl) return "error";
+  if (dl.purpose === "asset") return "fail_asset";
+  if (dl.purpose === "asset_dir") return "fail_dir";
+  if (dl.bgUpdate) return "bg_retry";
+  return "error";
+}
+
+/**
+ * Recheck-1 New #4 (finished in Round 3): seed the page image budget with the pixels the core
+ * already spent on inline `data:` images, so inline + Storage images share one 64 MP cap.
+ */
+export function seedInlineImagePixels(budget, doc) {
+  if (!budget || !doc) return budget;
+  const px = Number(doc.inline_image_pixels || 0);
+  if (!isFinite(px) || px <= 0) return budget;
+  const capped = Math.min(Math.floor(px), MAX_PAGE_IMAGE_PIXELS);
+  if ((budget.imagePixels || 0) < capped) budget.imagePixels = capped;
+  return budget;
 }

@@ -128,6 +128,38 @@ pub fn is_bidi_or_control(c: char) -> bool {
         )
 }
 
+/// Security (Round 3 Finding 5): text shown in browser chrome (page `<title>`, folder titles,
+/// Favorites, History, tab labels) never carries BiDi overrides/isolates, zero-width marks, or
+/// control characters. Whitespace runs collapse to one space; the result is trimmed and capped.
+pub fn clean_display_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
+    let mut pending_space = false;
+    let mut count = 0usize;
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            pending_space = count > 0;
+            continue;
+        }
+        if is_bidi_or_control(c) {
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out.trim_end().to_owned()
+}
+
 pub fn is_valid_segment_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
         return false;
@@ -342,12 +374,7 @@ pub fn parse_links_list(text: &str) -> Result<LinksList, String> {
                 index_name = val.to_owned();
                 has_index_directive = true;
             } else if rest.starts_with("title ") || rest.starts_with("title\t") {
-                let val: String = rest[5..]
-                    .replace('\t', " ")
-                    .trim()
-                    .chars()
-                    .take(200)
-                    .collect();
+                let val = clean_display_text(&rest[5..], 200);
                 if !val.is_empty() {
                     title = Some(val);
                 }

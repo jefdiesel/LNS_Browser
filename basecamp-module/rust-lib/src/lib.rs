@@ -12,7 +12,7 @@ mod sanitize;
 mod static_render;
 mod storage;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -28,7 +28,7 @@ use crate::cache::{
     MAX_CONCURRENT_PREFETCH, MAX_PAGE_IMAGE_PIXELS,
 };
 use crate::links::{
-    is_bidi_or_control, is_binary_download_path, is_links_list_text, is_valid_sha256,
+    clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text, is_valid_sha256,
     parse_links_list, resolve_links_tree, CachedLinksList, EntryKind, LinksEntry, LinksList,
     ResolveOutcome,
 };
@@ -250,6 +250,8 @@ struct PendingSave {
 struct LnsBrowser {
     storage_api: String,
     storage_peers: Vec<String>,
+    /// Round 3 Finding 4: whether the built-in seed peer is used when no peers are configured.
+    use_default_seed_peer: bool,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
@@ -316,6 +318,7 @@ impl Default for LnsBrowser {
         let mut me = Self {
             storage_api: DEFAULT_STORAGE_API.to_owned(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path,
             folder_cache: HashMap::new(),
             disk_cache,
@@ -620,11 +623,133 @@ const STORAGE_CONNECT_TIMEOUT_SECS: u64 = 15;
 const STORAGE_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const STORAGE_UPLOAD_TIMEOUT_SECS: u64 = 30;
 
-fn effective_storage_peers(configured: &[String]) -> (Vec<String>, bool) {
-    if configured.is_empty() {
+/// Round 3 Finding 4: the built-in seed peer is used only when the user has no peers of their
+/// own AND has not switched it off in Settings (`use_default_seed_peer`, on by default).
+fn effective_storage_peers(configured: &[String], use_default_seed_peer: bool) -> (Vec<String>, bool) {
+    if !configured.is_empty() {
+        (configured.to_vec(), false)
+    } else if use_default_seed_peer {
         (vec![DEFAULT_STORAGE_SEED_PEER.to_owned()], true)
     } else {
-        (configured.to_vec(), false)
+        (Vec::new(), false)
+    }
+}
+
+/// Short Settings text: what using the built-in seed peer means for privacy.
+const DEFAULT_SEED_PEER_PRIVACY_NOTE: &str = "While the built-in seed peer is in use, that node sees your IP address and which files you fetch from Logos Storage. Turn it off in Settings to use only your own peers or Storage's own peer discovery.";
+
+/// Security (Round 3 Finding 3): every `~/.config/lns-browser/*.json` file is written atomically
+/// (private temp file in the same directory + rename) with owner-only `0600` permissions, and a
+/// symlinked or non-regular target is refused.
+fn write_private_file_atomic(dir: &Path, filename: &str, body: &[u8]) -> Result<(), String> {
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if filename.is_empty() || filename.contains(['/', '\\']) || filename.starts_with('.') {
+        return Err(format!("invalid state file name `{filename}`"));
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create config dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_dir() && meta.permissions().mode() & 0o077 != 0 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let target = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("refusing to write {filename}: target is a symlink or not a regular file"));
+        }
+    }
+    let n = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{filename}.tmp-{}-{n}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("cannot create temp file for {filename}: {e}"))?;
+    let write_res = file.write_all(body).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {filename}: {e}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot replace {filename}: {e}"));
+    }
+    Ok(())
+}
+
+/// Security (Round 3 Finding 5): Favorites and History may only hold a well-formed `lns://` or
+/// `cid://` URL without BiDi/control characters; the canonical form is stored.
+fn sanitize_stored_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 1024 || s.chars().any(is_bidi_or_control) {
+        return None;
+    }
+    let scheme = s.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("lns://") && !scheme.eq_ignore_ascii_case("cid://") {
+        return None;
+    }
+    crate::links::parse_url(s).ok().map(|p| p.canonical)
+}
+
+/// Security (Round 3 Finding 5): one cleaned Favorites/History entry, or None if its URL is bad.
+fn sanitize_stored_entry(item: &Value, ts_key: &str, alt_ts_key: &str) -> Option<Value> {
+    let url = sanitize_stored_url(item.get("url")?.as_str()?)?;
+    let title = clean_display_text(item["title"].as_str().unwrap_or(""), 200);
+    let name_raw = clean_display_text(item["name"].as_str().unwrap_or(""), 128).to_ascii_lowercase();
+    let name = if is_valid_lns_name(&name_raw) { name_raw } else { String::new() };
+    let ts = item[ts_key]
+        .as_u64()
+        .or_else(|| item[alt_ts_key].as_u64())
+        .unwrap_or(0);
+    let mut map = serde_json::Map::new();
+    map.insert("url".to_owned(), Value::String(url));
+    map.insert("title".to_owned(), Value::String(title));
+    map.insert("name".to_owned(), Value::String(name));
+    map.insert(ts_key.to_owned(), Value::from(ts));
+    Some(Value::Object(map))
+}
+
+/// Cleans a whole list (disk or caller supplied): bad entries dropped, duplicates removed.
+fn sanitize_stored_list(items: &[Value], ts_key: &str, alt_ts_key: &str, max: usize) -> Vec<Value> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= max {
+            break;
+        }
+        let Some(clean) = sanitize_stored_entry(item, ts_key, alt_ts_key) else {
+            continue;
+        };
+        let url = clean["url"].as_str().unwrap_or("").to_owned();
+        if seen.insert(url) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// The LNS name an `lns://` URL points at (None for `cid://` or invalid URLs).
+fn lns_name_of_url(url: &str) -> Option<String> {
+    let parsed = crate::links::parse_url(url).ok()?;
+    if parsed.kind == crate::links::UrlKind::Lns {
+        Some(parsed.host)
+    } else {
+        None
     }
 }
 
@@ -899,21 +1024,27 @@ impl LnsBrowser {
                 self.storage_peers = clean;
             }
         }
+        if let Some(use_seed) = val["use_default_seed_peer"].as_bool() {
+            self.use_default_seed_peer = use_seed;
+        }
     }
 
     fn save_config_to_disk(&self) -> Result<(), String> {
         let Some(ref path) = self.config_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
-        }
         let body = serde_json::to_string_pretty(&json!({
             "storage_api": self.storage_api,
             "storage_peers": self.storage_peers,
+            "use_default_seed_peer": self.use_default_seed_peer,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
-        fs::write(path, body + "\n").map_err(|e| format!("cannot write config: {e}"))
+        let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
+        let fname = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .ok_or_else(|| "config path has no file name".to_owned())?;
+        write_private_file_atomic(dir, fname, (body + "\n").as_bytes())
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
@@ -930,11 +1061,64 @@ impl LnsBrowser {
         let Some(dir) = self.config_dir() else {
             return Ok(());
         };
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create config dir: {e}"))?;
         let body = serde_json::to_string_pretty(value)
             .map_err(|e| format!("cannot serialize {filename}: {e}"))?;
-        fs::write(dir.join(filename), body + "\n")
-            .map_err(|e| format!("cannot write {filename}: {e}"))
+        write_private_file_atomic(&dir, filename, (body + "\n").as_bytes())
+    }
+
+    /// Favorites' LNS names (from `bookmarks.json`); their avatars survive "Clear history".
+    fn favorite_names(&self) -> HashSet<String> {
+        let items = self
+            .read_persisted_json("bookmarks.json")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut names = HashSet::new();
+        for item in sanitize_stored_list(&items, "added_at", "addedAt", 500) {
+            if let Some(n) = item["url"].as_str().and_then(lns_name_of_url) {
+                names.insert(n);
+            }
+        }
+        names
+    }
+
+    /// Security (Round 3 Finding 3): what "Clear history" (`only_name = None`) or removing the last
+    /// History entry of one name (`only_name = Some(name)`) forgets besides `history.json`:
+    /// the `last_verified_sites` record(s) and the avatar(s) of names that are not Favorites.
+    /// A full clear also deletes every cached site blob except the Favorites' avatar files and
+    /// empties the in-memory folder-list cache. Returns how many cached files were deleted.
+    fn purge_history_derived_state(&mut self, only_name: Option<&str>) -> usize {
+        let favorites = self.favorite_names();
+        let mut keep_avatar_shas: HashSet<String> = HashSet::new();
+        if let Some(mut state) = self.read_persisted_json("state.json") {
+            if let Some(obj) = state.as_object_mut() {
+                match only_name {
+                    None => {
+                        obj.insert("last_verified_sites".to_owned(), Value::Object(serde_json::Map::new()));
+                    }
+                    Some(name) => {
+                        if let Some(map) = obj.get_mut("last_verified_sites").and_then(Value::as_object_mut) {
+                            map.remove(name);
+                        }
+                    }
+                }
+                if let Some(av) = obj.get_mut("avatars").and_then(Value::as_object_mut) {
+                    av.retain(|k, _| {
+                        favorites.contains(k) || only_name.is_some_and(|n| n != k.as_str())
+                    });
+                    for v in av.values() {
+                        if let Some(sha) = v.as_str().filter(|s| is_valid_sha256(s)) {
+                            keep_avatar_shas.insert(sha.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            let _ = self.write_persisted_json("state.json", &state);
+        }
+        if only_name.is_some() {
+            return 0;
+        }
+        self.folder_cache.clear();
+        self.disk_cache.purge_all_except(&keep_avatar_shas)
     }
 
     fn cache_verified_font_bytes(
@@ -1980,8 +2164,17 @@ impl LnsBrowserCoreModule for LnsBrowser {
         } else {
             render_static_html(&html, &sheets, &opts)
         };
-        self.materialize_inline_assets(&mut doc);
-        ok(doc.to_json())
+        let inline_budget = self.materialize_inline_assets(&mut doc);
+        let mut out = doc.to_json();
+        // Recheck-1 New #4 (finished in Round 3): tell QML how many image pixels the inline
+        // `data:` images already used, so Storage-fetched images share ONE 64 MP page budget.
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "inline_image_pixels".to_owned(),
+                Value::from(inline_budget.image_pixels_used),
+            );
+        }
+        ok(out)
     }
 
     fn fetch_static_site(
@@ -2325,10 +2518,17 @@ impl LnsBrowserCoreModule for LnsBrowser {
             .disk_cache
             .set_dir_confined(&dir_path, &self.allowed_cache_roots)
         {
-            Ok(canon) => ok(json!({
-                "cache_dir": canon.to_string_lossy(),
-                "max_bytes": self.disk_cache.max_bytes(),
-            })),
+            Ok(canon) => {
+                // Round 3 Finding 7: reap `.part` staging files a previous session left behind.
+                let reaped = self
+                    .disk_cache
+                    .reap_stale_partials(std::time::SystemTime::now(), crate::cache::STALE_PART_MAX_AGE);
+                ok(json!({
+                    "cache_dir": canon.to_string_lossy(),
+                    "max_bytes": self.disk_cache.max_bytes(),
+                    "reaped_partials": reaped,
+                }))
+            }
             Err(e) => err(e),
         }
     }
@@ -2745,7 +2945,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn storage_status(&mut self) -> String {
-        let (eff_peers, using_default) = effective_storage_peers(&self.storage_peers);
+        let (eff_peers, using_default) =
+            effective_storage_peers(&self.storage_peers, self.use_default_seed_peer);
         if self.storage_api.trim().is_empty() {
             return ok(json!({
                 "online": false,
@@ -2790,7 +2991,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let downloads_dir = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join("Downloads").to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (eff_peers, using_default) = effective_storage_peers(&self.storage_peers);
+        let (eff_peers, using_default) =
+            effective_storage_peers(&self.storage_peers, self.use_default_seed_peer);
         ok(json!({
             "storage_api": self.storage_api,
             "storage_peers": self.storage_peers,
@@ -2798,6 +3000,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "default_storage_peers": [DEFAULT_STORAGE_SEED_PEER],
             "effective_storage_peers": eff_peers,
             "using_default_storage_peers": using_default,
+            "use_default_seed_peer": self.use_default_seed_peer,
+            "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
         }))
     }
@@ -2844,6 +3048,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         if let Some(peers) = next_storage_peers {
             self.storage_peers = peers;
         }
+        if let Some(use_seed) = parsed["use_default_seed_peer"].as_bool() {
+            self.use_default_seed_peer = use_seed;
+        }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
         }
@@ -2868,11 +3075,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn bookmarks_get(&mut self) -> String {
+        // Security (Round 3 Finding 5): re-validate what is on disk before handing it to QML.
         let items = self
             .read_persisted_json("bookmarks.json")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        ok(Value::Array(items))
+        ok(Value::Array(sanitize_stored_list(&items, "added_at", "addedAt", 500)))
     }
 
     fn bookmarks_set(&mut self, bookmarks_json: String) -> String {
@@ -2882,38 +3090,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let Some(arr) = parsed.as_array() else {
             return err("bookmarks_json must be a JSON array");
         };
-        let mut clean = Vec::with_capacity(arr.len().min(500));
-        for item in arr.iter().take(500) {
-            let Some(url) = item["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if url.len() > 1024 || url.chars().any(|c| c.is_control()) {
-                continue;
-            }
-            let title: String = item["title"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect();
-            let name: String = item["name"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(128)
-                .collect();
-            let added_at = item["added_at"].as_u64().or_else(|| item["addedAt"].as_u64()).unwrap_or(0);
-            clean.push(json!({
-                "url": url,
-                "title": title,
-                "name": name,
-                "added_at": added_at,
-            }));
-        }
+        // Security (Round 3 Finding 5): only valid lns:// / cid:// URLs; BiDi/control stripped.
+        let clean = sanitize_stored_list(arr, "added_at", "addedAt", 500);
         let val = Value::Array(clean);
         if let Err(e) = self.write_persisted_json("bookmarks.json", &val) {
             return err(e);
@@ -2926,61 +3104,38 @@ impl LnsBrowserCoreModule for LnsBrowser {
             .read_persisted_json("history.json")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        ok(Value::Array(items))
+        ok(Value::Array(sanitize_stored_list(&items, "visited_at", "visitedAt", 500)))
     }
 
     fn history_add(&mut self, entry_json: String) -> String {
-        let Ok(item) = serde_json::from_str::<Value>(&entry_json) else {
+        let Ok(mut item) = serde_json::from_str::<Value>(&entry_json) else {
             return err("entry_json must be valid JSON");
         };
-        let Some(url) = item["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        if item["url"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
             return err("history entry requires non-empty `url`");
-        };
-        if url.len() > 1024 || url.chars().any(|c| c.is_control()) {
-            return err("invalid history url");
         }
-        let title: String = item["title"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect();
-        let name: String = item["name"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(128)
-            .collect();
-        let visited_at = item["visited_at"]
-            .as_u64()
-            .or_else(|| item["visitedAt"].as_u64())
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            });
+        if item["visited_at"].as_u64().or_else(|| item["visitedAt"].as_u64()).is_none() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            item["visited_at"] = Value::from(now);
+        }
+        // Security (Round 3 Finding 5): validate the URL and strip BiDi/control from title/name.
+        let Some(clean) = sanitize_stored_entry(&item, "visited_at", "visitedAt") else {
+            return err("invalid history url (expected lns://… or cid://…)");
+        };
+        let url = clean["url"].as_str().unwrap_or("").to_owned();
 
-        let mut existing = self
+        let existing = self
             .read_persisted_json("history.json")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        existing.retain(|e| e["url"].as_str() != Some(url));
-        existing.insert(
-            0,
-            json!({
-                "url": url,
-                "title": title,
-                "name": name,
-                "visited_at": visited_at,
-            }),
-        );
-        existing.truncate(500);
-        let val = Value::Array(existing);
+        let mut list = sanitize_stored_list(&existing, "visited_at", "visitedAt", 500);
+        list.retain(|e| e["url"].as_str() != Some(url.as_str()));
+        list.insert(0, clean);
+        list.truncate(500);
+        let val = Value::Array(list);
         if let Err(e) = self.write_persisted_json("history.json", &val) {
             return err(e);
         }
@@ -2988,18 +3143,30 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn history_remove(&mut self, url: String) -> String {
-        let clean_url = url.trim();
-        if clean_url.is_empty() {
+        let raw_url = url.trim();
+        if raw_url.is_empty() {
             return err("history_remove requires non-empty `url`");
         }
-        let mut existing = self
+        let clean_url = sanitize_stored_url(raw_url).unwrap_or_else(|| raw_url.to_owned());
+        let existing = self
             .read_persisted_json("history.json")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        existing.retain(|e| e["url"].as_str() != Some(clean_url));
-        let val = Value::Array(existing);
+        let mut list = sanitize_stored_list(&existing, "visited_at", "visitedAt", 500);
+        list.retain(|e| e["url"].as_str() != Some(clean_url.as_str()));
+        let val = Value::Array(list);
         if let Err(e) = self.write_persisted_json("history.json", &val) {
             return err(e);
+        }
+        // Round 3 Finding 3: once no History entry for this name is left, forget its
+        // last-verified record and (unless it is a Favorite) its avatar.
+        if let Some(name) = lns_name_of_url(&clean_url) {
+            let still_listed = val
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|e| e["url"].as_str().and_then(lns_name_of_url).as_deref() == Some(name.as_str())));
+            if !still_listed {
+                let _ = self.purge_history_derived_state(Some(&name));
+            }
         }
         ok(val)
     }
@@ -3009,6 +3176,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         if let Err(e) = self.write_persisted_json("history.json", &empty) {
             return err(e);
         }
+        // Round 3 Finding 3: also forget every last-verified site, non-Favorite avatars, and the
+        // cached site files (Favorites' avatar images are kept).
+        let _ = self.purge_history_derived_state(None);
         ok(empty)
     }
 
@@ -3809,6 +3979,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -3882,6 +4053,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -3955,6 +4127,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(plugin_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4105,6 +4278,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: "http://127.0.0.1:9".to_owned(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4217,6 +4391,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4265,6 +4440,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4313,6 +4489,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4412,6 +4589,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4491,6 +4669,7 @@ mod tests {
                 let mut m2 = LnsBrowser {
                     storage_api: String::new(),
                     storage_peers: Vec::new(),
+            use_default_seed_peer: true,
                     config_path: Some(base2.join("config.json")),
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
@@ -4555,6 +4734,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4659,6 +4839,7 @@ mod tests {
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
+            use_default_seed_peer: true,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4742,6 +4923,294 @@ mod tests {
         assert_eq!(st["value"]["last_verified_sites"]["nameswallet"]["verified_at"], 1700001234);
         assert!(st["value"]["last_verified_sites"].get("unpinned").is_none());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn round3_test_browser(tag: &str) -> (LnsBrowser, PathBuf) {
+        let unique = format!(
+            "lns-round3-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let cache_dir = base.join("lns_browser").join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            use_default_seed_peer: true,
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
+            allowed_cache_roots: vec![base.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+        (m, base)
+    }
+
+    fn round3_png(w: u8) -> String {
+        let png = [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, w, 0x00, 0x00, 0x00, 0x10,
+        ];
+        format!("data:image/png;base64,{}", base64_encode(&png))
+    }
+
+    #[test]
+    fn round3_finding3_clear_history_purges_verified_sites_avatars_blobs_and_writes_0600_atomically() {
+        let (mut m, base) = round3_test_browser("f3");
+        let cid = "z4W2jVerifiedRoot0000000000000000000000000000000";
+
+        // Favorite with an avatar, plus a visited non-favorite site with an avatar
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.bookmarks_set(
+                json!([{ "url": "lns://nameswallet", "title": "NW", "name": "nameswallet" }]).to_string()
+            ))
+            .unwrap()["success"],
+            true
+        );
+        let fav_av: Value = serde_json::from_str(&m.cache_avatar_data_url("nameswallet".to_owned(), round3_png(0x10))).unwrap();
+        let other_av: Value = serde_json::from_str(&m.cache_avatar_data_url("visited".to_owned(), round3_png(0x11))).unwrap();
+        assert_eq!(fav_av["success"], true);
+        assert_eq!(other_av["success"], true);
+        for name in ["nameswallet", "visited"] {
+            let _ = m.browser_state_set(
+                json!({ "record_verified_site": { "name": name, "root_cid": cid, "root_sha256": "c".repeat(64), "mode": "single", "verified_at": 1700000000 } })
+                    .to_string(),
+            );
+        }
+        // A cached site blob
+        let blob = b"<!doctype html><p>visited site page</p>".to_vec();
+        let blob_sha = sha256_hex(&blob);
+        m.disk_cache.put_verified(&blob, &blob_sha, AssetKind::Blob, None).unwrap();
+        assert!(matches!(m.disk_cache.get_verified(&blob_sha, None, AssetKind::Blob), CacheReadOutcome::Hit { .. }));
+        let _ = m.history_add(json!({ "url": "lns://visited", "title": "V", "name": "visited", "visited_at": 10 }).to_string());
+
+        // Clear history
+        let cleared: Value = serde_json::from_str(&m.history_clear()).unwrap();
+        assert_eq!(cleared["success"], true);
+        assert_eq!(cleared["value"].as_array().unwrap().len(), 0);
+        let st: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st["value"]["last_verified_sites"].as_object().unwrap().len(), 0, "last_verified_sites purged");
+        assert!(st["value"]["avatar_urls"].get("visited").is_none(), "non-favorite avatar purged");
+        assert_eq!(st["value"]["avatar_urls"]["nameswallet"], fav_av["value"]["file_url"], "favorite avatar kept");
+        assert!(
+            !matches!(m.disk_cache.get_verified(&blob_sha, None, AssetKind::Blob), CacheReadOutcome::Hit { .. }),
+            "cached site blobs deleted"
+        );
+
+        // Removing the LAST History entry of a name forgets that name's record (not before)
+        let _ = m.browser_state_set(
+            json!({ "record_verified_site": { "name": "visited", "root_cid": cid, "root_sha256": "d".repeat(64), "verified_at": 1 } }).to_string(),
+        );
+        let _ = m.history_add(json!({ "url": "lns://visited", "title": "V", "visited_at": 11 }).to_string());
+        let _ = m.history_add(json!({ "url": "lns://visited/about", "title": "A", "visited_at": 12 }).to_string());
+        let _ = m.history_remove("lns://visited".to_owned());
+        let st1: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert!(st1["value"]["last_verified_sites"].get("visited").is_some(), "another entry for the name remains");
+        let _ = m.history_remove("lns://visited/about".to_owned());
+        let st2: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert!(st2["value"]["last_verified_sites"].get("visited").is_none());
+
+        // Every state file is owner-only and no temp files are left behind
+        let _ = m.config_set(json!({ "storage_peers_text": "" }).to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["config.json", "bookmarks.json", "history.json", "state.json"] {
+                let mode = fs::metadata(base.join(f)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{f} must be 0600, got {mode:o}");
+            }
+            let dir_mode = fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode & 0o077, 0, "config dir must not be group/world accessible");
+        }
+        let leftovers: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+        // A symlinked state file is refused, its target untouched
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.txt");
+            fs::write(&outside, "keep").unwrap();
+            let _ = fs::remove_file(base.join("history.json"));
+            std::os::unix::fs::symlink(&outside, base.join("history.json")).unwrap();
+            let res: Value = serde_json::from_str(&m.history_clear()).unwrap();
+            assert_eq!(res["success"], false);
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round3_finding4_builtin_seed_peer_toggle_defaults_on_and_persists() {
+        let (mut m, base) = round3_test_browser("f4");
+        let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg0["value"]["use_default_seed_peer"], true, "on by default");
+        assert_eq!(cfg0["value"]["effective_storage_peers"], json!([DEFAULT_STORAGE_SEED_PEER]));
+        assert!(cfg0["value"]["default_seed_peer_note"]
+            .as_str()
+            .unwrap()
+            .contains("which files you fetch from Logos Storage"));
+
+        let off: Value = serde_json::from_str(&m.config_set(json!({ "use_default_seed_peer": false }).to_string())).unwrap();
+        assert_eq!(off["success"], true);
+        assert_eq!(off["value"]["use_default_seed_peer"], false);
+        assert_eq!(off["value"]["using_default_storage_peers"], false);
+        assert_eq!(off["value"]["effective_storage_peers"], json!([]), "no seed peer when switched off");
+
+        // Persisted: a fresh instance reading the same config keeps it off
+        let (mut fresh, other_base) = round3_test_browser("f4b");
+        fresh.config_path = m.config_path.clone();
+        fresh.load_config_from_disk();
+        assert!(!fresh.use_default_seed_peer);
+
+        // Own peers are still used with the seed off; turning it back on restores the default
+        let custom = "16Uiu2HAmCustomPeer000000000000000000000000000000000 /ip4/10.0.0.5/tcp/8070";
+        let c: Value = serde_json::from_str(&m.config_set(json!({ "storage_peers_text": custom }).to_string())).unwrap();
+        assert_eq!(c["value"]["effective_storage_peers"], json!([custom]));
+        let on: Value = serde_json::from_str(
+            &m.config_set(json!({ "storage_peers_text": "", "use_default_seed_peer": true }).to_string()),
+        )
+        .unwrap();
+        assert_eq!(on["value"]["effective_storage_peers"], json!([DEFAULT_STORAGE_SEED_PEER]));
+        assert_eq!(effective_storage_peers(&[], false), (Vec::<String>::new(), false));
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn round3_finding5_bidi_stripped_from_titles_and_stored_urls_validated() {
+        let rlo = "Bank \u{202E}fdp.exe\u{2066}x\u{2069}\u{200F}\u{7} Login";
+        let clean = "Bank fdp.exex Login";
+        assert_eq!(clean_display_text(rlo, 200), clean);
+        assert_eq!(clean_display_text(&"a".repeat(300), 200).chars().count(), 200);
+
+        // Every title source
+        let html = format!("<html><head><title>{rlo}</title></head><body><p>x</p></body></html>");
+        assert_eq!(sanitize_html(&html, "lns://site", "/").title.as_deref(), Some(clean));
+        let md = format!("# {rlo}\n\ntext\n");
+        assert_eq!(markdown_to_safe_html(&md, "lns://site", "/").title.as_deref(), Some(clean));
+        let doc = render_static_html(&html, &HashMap::new(), &RenderOptions::default());
+        assert_eq!(doc.title.as_deref(), Some(clean));
+        let list = parse_links_list(
+            "# lns-links/1\n# title Names \u{202E}Wallet\u{2066}x\u{2069}\nindex.html z4W2jHomeHtml00000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert_eq!(list.title.as_deref(), Some("Names Walletx"));
+
+        let (mut m, base) = round3_test_browser("f5");
+        // bookmarks_set keeps only valid lns:// / cid:// URLs and strips BiDi
+        let saved: Value = serde_json::from_str(&m.bookmarks_set(
+            json!([
+                { "url": "javascript:alert(1)", "title": "x" },
+                { "url": "lns://ok\u{202E}x", "title": "x" },
+                { "url": "https://example.com", "title": "x" },
+                { "url": "lns://Good/About", "title": rlo, "name": "good\u{202E}", "added_at": 5 },
+                { "url": "lns://good/About", "title": "dup" }
+            ])
+            .to_string(),
+        ))
+        .unwrap();
+        let arr = saved["value"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "lns://good/About");
+        assert_eq!(arr[0]["title"], clean);
+        assert_eq!(arr[0]["name"], "good");
+        assert_eq!(arr[0]["added_at"], 5);
+
+        // history_add validates the URL
+        let bad: Value = serde_json::from_str(&m.history_add(json!({ "url": "file:///etc/passwd" }).to_string())).unwrap();
+        assert_eq!(bad["success"], false);
+        let good: Value = serde_json::from_str(&m.history_add(json!({ "url": "lns://site", "title": rlo, "visited_at": 7 }).to_string())).unwrap();
+        assert_eq!(good["value"][0]["title"], clean);
+
+        // Entries tampered on disk are re-validated on read
+        fs::write(
+            base.join("bookmarks.json"),
+            json!([{ "url": "lns://a\u{202E}b" }, { "url": "lns://fine", "title": rlo }, 42]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            base.join("history.json"),
+            json!([{ "url": "cid://bad cid" }, { "url": "lns://fine", "title": rlo, "visited_at": 3 }]).to_string(),
+        )
+        .unwrap();
+        let bms: Value = serde_json::from_str(&m.bookmarks_get()).unwrap();
+        assert_eq!(bms["value"].as_array().unwrap().len(), 1);
+        assert_eq!(bms["value"][0]["title"], clean);
+        let hist: Value = serde_json::from_str(&m.history_get()).unwrap();
+        assert_eq!(hist["value"].as_array().unwrap().len(), 1);
+        assert_eq!(hist["value"][0]["title"], clean);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round3_finding7_orphaned_part_files_are_reaped_after_max_age() {
+        let (mut m, base) = round3_test_browser("f7");
+        assert!(crate::cache::STALE_PART_MAX_AGE >= std::time::Duration::from_secs(65));
+        let root = m.disk_cache.root_dir().unwrap().to_path_buf();
+        for f in ["dl-stage-1-1.part", "tmp-1-2.part", "other.part"] {
+            fs::write(root.join(f), b"partial").unwrap();
+        }
+        let blob = b"kept verified blob".to_vec();
+        let sha = sha256_hex(&blob);
+        m.disk_cache.put_verified(&blob, &sha, AssetKind::Blob, None).unwrap();
+
+        // Fresh files are left alone (an in-flight save is still writing)
+        let now = std::time::SystemTime::now();
+        assert_eq!(m.disk_cache.reap_stale_partials(now, crate::cache::STALE_PART_MAX_AGE), 0);
+        // Once older than the max age, only the staging/temp `.part` files go
+        let later = now + std::time::Duration::from_secs(16 * 60);
+        assert_eq!(m.disk_cache.reap_stale_partials(later, crate::cache::STALE_PART_MAX_AGE), 2);
+        assert!(!root.join("dl-stage-1-1.part").exists());
+        assert!(!root.join("tmp-1-2.part").exists());
+        assert!(root.join("other.part").exists());
+        assert!(matches!(m.disk_cache.get_verified(&sha, None, AssetKind::Blob), CacheReadOutcome::Hit { .. }));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round3_recheck1_new4_render_static_page_reports_inline_image_pixels_for_one_page_budget() {
+        let (mut m, base) = round3_test_browser("px");
+        let html = format!(
+            "<html><body><img src=\"{}\" alt=\"a\"><p>x</p></body></html>",
+            round3_png(0x10)
+        );
+        let out: Value = serde_json::from_str(&m.render_static_page(
+            html,
+            "{}".to_owned(),
+            "lns://site".to_owned(),
+            "/".to_owned(),
+            "960".to_owned(),
+            "light".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(out["success"], true);
+        assert_eq!(out["value"]["inline_image_pixels"], 16 * 16);
+        let none: Value = serde_json::from_str(&m.render_static_page(
+            "<p>no images</p>".to_owned(),
+            "{}".to_owned(),
+            "lns://site".to_owned(),
+            "/".to_owned(),
+            "960".to_owned(),
+            "light".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(none["value"]["inline_image_pixels"], 0);
         let _ = fs::remove_dir_all(&base);
     }
 }

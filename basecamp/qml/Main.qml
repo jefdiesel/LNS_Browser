@@ -77,7 +77,16 @@ Item {
     property var prefetchPool: null
     property var pendingDirResolves: ({})
     property var pendingCssRender: null
-    property int peersConnectedForNavSeq: -1
+    // Round 3 Finding 4: peers are dialed once and reused across navigations. The key names the peer
+    // set last dialed successfully; null forces a redial (Storage failure, settings change, restart).
+    property var storagePeersConnectedKey: null
+    property string peerDialAttemptNav: ""
+    property bool useDefaultSeedPeer: true
+    // Round 3 Finding 2: while a cached older version is drawn, its navigation may only use
+    // locally cached, verified sub-assets ({ tabId, navSeq } or null).
+    property var staleCacheOnlyNav: null
+    // Round 3 Finding 7: a background update waiting for Basecamp's Storage node to finish starting.
+    property var pendingBgStart: null
     property var activeSaves: null
     property string downloadsDir: ""
 
@@ -208,6 +217,8 @@ Item {
         bgUpdateRetryTimer.stop()
         pendingStorageRetry = null
         activeBgUpdate = null
+        staleCacheOnlyNav = null
+        pendingBgStart = null
         activeDownloads = Logic.createDownloadRegistry()
         pendingDirResolves = Logic.createSafeMap()
         pendingCssRender = null
@@ -275,7 +286,8 @@ Item {
     }
 
     function sweepExpiredSaves() {
-        var expired = Logic.sweepExpiredSaves(root.activeSaves, Date.now(), 30000)
+        // Round 3 Finding 7: never abort a staged save before the core's 60 s storage call can finish.
+        var expired = Logic.sweepExpiredSaves(root.activeSaves, Date.now(), Logic.STAGED_SAVE_TIMEOUT_MS)
         for (var i = 0; i < expired.length; i++) {
             var sv = expired[i]
             if (sv.saveId && root.bridgeReady) {
@@ -396,6 +408,7 @@ Item {
                 if (payload.success) {
                     root.basecampStorageRunning = true
                     root.storageBackend = "basecamp"
+                    root.forceStoragePeerRedial()
                     root.verifyBasecampStorageReadyAndConnect()
                 } else {
                     root.basecampStorageRunning = false
@@ -724,18 +737,17 @@ Item {
             openNewTab("", true)
             return
         }
-        if (activeTab.loading || activeBgUpdate !== null || pendingStorageRetry !== null) {
-            resolveRetryTimer.stop()
-            pendingResolve = null
-            resetActiveNavigationState()
-        }
         var t = activeTab
+        // Security (Round 3 Finding 6): Home starts a new navigation sequence for this tab, so a late
+        // page, download, or asset from the previous navigation can never attach to it.
+        var homeSeq = beginInternalPageNavSeq(t)
         var shouldPush = recordHistory === undefined ? true : recordHistory
         var histState = { history: t.history, historyIdx: t.historyIdx, historyMeta: t.historyMeta }
         if (shouldPush && t.history.length > 0 && t.history[t.historyIdx] !== Logic.INTERNAL_HOME_URL) {
             histState = Logic.pushTabHistory(t, Logic.INTERNAL_HOME_URL, "Favorites", "")
         }
         patchTabById(t.id, {
+            navSeq: homeSeq,
             url: "",
             siteBase: "",
             host: "",
@@ -772,6 +784,19 @@ Item {
         showHomeInActiveTab(true)
     }
 
+    // Round 3 Finding 6: Home/History bump the tab's navSeq; when this tab owns the active
+    // navigation, everything in flight for it (resolve, downloads, renders, bg update) is dropped.
+    function beginInternalPageNavSeq(t) {
+        var nextSeq = Number(t.navSeq || 0) + 1
+        if (activeNavTabId === t.id) {
+            resolveRetryTimer.stop()
+            pendingResolve = null
+            resetActiveNavigationState()
+            activeNavSeq = nextSeq
+        }
+        return nextSeq
+    }
+
     function showHistoryPageInActiveTab(recordHistory) {
         closeAllPopups()
         historyClearConfirm = false
@@ -782,11 +807,8 @@ Item {
             openNewTab("", false)
         }
         var t = activeTab
-        if (t.loading || activeBgUpdate !== null || pendingStorageRetry !== null) {
-            resolveRetryTimer.stop()
-            pendingResolve = null
-            resetActiveNavigationState()
-        }
+        // Security (Round 3 Finding 6): History starts a new navigation sequence for this tab.
+        var histSeq = beginInternalPageNavSeq(t)
         var shouldPush = recordHistory === undefined ? true : recordHistory
         var histState = { history: t.history, historyIdx: t.historyIdx, historyMeta: t.historyMeta }
         if (shouldPush) {
@@ -798,6 +820,7 @@ Item {
             histState = Logic.pushTabHistory(baseTab, Logic.INTERNAL_HISTORY_URL, "History", "")
         }
         patchTabById(t.id, {
+            navSeq: histSeq,
             url: "",
             siteBase: "",
             host: "",
@@ -1095,20 +1118,25 @@ Item {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
         var t = tabs[idx]
-        if (t.navSeq !== navSeq) return
+        // Security (Round 3 Findings 2 & 6): never attach to another navigation, to the Home/History
+        // page, or a cached older version over the verified current one.
+        if (!Logic.canAttachPageToTab(t, navSeq, meta)) return
         var isStale = !!(meta && meta.staleVersion)
         var patchedDoc = Logic.patchStaticDocAssets(docObj, t.imageDataMap, t.fontUrlMap)
         var inlineSvgWork = Logic.countStaticTreeSvgWork(patchedDoc ? patchedDoc.root : null)
         var nextBudget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
         if (nextBudget.svgOps < inlineSvgWork.ops) nextBudget.svgOps = inlineSvgWork.ops
         if (nextBudget.svgPathBytes < inlineSvgWork.pathBytes) nextBudget.svgPathBytes = inlineSvgWork.pathBytes
+        Logic.seedInlineImagePixels(nextBudget, patchedDoc)
         var verified = !isStale && !!(meta && meta.verified)
         var onChainVerified = !isStale && !!(meta && meta.onChainVerified && meta.mode === "onchain-page")
         var skippedCount = Math.max(
             t.skippedUnverifiedCount || 0,
             Number((patchedDoc && patchedDoc.skipped_unverified) || (meta && meta.skippedUnverified) || 0)
         )
-        var pageTitle = (patchedDoc && patchedDoc.title) ? patchedDoc.title : ((meta && meta.title) ? meta.title : (t.host || t.url))
+        // Security (Round 3 Finding 5): strip BiDi/control characters from every page title.
+        var pageTitle = Logic.sanitizeDisplayText((patchedDoc && patchedDoc.title) ? patchedDoc.title : ((meta && meta.title) ? meta.title : ""), 200)
+            || (t.host || t.url)
         var pd = {
             mode: (meta && meta.mode) ? meta.mode : (t.mode || "single"),
             cid: (meta && meta.cid) ? meta.cid : "",
@@ -1190,7 +1218,7 @@ Item {
             return
         }
         callCore("lns_browser_core", "bookmarks_get", [], function(list) {
-            bookmarks = Logic.toArray(list)
+            bookmarks = Logic.sanitizeBookmarkList(list)
             bookmarksLoaded = true
             maybeSeedDefaultFavorites()
         }, function() {}, 5000)
@@ -1221,7 +1249,7 @@ Item {
             maybeSeedDefaultFavorites()
         }, function() {}, 5000)
         callCore("lns_browser_core", "history_get", [], function(list) {
-            browsingHistory = Logic.toArray(list)
+            browsingHistory = Logic.sanitizeHistoryList(list)
         }, function() {}, 5000)
     }
 
@@ -1231,7 +1259,7 @@ Item {
         if (res.seeded) {
             bookmarks = res.bookmarks
             callCore("lns_browser_core", "bookmarks_set", [JSON.stringify(bookmarks)], function(saved) {
-                if (saved) bookmarks = Logic.toArray(saved)
+                if (saved) bookmarks = Logic.sanitizeBookmarkList(saved)
             }, function() {}, 5000)
         }
         if (res.shouldMarkSeeded) {
@@ -1252,15 +1280,22 @@ Item {
                     root.avatarMap = next
                 }
             }, function() {
-                // Invalid/oversize/oversized-dimension avatar falls back silently to letter tile.
+                // Invalid/oversize/oversized-dimension avatar falls back to the letter tile, and an
+                // older cached avatar for this name is forgotten (RECHECK3 avatar note b).
+                forgetCachedAvatar(cleanName)
             }, 8000)
-        } else if (Logic.safeMapGet(root.avatarMap, cleanName)) {
-            var trimmed = Object.assign(Logic.createSafeMap(), root.avatarMap || {})
-            delete trimmed[cleanName]
-            root.avatarMap = trimmed
-            if (bridgeReady) {
-                callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ clear_avatar_name: cleanName })], function() {}, function() {}, 5000)
-            }
+        } else {
+            forgetCachedAvatar(cleanName)
+        }
+    }
+
+    function forgetCachedAvatar(cleanName) {
+        if (!Logic.safeMapGet(root.avatarMap, cleanName)) return
+        var trimmed = Object.assign(Logic.createSafeMap(), root.avatarMap || {})
+        delete trimmed[cleanName]
+        root.avatarMap = trimmed
+        if (bridgeReady) {
+            callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ clear_avatar_name: cleanName })], function() {}, function() {}, 5000)
         }
     }
 
@@ -1268,7 +1303,7 @@ Item {
         bookmarks = nextList
         if (!bridgeReady) return
         callCore("lns_browser_core", "bookmarks_set", [JSON.stringify(bookmarks)], function(saved) {
-            if (saved) bookmarks = Logic.toArray(saved)
+            if (saved) bookmarks = Logic.sanitizeBookmarkList(saved)
         }, function() {}, 5000)
     }
 
@@ -1334,22 +1369,38 @@ Item {
         })
         browsingHistory = Logic.recordHistoryEntry(browsingHistory, stamped, 200)
         callCore("lns_browser_core", "history_add", [JSON.stringify(stamped)], function(saved) {
-            if (saved) browsingHistory = Logic.toArray(saved)
+            if (saved) browsingHistory = Logic.sanitizeHistoryList(saved)
         }, function() {}, 5000)
     }
 
     function removeHistoryEntry(url) {
         browsingHistory = Logic.removeHistoryEntry(browsingHistory, url)
+        // Round 3 Finding 3: once no History entry for that name is left, also forget its
+        // last-verified record and (unless it is a Favorite) its avatar. The core does the same on disk.
+        var forgot = Logic.forgetSiteAfterHistoryRemove(lastVerifiedSites, avatarMap, browsingHistory, bookmarks, url)
+        if (forgot.forget) {
+            lastVerifiedSites = forgot.lastVerifiedSites
+            avatarMap = forgot.avatarMap
+        }
         if (!bridgeReady) return
         callCore("lns_browser_core", "history_remove", [String(url || "")], function(saved) {
-            if (saved) browsingHistory = Logic.toArray(saved)
+            if (saved) browsingHistory = Logic.sanitizeHistoryList(saved)
         }, function() {}, 5000)
     }
 
     function clearBrowsingHistory() {
         browsingHistory = []
         historyClearConfirm = false
-        callCore("lns_browser_core", "history_clear", [], function() {}, function() {}, 5000)
+        // Round 3 Finding 3: "Clear history" also forgets every last-verified site record, the avatars
+        // of names that are not Favorites, and the cached site files (the core deletes them on disk).
+        var cleared = Logic.clearHistoryMemoryState(avatarMap, bookmarks)
+        lastVerifiedSites = cleared.lastVerifiedSites
+        avatarMap = cleared.avatarMap
+        linksCache = Logic.createSafeMap()
+        imageCache = Logic.createSafeMap()
+        cssCache = Logic.createSafeMap()
+        fontCache = Logic.createSafeMap()
+        callCore("lns_browser_core", "history_clear", [], function() {}, function() {}, 15000)
     }
 
     function startCoreDownload(cid, pinnedSha256, relPath, filename, onStarted, onError) {
@@ -1487,6 +1538,7 @@ Item {
         }
         callCore("lns_browser_core", "config_get", [], function(cfg) {
             if (cfg && typeof cfg.storage_peers_text === "string") storagePeersInput = cfg.storage_peers_text
+            if (cfg && typeof cfg.use_default_seed_peer === "boolean") useDefaultSeedPeer = cfg.use_default_seed_peer
             if (cfg && typeof cfg.downloads_dir === "string") downloadsDir = cfg.downloads_dir
             probeStorageBackends()
         }, function() {
@@ -1524,6 +1576,7 @@ Item {
                     basecampNetwork = String(net || "")
                 }, function() {}, 5000)
                 connectStoragePeers(null)
+                runPendingBgStart()
             } else {
                 basecampStorageReady = false
             }
@@ -1533,7 +1586,8 @@ Item {
     }
 
     function connectStoragePeers(onDone) {
-        var eff = Logic.resolveEffectiveStoragePeers(storagePeersInput)
+        var eff = Logic.resolveEffectiveStoragePeers(storagePeersInput, useDefaultSeedPeer)
+        var effKey = Logic.storagePeersKey(eff)
         usingDefaultStoragePeers = !!eff.usingDefault
         if (!eff.ok) {
             peerConnectStatus = eff.errors.join("; ")
@@ -1544,7 +1598,8 @@ Item {
         if (eff.peers.length === 0) {
             lastConnectedPeerCount = 0
             lastAttemptedPeerCount = 0
-            peerConnectStatus = ""
+            peerConnectStatus = eff.seedDisabled ? "Built-in seed peer is off; no peers to dial (Storage uses its own peer discovery)." : ""
+            storagePeersConnectedKey = effKey
             if (onDone) onDone(true, "")
             return
         }
@@ -1563,6 +1618,7 @@ Item {
             errors: [],
             connected: 0,
             usingDefault: !!eff.usingDefault,
+            key: effKey,
             waiters: onDone ? [onDone] : []
         }
         stepPeerConnectQueue()
@@ -1587,6 +1643,7 @@ Item {
             }
             var waiters = q.waiters || []
             var connOk = q.errors.length === 0 || q.connected > 0
+            storagePeersConnectedKey = connOk ? q.key : null
             for (var wi = 0; wi < waiters.length; wi++) {
                 waiters[wi](connOk, errMsg)
             }
@@ -1606,6 +1663,7 @@ Item {
         if (!basecampStorageInstalled || basecampStorageStarting) return
         basecampStorageStarting = true
         basecampStorageReady = false
+        forceStoragePeerRedial()
         callCore("storage_module", "loadConfigOrDefault", [], function(cfg) {
             var cfgStr = typeof cfg === "string" ? cfg : JSON.stringify(cfg || {})
             callCore("storage_module", "init", [cfgStr], function() {
@@ -1653,14 +1711,27 @@ Item {
     }
 
     // ── Native Static Profile v1 Navigation Pipeline ─────────────────────
+    // Round 3 Finding 4: dial the Storage peers once and reuse the connection across navigations.
+    // A redial happens only after a Storage failure, a settings change, or a Storage restart
+    // (each calls forceStoragePeerRedial), and at most once per navigation.
+    function currentStoragePeersKey() {
+        return Logic.storagePeersKey(Logic.resolveEffectiveStoragePeers(storagePeersInput, useDefaultSeedPeer))
+    }
+
+    function forceStoragePeerRedial() {
+        storagePeersConnectedKey = null
+        peerDialAttemptNav = ""
+    }
+
     function ensurePeersThen(tabId, navSeq, fn) {
-        if (storageBackend !== "basecamp" || peersConnectedForNavSeq === navSeq) {
+        var navKey = tabId + ":" + navSeq
+        if (!Logic.shouldDialStoragePeers(storageBackend, storagePeersConnectedKey, currentStoragePeersKey()) || peerDialAttemptNav === navKey) {
             fn()
             return
         }
+        peerDialAttemptNav = navKey
         connectStoragePeers(function() {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-            peersConnectedForNavSeq = navSeq
             fn()
         })
     }
@@ -1669,7 +1740,6 @@ Item {
         resolveRetryTimer.stop()
         pendingResolve = null
         resetActiveNavigationState()
-        peersConnectedForNavSeq = -1
         activeNavTabId = tabId
         activeNavSeq = navSeq
         readerSiteBase = parsed.siteBase
@@ -1692,7 +1762,9 @@ Item {
                 dispatchStorageError(tabId, navSeq, "", parsed.path, "LNS name not registered on LEZ: " + parsed.name)
                 return
             }
-            var info = Logic.extractSiteInfo(record)
+            // Security (Round 3 Finding 1): bind the record to the name the user asked for
+            // (parsed.name), never the RPC-supplied record.name.
+            var info = Logic.extractSiteInfo(record, parsed.name)
             cacheRecordAvatarIfPresent(parsed.name, info)
             pubName = parsed.name
             if (info.hasSite) {
@@ -1707,7 +1779,7 @@ Item {
                     return
                 }
                 readerSiteInfo = info
-                fetchCidPageNative(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info)
+                fetchCidPageNative(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info, parsed.name)
                 return
             }
 
@@ -1776,24 +1848,28 @@ Item {
         })
     }
 
-    function fetchCidPageNative(tabId, navSeq, cid, expectedSha256, siteBase, path, siteType, siteInfoObj) {
+    function fetchCidPageNative(tabId, navSeq, cid, expectedSha256, siteBase, path, siteType, siteInfoObj, requestedName) {
         if (!Logic.isValidSha256(expectedSha256)) {
             dispatchStorageError(tabId, navSeq, cid, path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
             return
         }
         var expLower = String(expectedSha256).trim().toLowerCase()
         var reqPath = path || "/"
-        var savedSite = (siteInfoObj && siteInfoObj.name)
-            ? Logic.getLastVerifiedSiteForName(lastVerifiedSites, siteInfoObj.name)
+        // Security (Round 3 Finding 1): the last verified version is looked up ONLY by the LNS name
+        // the user navigated to (parsed.name), never by anything the RPC returned.
+        var savedSite = requestedName
+            ? Logic.getLastVerifiedSiteForName(lastVerifiedSites, requestedName)
             : null
         var canTryStale = Logic.hasDifferentVerifiedRoot(savedSite, expLower)
 
         if (storageBackend === "basecamp") {
             if (!basecampStorageReady) {
                 if (canTryStale && bridgeReady) {
+                    // Round 3 Finding 7: show the cached older version now and start the background
+                    // fetch of the newer one as soon as the Storage node is ready (Retry stays visible).
                     tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
                         dispatchStorageError(tabId, navSeq, cid, reqPath, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
-                    }, false)
+                    }, "when_ready", siteType || "")
                     if (!basecampStorageStarting) startBasecampStorage()
                     return
                 }
@@ -1844,6 +1920,14 @@ Item {
                 var vpW = String(currentViewportWidth())
                 callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, colorSchemeName], function(data) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    var verifiedHttp = !!(data && !data.not_found && data.verified && (data.render_tree || (data.kind === "binary" && data.can_save && Logic.isValidSha256(data.sha256))))
+                    // Security (Round 3 Finding 2): a verified new version replaces the cached older one
+                    // under a fresh navSeq, so a late render of the older version cannot overwrite it.
+                    var outSeq = navSeq
+                    if (showingStale && verifiedHttp) {
+                        outSeq = startFreshNavSeqForTab(tabId, { rawHtml: "" })
+                        if (outSeq < 0) return
+                    }
                     if (data && data.not_found) {
                         dispatchNotFound(tabId, navSeq, data.path || reqPath, siteBase, !!data.single_page)
                         return
@@ -1853,7 +1937,7 @@ Item {
                         var binCid = String(data.cid || cid)
                         var binSha = String(data.sha256).trim().toLowerCase()
                         var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
-                        renderHtmlStatic(tabId, navSeq, binHtml, Logic.createSafeMap(), {
+                        renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
                             mode: data.mode || "links",
                             title: binName,
                             cid: binCid,
@@ -1869,7 +1953,7 @@ Item {
                         return
                     }
                     if (data && data.render_tree && data.verified) {
-                        attachNativeStaticPage(tabId, navSeq, data.render_tree, {
+                        attachNativeStaticPage(tabId, outSeq, data.render_tree, {
                             mode: data.mode || "single",
                             title: data.title || "",
                             cid: data.cid || cid,
@@ -1934,13 +2018,25 @@ Item {
             savedRootSha256: savedSite.root_sha256,
             targetRootCid: targetCid,
             targetRootSha256: targetSha,
-            status: "loading",
+            status: startBgBasecamp === "when_ready" ? "waiting_storage" : "loading",
             detail: "",
             attempt: 0,
             maxRetries: Logic.STORAGE_MAX_RETRIES
         }
         var beginBg = function() {
-            if (startBgBasecamp) {
+            if (startBgBasecamp === "when_ready") {
+                pendingBgStart = {
+                    tabId: tabId,
+                    navSeq: navSeq,
+                    targetCid: targetCid,
+                    targetSha: targetSha,
+                    siteBase: siteBase,
+                    requestedPath: requestedPath,
+                    siteType: targetSiteType || "",
+                    siteInfo: siteInfoObj
+                }
+                if (basecampStorageReady) runPendingBgStart()
+            } else if (startBgBasecamp) {
                 startBackgroundRootUpdate(tabId, navSeq, targetCid, targetSha, siteBase, requestedPath, targetSiteType || "", siteInfoObj)
             } else if (onStaleRendered) {
                 onStaleRendered()
@@ -1964,6 +2060,9 @@ Item {
                 path: resolvedPath || requestedPath,
                 files: sidebarFiles || []
             }
+            // Security (Round 3 Finding 2): the older version may only use sub-assets that are already
+            // cached and verified on this machine; no network fetch is made for it.
+            staleCacheOnlyNav = { tabId: tabId, navSeq: navSeq }
             beginHtmlRenderWithParallelAssets(tabId, navSeq, pageHtml, staleMeta, siteInfoObj)
             beginBg()
         }
@@ -2126,6 +2225,19 @@ Item {
         }, 5000)
     }
 
+    function runPendingBgStart() {
+        var p = pendingBgStart
+        if (!p || !basecampStorageReady || storageBackend !== "basecamp") return
+        pendingBgStart = null
+        if (p.tabId !== root.activeNavTabId || p.navSeq !== root.activeNavSeq) return
+        var idx = findTabIndexById(p.tabId)
+        if (idx === -1 || tabs[idx].navSeq !== p.navSeq) return
+        if (tabs[idx].staleVersion) {
+            replaceTabAt(idx, Logic.keepStaleOnUpdateFailureTabState(tabs[idx], "loading", ""))
+        }
+        startBackgroundRootUpdate(p.tabId, p.navSeq, p.targetCid, p.targetSha, p.siteBase, p.requestedPath, p.siteType, p.siteInfo)
+    }
+
     function startBackgroundRootUpdate(tabId, navSeq, targetCid, targetSha, siteBase, requestedPath, siteType, siteInfoObj) {
         bgUpdateRetryTimer.stop()
         activeBgUpdate = {
@@ -2182,7 +2294,7 @@ Item {
         var idx = findTabIndexById(t.id)
         if (idx === -1) return
         replaceTabAt(idx, Logic.keepStaleOnUpdateFailureTabState(t, "loading", ""))
-        peersConnectedForNavSeq = -1
+        forceStoragePeerRedial()
         if (storageBackend === "basecamp" && basecampStorageReady) {
             startBackgroundRootUpdate(
                 t.id,
@@ -2393,29 +2505,32 @@ Item {
         })
     }
 
+    // Security (Round 3 Finding 2): swapping in a verified new version starts a NEW navigation
+    // sequence. Every download, render, CSS wait, image, and font still in flight for the cached
+    // older version is keyed to the old sequence and is dropped, so nothing from the old root can
+    // draw into the new verified page.
+    function startFreshNavSeqForTab(tabId, extraPatch) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return -1
+        var updated = Logic.advanceTabNavSeq(tabs[idx], extraPatch)
+        replaceTabAt(idx, updated)
+        if (activeNavTabId === tabId) {
+            resetActiveNavigationState()
+            activeNavSeq = updated.navSeq
+        }
+        return updated.navSeq
+    }
+
     function swapInVerifiedBackgroundUpdate(bg, rawHtml, pageMeta) {
         if (!bg || bg !== root.activeBgUpdate) return
         if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) return
-        activeBgUpdate = null
-        bgUpdateRetryTimer.stop()
-        cssWaitTimer.stop()
-        pendingCssRender = null
-        activeWalk = null
-        activeRootList = bg.rootList
-        activeManifest = bg.manifest
-        pendingDirResolves = Logic.createSafeMap()
-        if (prefetchPool) {
-            Logic.resetPrefetchPool(prefetchPool)
-        } else {
-            prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
-        }
-        patchTabById(bg.tabId, {
-            stylesheetsMap: Logic.createSafeMap(),
-            imageDataMap: Logic.createSafeMap(),
-            fontUrlMap: Logic.createSafeMap(),
-            assetBudget: Logic.createPageAssetBudget(0, 0),
-        })
-        beginHtmlRenderWithParallelAssets(bg.tabId, bg.navSeq, rawHtml, pageMeta, bg.siteInfo)
+        var newRootList = bg.rootList
+        var newManifest = bg.manifest
+        var freshSeq = startFreshNavSeqForTab(bg.tabId, { rawHtml: "" })
+        if (freshSeq < 0) return
+        activeRootList = newRootList
+        activeManifest = newManifest
+        beginHtmlRenderWithParallelAssets(bg.tabId, freshSeq, rawHtml, pageMeta, bg.siteInfo)
     }
 
     function handleBackgroundUpdateFailure(dl, rawErrorDetail, isVerificationFailure) {
@@ -2435,7 +2550,7 @@ Item {
         }
         if (bg.attempt < bg.maxRetries) {
             bg.attempt += 1
-            peersConnectedForNavSeq = -1
+            forceStoragePeerRedial()
             bgUpdateRetryTimer.interval = Logic.getStorageRetryDelayMs(bg.attempt)
             bgUpdateRetryTimer.restart()
             return
@@ -2472,7 +2587,7 @@ Item {
             var delayMs = Logic.getStorageRetryDelayMs(nextAttempt)
             notice = Logic.formatStorageRetryNotice(nextAttempt, Logic.STORAGE_MAX_RETRIES, delayMs)
             // Reconnect storage peers after a Storage failure before retrying
-            peersConnectedForNavSeq = -1
+            forceStoragePeerRedial()
             pendingStorageRetry = {
                 tabId: dl.tabId,
                 navSeq: dl.navSeq,
@@ -2756,13 +2871,20 @@ Item {
                     failDirResolveWaiters(dl.dirWaitKey)
                     return true
                 }
+                var conflictMsg = "Conflicting concurrent download in flight for CID " + Logic.shortHash(cid)
+                // Round 3 Finding 7: a background update keeps the cached older version on screen
+                // and retries; it never wipes it with an error page.
+                if (Logic.conflictActionForDownload(dl) === "bg_retry") {
+                    handleBackgroundUpdateFailure(dl, conflictMsg, false)
+                    return true
+                }
                 activeWalk = null
                 dispatchStorageError(
                     tabId,
                     navSeq,
                     cid,
                     extra.requestedPath || path || "/",
-                    "Conflicting concurrent download in flight for CID " + Logic.shortHash(cid)
+                    conflictMsg
                 )
                 return true
             }
@@ -2773,6 +2895,16 @@ Item {
 
         var beginNetworkFetch = function() {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            // Security (Round 3 Finding 2): a cached older version never fetches from the network;
+            // sub-assets not already cached and verified locally are simply left out.
+            if (Logic.isNetworkFetchBlockedForStale(staleCacheOnlyNav, dl)) {
+                if (purpose === "asset") {
+                    failAssetDownloadWaiters(dl)
+                } else if (purpose === "asset_dir") {
+                    failDirResolveWaiters(dl.dirWaitKey)
+                }
+                return
+            }
             if (checkActiveConflictOrCoalesce()) return
             ensurePeersThen(tabId, navSeq, function() {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
@@ -3834,6 +3966,20 @@ Item {
         })
     }
 
+    // Round 3 Finding 4: the built-in seed peer toggle is saved at once and forces a fresh dial.
+    function setUseDefaultSeedPeer(on) {
+        useDefaultSeedPeer = !!on
+        forceStoragePeerRedial()
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ use_default_seed_peer: useDefaultSeedPeer })], function(v) {
+            if (v && typeof v.use_default_seed_peer === "boolean") useDefaultSeedPeer = v.use_default_seed_peer
+            notice = useDefaultSeedPeer ? "Built-in seed peer turned on." : "Built-in seed peer turned off."
+            if (basecampStorageReady) connectStoragePeers(null)
+        }, function(err) {
+            problem = "Could not save the seed peer setting: " + err
+        }, 5000)
+    }
+
     function saveSettings() {
         var trimmed = storageApiInput.trim()
         if (Logic.isPort8080Url(trimmed)) {
@@ -3847,11 +3993,14 @@ Item {
         }
         var payload = JSON.stringify({
             storage_api: trimmed,
-            storage_peers_text: peersParsed.peers.map(function(p) { return p.line }).join("\n")
+            storage_peers_text: peersParsed.peers.map(function(p) { return p.line }).join("\n"),
+            use_default_seed_peer: useDefaultSeedPeer
         })
         callCore("lns_browser_core", "config_set", [payload], function(v) {
             storageApiInput = v && v.storage_api ? v.storage_api : ""
             if (v && typeof v.storage_peers_text === "string") storagePeersInput = v.storage_peers_text
+            if (v && typeof v.use_default_seed_peer === "boolean") useDefaultSeedPeer = v.use_default_seed_peer
+            forceStoragePeerRedial()
             problem = ""
             if (storageApiInput === "") {
                 storageBackend = basecampStorageInstalled ? "basecamp" : "none"
@@ -4678,12 +4827,38 @@ Item {
                                 }
                             }
                         }
+                        // Round 3 Finding 4: the built-in seed peer can be switched off (on by default).
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: root.px(8)
+                            Rectangle {
+                                id: seedToggle
+                                width: root.px(16); height: root.px(16); radius: root.px(3)
+                                color: root.useDefaultSeedPeer ? root.brass : root.slate
+                                border.color: root.line
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.useDefaultSeedPeer ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer) }
+                            }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: root.px(11)
+                                textFormat: Text.PlainText
+                                text: "Use the built-in seed peer when you have no peers of your own (on by default)"
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer) }
+                            }
+                        }
                         Text {
-                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
                             textFormat: Text.PlainText
-                            text: Logic.resolveEffectiveStoragePeers(root.storagePeersInput).usingDefault
-                                ? ("Built-in default seed peer is in use: " + Logic.DEFAULT_STORAGE_SEED_PEERS[0] + " (enter your own peers above to replace it).")
-                                : "Using your custom storage peers (replaces the built-in default seed peer)."
+                            text: "The seed peer is a single fixed node. While it is in use, that node sees your IP address and which files you fetch from Logos Storage (pages are still checked against their SHA-256, so it cannot change what you see). With it off and no peers of your own, Storage finds peers by itself, which can be slower. Turning it off stops new dials at once; a connection already open stays until Basecamp's Storage node restarts."
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
+                            textFormat: Text.PlainText
+                            text: {
+                                var effSeed = Logic.resolveEffectiveStoragePeers(root.storagePeersInput, root.useDefaultSeedPeer)
+                                if (effSeed.usingDefault) return "Built-in default seed peer is in use: " + Logic.DEFAULT_STORAGE_SEED_PEERS[0] + " (enter your own peers above to replace it)."
+                                if (effSeed.seedDisabled) return "Built-in seed peer is off: no peer is dialed; Logos Storage uses its own peer discovery."
+                                return "Using your custom storage peers (replaces the built-in default seed peer)."
+                            }
                         }
                         Text {
                             visible: root.peerConnectStatus.length > 0
@@ -4868,6 +5043,7 @@ Item {
                         id: staticPageView
                         anchors.fill: parent
                         visible: root.activeTab !== null
+                            && !root.activeTabIsHistory
                             && root.activeTab.staticDoc !== null
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
@@ -5307,9 +5483,11 @@ Item {
 
                                     Text {
                                         textFormat: Text.PlainText
-                                        text: "Clear all history?"
+                                        text: "Clear all history? This also forgets saved older versions, cached site files, and avatars of sites that aren't Favorites. Open tabs keep their Back/Forward lists."
                                         color: root.dim
                                         font.pixelSize: px(13)
+                                        wrapMode: Text.WordWrap
+                                        Layout.maximumWidth: root.px(420)
                                     }
                                     Rectangle {
                                         implicitWidth: confirmClrTxt.implicitWidth + px(18)

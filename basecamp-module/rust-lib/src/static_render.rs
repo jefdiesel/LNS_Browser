@@ -1352,7 +1352,8 @@ fn parse_html_dom(
             let (content_end, next_i) = find_raw_close(input, i, "title");
             if title.is_none() {
                 let raw_t = decode_entities(input[i..content_end].trim());
-                let clean_t: String = raw_t.chars().take(MAX_TITLE).collect();
+                // Security (Round 3 Finding 5): strip BiDi/control characters from <title>.
+                let clean_t = crate::links::clean_display_text(&raw_t, MAX_TITLE);
                 if !clean_t.is_empty() {
                     title = Some(clean_t);
                 }

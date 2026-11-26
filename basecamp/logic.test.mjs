@@ -201,6 +201,24 @@ import {
   validateImageDimensions,
   validateSaveFilename,
 } from "./qml/logic.mjs";
+import {
+  advanceTabNavSeq,
+  canAttachPageToTab,
+  clearHistoryMemoryState,
+  conflictActionForDownload,
+  favoriteNameSet,
+  forgetSiteAfterHistoryRemove,
+  isNetworkFetchBlockedForStale,
+  safeMapGet,
+  sanitizeBookmarkList,
+  sanitizeDisplayText,
+  sanitizeHistoryList,
+  sanitizeStoredUrl,
+  seedInlineImagePixels,
+  shouldDialStoragePeers,
+  STAGED_SAVE_TIMEOUT_MS,
+  storagePeersKey,
+} from "./qml/logic.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2469,4 +2487,270 @@ test("Storage Round: 'Names is busy — retrying' bar is hidden once the page re
   assert.ok(mainQml.includes("Logic.shouldShowNoticeBanner"), "Main.qml must hide busy bar once page renders");
   assert.ok(mainQml.includes("Logic.getStorageDownloadTimeoutMs"), "Main.qml must use 60s first root wait");
   assert.ok(mainQml.includes("Logic.formatExhaustedStorageError"), "Main.qml must show plain attempts/peers summary after retries");
+});
+
+
+// ── Round 3 security fixes (RECHECK3 section 2) ─────────────────────────
+const round3MainQml = () => fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+const round3Fn = (src, name) => {
+  const start = src.indexOf("function " + name + "(");
+  assert.ok(start !== -1, "Main.qml must define " + name);
+  const next = src.indexOf("\n    function ", start + 10);
+  return src.slice(start, next === -1 ? undefined : next);
+};
+const SHA_A = "a".repeat(64);
+const SHA_B = "b".repeat(64);
+const CID_OLD = "z4W2jOldRoot000000000000000000000000000000000000";
+
+test("Round 3 Finding 1: the older-version cache is keyed by the name the user asked for, never record.name", () => {
+  // Hostile RPC answers lns://target with record.name = "other"
+  const record = { name: "other", texts: { cid: "z4W2jUnreachable0000000000000000000000000000000", "cid.sha256": SHA_B } };
+  const info = extractSiteInfo(record, "target");
+  assert.equal(info.name, "target");
+  assert.equal(info.display, "target", "display falls back to the requested name, not record.name");
+  // Invalid requested name binds to nothing
+  assert.equal(extractSiteInfo(record, "Not A Name!").name, "");
+  // Old one-argument form is unchanged for other callers
+  assert.equal(extractSiteInfo(record).name, "other");
+
+  let sites = createSafeMap();
+  sites = recordLastVerifiedSite(sites, { name: "other", root_cid: CID_OLD, root_sha256: SHA_A, verified_at: 1 });
+  assert.equal(getLastVerifiedSiteForName(sites, info.name), null, "lns://target must not find other's cached site");
+  assert.equal(hasDifferentVerifiedRoot(getLastVerifiedSiteForName(sites, info.name), SHA_B), false);
+
+  const src = round3MainQml();
+  assert.ok(src.includes("Logic.extractSiteInfo(record, parsed.name)"));
+  assert.ok(src.includes("info.siteType, info, parsed.name)"), "fetchCidPageNative gets parsed.name");
+  const fetchFn = round3Fn(src, "fetchCidPageNative");
+  assert.ok(fetchFn.includes("Logic.getLastVerifiedSiteForName(lastVerifiedSites, requestedName)"));
+  assert.ok(!/siteInfoObj\.name|siteInfo\.name/.test(src), "no lookup may use the RPC-supplied name");
+});
+
+test("Round 3 Finding 2: stale render is cache-only and the verified swap starts a fresh navSeq", () => {
+  const cacheOnly = { tabId: 3, navSeq: 7 };
+  assert.equal(isNetworkFetchBlockedForStale(cacheOnly, { tabId: 3, navSeq: 7, purpose: "asset" }), true);
+  assert.equal(isNetworkFetchBlockedForStale(cacheOnly, { tabId: 3, navSeq: 7, purpose: "asset_dir" }), true);
+  assert.equal(isNetworkFetchBlockedForStale(cacheOnly, { tabId: 3, navSeq: 7, purpose: "page", bgUpdate: {} }), false, "the new version's own fetch is allowed");
+  assert.equal(isNetworkFetchBlockedForStale(cacheOnly, { tabId: 3, navSeq: 8, purpose: "asset" }), false);
+  assert.equal(isNetworkFetchBlockedForStale(null, { tabId: 3, navSeq: 7, purpose: "asset" }), false);
+
+  const staleTab = createTab(3, {
+    url: "lns://site", kind: "lns", host: "site", navSeq: 7,
+    staticDoc: { version: 1, root: { kind: "box", children: [] } },
+    staleVersion: { status: "loading" }, rawHtml: "<p>old</p>",
+    imageDataMap: { "/logo.png": { file_url: "file:///old.png" } },
+    fontUrlMap: { "/f.ttf": { file_url: "file:///old.ttf" } },
+    stylesheetsMap: { "/style.css": "body{color:red}" },
+  });
+  const fresh = advanceTabNavSeq(staleTab, { rawHtml: "" });
+  assert.equal(fresh.navSeq, 8);
+  assert.equal(fresh.rawHtml, "");
+  assert.equal(Object.keys(fresh.imageDataMap).length, 0, "old images never patch the new page");
+  assert.equal(Object.keys(fresh.fontUrlMap).length, 0);
+  assert.equal(Object.keys(fresh.stylesheetsMap).length, 0);
+  // A late old-version render (old navSeq) can no longer attach
+  assert.equal(canAttachPageToTab(fresh, 7, { staleVersion: { status: "loading" } }), false);
+  assert.equal(canAttachPageToTab(fresh, 8, { verified: true }), true);
+  // Even on the same navSeq, an older version never replaces a verified current page
+  const verifiedTab = createTab(3, { url: "lns://site", kind: "lns", navSeq: 8, verified: true, staticDoc: { version: 1, root: {} } });
+  assert.equal(canAttachPageToTab(verifiedTab, 8, { staleVersion: { status: "loading" } }), false);
+
+  const src = round3MainQml();
+  const swap = round3Fn(src, "swapInVerifiedBackgroundUpdate");
+  assert.ok(swap.includes("startFreshNavSeqForTab(bg.tabId"), "swap must bump navSeq");
+  assert.ok(swap.includes("beginHtmlRenderWithParallelAssets(bg.tabId, freshSeq"), "new page renders under the fresh seq");
+  const fresher = round3Fn(src, "startFreshNavSeqForTab");
+  assert.ok(fresher.includes("Logic.advanceTabNavSeq") && fresher.includes("resetActiveNavigationState()") && fresher.includes("activeNavSeq = updated.navSeq"));
+  const reset = round3Fn(src, "resetActiveNavigationState");
+  assert.ok(reset.includes("activeDownloads = Logic.createDownloadRegistry()") && reset.includes("staleCacheOnlyNav = null"));
+  const stale = round3Fn(src, "tryRenderCachedStaleVersion");
+  assert.ok(stale.includes("staleCacheOnlyNav = { tabId: tabId, navSeq: navSeq }"));
+  const dl = round3Fn(src, "startBasecampDownload");
+  assert.ok(dl.includes("Logic.isNetworkFetchBlockedForStale(staleCacheOnlyNav, dl)"), "network fetches are gated");
+  const fetchFn = round3Fn(src, "fetchCidPageNative");
+  assert.ok(fetchFn.includes("outSeq = startFreshNavSeqForTab(tabId"), "HTTP backend swaps under a fresh seq too");
+  assert.ok(fetchFn.includes("attachNativeStaticPage(tabId, outSeq, data.render_tree"));
+  assert.ok(round3Fn(src, "attachNativeStaticPage").includes("Logic.canAttachPageToTab(t, navSeq, meta)"));
+});
+
+test("Round 3 Finding 3: Clear history forgets last-verified sites and non-favorite avatars in memory", () => {
+  const bookmarks = [{ url: "lns://nameswallet", title: "NW", name: "nameswallet" }, { url: "lns://fav/page", title: "F", name: "" }];
+  const favs = favoriteNameSet(bookmarks);
+  assert.equal(safeMapGet(favs, "nameswallet"), true);
+  assert.equal(safeMapGet(favs, "fav"), true);
+  const avatars = { nameswallet: "file:///c/a.png", visited: "file:///c/b.png", fav: "https://evil/x.png" };
+  const cleared = clearHistoryMemoryState(avatars, bookmarks);
+  assert.equal(Object.keys(cleared.lastVerifiedSites).length, 0);
+  assert.deepEqual(Object.keys(cleared.avatarMap), ["nameswallet"]);
+
+  let sites = createSafeMap();
+  sites = recordLastVerifiedSite(sites, { name: "visited", root_cid: CID_OLD, root_sha256: SHA_A, verified_at: 1 });
+  sites = recordLastVerifiedSite(sites, { name: "nameswallet", root_cid: CID_OLD, root_sha256: SHA_A, verified_at: 1 });
+  // Another History entry for "visited" remains -> keep its record
+  const keep = forgetSiteAfterHistoryRemove(sites, avatars, [{ url: "lns://visited/about" }], bookmarks, "lns://visited");
+  assert.equal(keep.forget, false);
+  assert.ok(getLastVerifiedSiteForName(keep.lastVerifiedSites, "visited"));
+  // Last entry gone -> forget record + avatar
+  const gone = forgetSiteAfterHistoryRemove(sites, avatars, [], bookmarks, "lns://visited");
+  assert.equal(gone.forget, true);
+  assert.equal(getLastVerifiedSiteForName(gone.lastVerifiedSites, "visited"), null);
+  assert.equal(gone.avatarMap.visited, undefined);
+  // A Favorite keeps its avatar but still loses its last-verified record
+  const fav = forgetSiteAfterHistoryRemove(sites, avatars, [], bookmarks, "lns://nameswallet");
+  assert.equal(fav.forget, true);
+  assert.equal(getLastVerifiedSiteForName(fav.lastVerifiedSites, "nameswallet"), null);
+  assert.equal(fav.avatarMap.nameswallet, "file:///c/a.png");
+
+  const src = round3MainQml();
+  const clr = round3Fn(src, "clearBrowsingHistory");
+  assert.ok(clr.includes("Logic.clearHistoryMemoryState(avatarMap, bookmarks)") && clr.includes("lastVerifiedSites = cleared.lastVerifiedSites"));
+  assert.ok(clr.includes("\"history_clear\""));
+  assert.ok(round3Fn(src, "removeHistoryEntry").includes("Logic.forgetSiteAfterHistoryRemove("));
+  assert.ok(src.includes("This also forgets saved older versions, cached site files, and avatars of sites that aren't Favorites."), "confirm text says what is cleared");
+});
+
+test("Round 3 Finding 4: built-in seed peer can be turned off and is not redialed every navigation", () => {
+  const on = resolveEffectiveStoragePeers("", true);
+  assert.equal(on.usingDefault, true);
+  assert.equal(on.peers.length, 1);
+  const dflt = resolveEffectiveStoragePeers("");
+  assert.equal(dflt.usingDefault, true, "on by default");
+  const off = resolveEffectiveStoragePeers("# none\n", false);
+  assert.equal(off.ok, true);
+  assert.equal(off.usingDefault, false);
+  assert.equal(off.seedDisabled, true);
+  assert.equal(off.peers.length, 0, "no peer is dialed when the seed is off");
+  const custom = resolveEffectiveStoragePeers("16Uiu2HAmCustomPeer000000000000000000000000000000000 /ip4/10.0.0.5/tcp/8070", false);
+  assert.equal(custom.peers.length, 1);
+  assert.equal(custom.seedDisabled, false);
+
+  const keyOn = storagePeersKey(on);
+  const keyOff = storagePeersKey(off);
+  assert.notEqual(keyOn, keyOff, "toggling the seed forces a redial");
+  assert.equal(shouldDialStoragePeers("basecamp", null, keyOn), true, "first navigation dials");
+  assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOn), false, "later navigations reuse the connection");
+  assert.equal(shouldDialStoragePeers("basecamp", keyOn, keyOff), true);
+  assert.equal(shouldDialStoragePeers("http", null, keyOn), false);
+
+  const src = round3MainQml();
+  assert.ok(!src.includes("peersConnectedForNavSeq"), "the per-navigation redial is gone");
+  const nav = round3Fn(src, "loadNativeStaticNavigation");
+  assert.ok(!nav.includes("forceStoragePeerRedial"), "navigation alone never forces a redial");
+  assert.ok(round3Fn(src, "ensurePeersThen").includes("Logic.shouldDialStoragePeers("));
+  assert.ok(src.includes("Logic.resolveEffectiveStoragePeers(storagePeersInput, useDefaultSeedPeer)"));
+  assert.ok(src.includes("use_default_seed_peer: useDefaultSeedPeer"), "Settings saves the toggle");
+  assert.ok(src.includes("that node sees your IP address and which files you fetch from Logos Storage"), "Settings says what the seed peer sees");
+});
+
+test("Round 3 Finding 5: BiDi/control characters never reach tabs, Favorites, History, or Back/Forward", () => {
+  const evil = "Bank ‮gnp.exe⁦x⁩‏\u0007 Login";
+  const clean = sanitizeDisplayText(evil, 200);
+  assert.ok(!hasBidiOrControlChars(clean));
+  assert.equal(clean, "Bank gnp.exex Login");
+  assert.equal(sanitizeDisplayText("a".repeat(300), 200).length, 200);
+
+  assert.equal(sanitizeStoredUrl("lns://NamesWallet/About"), "lns://nameswallet/About");
+  assert.equal(sanitizeStoredUrl("lns://site/‮exe"), "");
+  assert.equal(sanitizeStoredUrl("javascript:alert(1)"), "");
+  assert.equal(sanitizeStoredUrl("https://example.com"), "");
+  assert.equal(sanitizeStoredUrl("site"), "", "a scheme is required");
+
+  const bm = toggleBookmark([], { url: "lns://site", title: evil, name: "site‮" });
+  assert.equal(bm.bookmarks[0].title, clean);
+  assert.equal(bm.bookmarks[0].name, "site", "BiDi stripped from the stored name too");
+  assert.equal(toggleBookmark([], { url: "javascript:x", title: "x" }).bookmarks.length, 0);
+  const hist = recordHistoryEntry([], { url: "lns://site", title: evil, name: "site" }, 10);
+  assert.equal(hist[0].title, clean);
+  assert.equal(recordHistoryEntry([], { url: "file:///etc/passwd", title: "x" }, 10).length, 0);
+
+  const fromDisk = [
+    { url: "lns://site", title: evil, name: "site", added_at: 5 },
+    { url: "lns://site", title: "dup" },
+    { url: "file:///etc/passwd", title: "x" },
+    { url: "lns://ok‮", title: "x" },
+    "junk",
+  ];
+  const bms = sanitizeBookmarkList(fromDisk);
+  assert.equal(bms.length, 1);
+  assert.equal(bms[0].title, clean);
+  assert.equal(bms[0].added_at, 5);
+  const hs = sanitizeHistoryList([{ url: "lns://site", title: evil, visited_at: 9 }, { url: "cid://bad bad" }]);
+  assert.equal(hs.length, 1);
+  assert.equal(hs[0].title, clean);
+
+  const tab = createTab(1, { title: evil });
+  assert.equal(formatTabTitle(tab), clean);
+  assert.ok(!hasBidiOrControlChars(formatWindowTitle(tab)));
+  const pushed = pushTabHistory(createTab(1, {}), "lns://site", evil, "site");
+  assert.equal(pushed.historyMeta[0].title, clean);
+  const withMeta = Object.assign(createTab(1, {}), { history: ["lns://a", "lns://b"], historyIdx: 1, historyMeta: [{ url: "lns://a", title: evil }, { url: "lns://b", title: "B" }] });
+  assert.equal(getTabBackList(withMeta, 5)[0].title, clean);
+  assert.equal(updateTabHistoryMeta(withMeta, evil, "")[1].title, clean);
+  const groups = groupHistoryByDay([{ url: "lns://site", title: evil, visited_at: 1700000000 }], 1700000000000, true);
+  assert.equal(groups[0].items[0].title, clean);
+
+  const src = round3MainQml();
+  assert.ok(src.includes("bookmarks = Logic.sanitizeBookmarkList(list)"));
+  assert.ok(src.includes("browsingHistory = Logic.sanitizeHistoryList(list)"));
+  assert.ok(round3Fn(src, "attachNativeStaticPage").includes("Logic.sanitizeDisplayText((patchedDoc && patchedDoc.title)"));
+});
+
+test("Round 3 Finding 6: Home and History bump navSeq so a late page cannot attach to them", () => {
+  const home = createTab(2, { url: "", kind: "", navSeq: 5 });
+  assert.equal(canAttachPageToTab(home, 5, { verified: true }), false, "Home has no URL");
+  const historyTab = createTab(2, { url: "", kind: "internal", internalPage: "history", navSeq: 5 });
+  assert.equal(canAttachPageToTab(historyTab, 5, { verified: true }), false);
+  const site = createTab(2, { url: "lns://site", kind: "lns", navSeq: 5 });
+  assert.equal(canAttachPageToTab(site, 4, { verified: true }), false, "an older navSeq is refused");
+  assert.equal(canAttachPageToTab(site, 5, { verified: true }), true);
+
+  const src = round3MainQml();
+  const helper = round3Fn(src, "beginInternalPageNavSeq");
+  assert.ok(helper.includes("resetActiveNavigationState()") && helper.includes("activeNavSeq = nextSeq"));
+  const homeFn = round3Fn(src, "showHomeInActiveTab");
+  assert.ok(homeFn.includes("beginInternalPageNavSeq(t)") && homeFn.includes("navSeq: homeSeq"));
+  const histFn = round3Fn(src, "showHistoryPageInActiveTab");
+  assert.ok(histFn.includes("beginInternalPageNavSeq(t)") && histFn.includes("navSeq: histSeq"));
+  const sp = src.slice(src.indexOf("StaticPage {"), src.indexOf("StaticPage {") + 400);
+  assert.ok(sp.includes("!root.activeTabIsHistory"), "the page view never paints over History");
+});
+
+test("Round 3 Finding 7: stale edge cases — waiting for Storage, bg conflicts, save timeout", () => {
+  const banner = formatStaleVersionBanner({ savedAt: 0, status: "waiting_storage" }, Date.now(), true);
+  assert.match(banner, /once Basecamp's Storage node has started/);
+
+  assert.equal(conflictActionForDownload({ purpose: "page", bgUpdate: {} }), "bg_retry");
+  assert.equal(conflictActionForDownload({ purpose: "links_dir", bgUpdate: {} }), "bg_retry");
+  assert.equal(conflictActionForDownload({ purpose: "page" }), "error");
+  assert.equal(conflictActionForDownload({ purpose: "asset", bgUpdate: {} }), "fail_asset");
+
+  assert.ok(STAGED_SAVE_TIMEOUT_MS >= 65000, "QML waits at least as long as the core's 60 s storage call");
+  const reg = createSaveRegistry();
+  registerActiveSave(reg, { saveId: "s1", sessionId: "c1", cid: "c1", startedAt: 1000 });
+  assert.equal(sweepExpiredSaves(reg, 1000 + 45000).length, 0, "default timeout no longer 30 s");
+  assert.equal(sweepExpiredSaves(reg, 1000 + STAGED_SAVE_TIMEOUT_MS).length, 1);
+
+  const src = round3MainQml();
+  assert.ok(src.includes("}, \"when_ready\", siteType || \"\")"), "Storage-starting path queues the background fetch");
+  assert.ok(round3Fn(src, "verifyBasecampStorageReadyAndConnect").includes("runPendingBgStart()"));
+  assert.ok(round3Fn(src, "startBasecampDownload").includes("Logic.conflictActionForDownload(dl) === \"bg_retry\""));
+  assert.ok(src.includes("Logic.sweepExpiredSaves(root.activeSaves, Date.now(), Logic.STAGED_SAVE_TIMEOUT_MS)"));
+});
+
+test("Round 3 (section 1 follow-ups): inline data: image pixels seed the page budget; bad avatar forgets the old one", () => {
+  const budget = createPageAssetBudget(0, 0);
+  seedInlineImagePixels(budget, { inline_image_pixels: MAX_PAGE_IMAGE_PIXELS - 100 });
+  assert.equal(budget.imagePixels, MAX_PAGE_IMAGE_PIXELS - 100);
+  assert.equal(consumeImagePixelBudget(budget, 64, 64), false, "inline + fetched images share one 64 MP cap");
+  assert.equal(consumeImagePixelBudget(budget, 10, 10), true);
+  const b2 = createPageAssetBudget(0, 0);
+  seedInlineImagePixels(b2, { inline_image_pixels: "junk" });
+  assert.equal(b2.imagePixels, 0);
+  seedInlineImagePixels(b2, { inline_image_pixels: 1e12 });
+  assert.equal(b2.imagePixels, MAX_PAGE_IMAGE_PIXELS);
+
+  const src = round3MainQml();
+  assert.ok(round3Fn(src, "attachNativeStaticPage").includes("Logic.seedInlineImagePixels(nextBudget, patchedDoc)"));
+  const av = round3Fn(src, "cacheRecordAvatarIfPresent");
+  assert.ok((av.match(/forgetCachedAvatar\(cleanName\)/g) || []).length === 2, "invalid or missing avatar forgets the cached one");
 });

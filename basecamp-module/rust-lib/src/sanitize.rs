@@ -192,7 +192,7 @@ pub fn sanitize_html(source: &str, site_base: &str, current_path: &str) -> Sanit
             let (content_end, next_i) = find_raw_close(input, i, "title");
             if title.is_none() {
                 let raw_t = decode_entities(input[i..content_end].trim());
-                let clean_t: String = raw_t.chars().take(MAX_TITLE).collect();
+                let clean_t = crate::links::clean_display_text(&raw_t, MAX_TITLE);
                 if !clean_t.is_empty() {
                     title = Some(clean_t);
                 }
@@ -478,7 +478,10 @@ pub fn markdown_to_safe_html(source: &str, site_base: &str, current_path: &str) 
                 in_list = false;
             }
             if title.is_none() {
-                title = Some(rest.chars().take(MAX_TITLE).collect());
+                let clean_t = crate::links::clean_display_text(rest, MAX_TITLE);
+                if !clean_t.is_empty() {
+                    title = Some(clean_t);
+                }
             }
             out.push_str("<h1>");
             push_md_inline(&mut out, rest, site_base, current_path);
@@ -681,7 +684,7 @@ fn extract_title_from_slice(slice: &str) -> Option<String> {
     let gt = slice[start_tag..].find('>')? + start_tag + 1;
     let end_tag = lower[gt..].find("</title")? + gt;
     let raw_t = decode_entities(slice[gt..end_tag].trim());
-    let clean_t: String = raw_t.chars().take(MAX_TITLE).collect();
+    let clean_t = crate::links::clean_display_text(&raw_t, MAX_TITLE);
     if clean_t.is_empty() {
         None
     } else {

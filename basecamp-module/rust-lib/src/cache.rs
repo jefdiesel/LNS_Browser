@@ -12,13 +12,13 @@
 //!   and reports `CacheReadOutcome::Corrupt` so the caller refetches from Logos Storage.
 //! - Total cache folder size is capped (default 200 MiB), evicting oldest files first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::links::{is_links_list_text, is_valid_sha256};
 use crate::static_render::sniff_font_extension;
@@ -32,6 +32,8 @@ pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024; // 16 MP per image
 pub const MAX_PAGE_IMAGE_PIXELS: u64 = 64 * 1024 * 1024; // 64 MP cumulative per page
 pub const MAX_AVATAR_BYTES: usize = 12 * 1024; // 12 KiB max on-chain avatar data: URL
 pub const MAX_AVATAR_DIM: u32 = 256; // 256x256 max avatar dimensions
+/// Round 3 Finding 7: orphaned `.part` staging files older than this are reaped.
+pub const STALE_PART_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const MAX_MEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEM_CACHE_ENTRIES: usize = 64;
 
@@ -1510,7 +1512,82 @@ impl VerifiedDiskCache {
         }
     }
 
+    /// Security (Round 3 Finding 7): deletes orphaned `dl-stage-*.part` / `tmp-*.part` staging files
+    /// whose last write is older than `max_age` (QML gives up on a staged save after 70 s, so a
+    /// `.part` untouched for many minutes has no owner). Regular files only; symlinks are ignored.
+    pub fn reap_stale_partials(&self, now: SystemTime, max_age: Duration) -> usize {
+        let Some(root) = self.root.as_deref() else {
+            return 0;
+        };
+        let Ok(rd) = fs::read_dir(root) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".part") || !(name.starts_with("dl-stage-") || name.starts_with("tmp-")) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if age >= max_age && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Security (Round 3 Finding 3): "Clear history" deletes every cached verified blob (pages,
+    /// folder lists, stylesheets, images, fonts) except the files whose SHA-256 is in `keep`
+    /// (the Favorites' avatars). Only cache-owned `<sha256>.<ext>` / `isolated-<sha256>.<ext>`
+    /// files are touched; in-flight `.part` staging files are left to `reap_stale_partials`.
+    pub fn purge_all_except(&mut self, keep: &HashSet<String>) -> usize {
+        let Some(root) = self.root.clone() else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        if let Ok(rd) = fs::read_dir(&root) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".part") {
+                    continue;
+                }
+                let bare = name.strip_prefix("isolated-").unwrap_or(&name);
+                let stem = bare.split('.').next().unwrap_or("");
+                if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if keep.contains(&stem.to_ascii_lowercase()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        self.mem_cache.retain(|sha, _| keep.contains(sha));
+        self.mem_bytes = self.mem_cache.values().map(|(b, _, _)| b.len()).sum();
+        removed
+    }
+
     fn enforce_size_cap(&mut self, root: &Path, keep_path: &Path, keep_secondary: Option<&Path>) {
+        let _ = self.reap_stale_partials(SystemTime::now(), STALE_PART_MAX_AGE);
         let Ok(rd) = fs::read_dir(root) else {
             return;
         };
