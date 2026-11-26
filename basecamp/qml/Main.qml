@@ -82,7 +82,9 @@ Item {
     property var storagePeersConnectedKey: null
     property real storagePeersConnectedAt: 0
     property string peerDialAttemptNav: ""
-    property bool useDefaultSeedPeer: true
+    // RECHECK-FIXES3 N2: off until settings are read (fail closed); no peer is dialed before that.
+    property bool useDefaultSeedPeer: false
+    property bool storageConfigLoaded: false
     // Round 3 Finding 2: while a cached older version is drawn, its navigation may only use
     // locally cached, verified sub-assets ({ tabId, navSeq } or null).
     property var staleCacheOnlyNav: null
@@ -1539,10 +1541,15 @@ Item {
         }
         callCore("lns_browser_core", "config_get", [], function(cfg) {
             if (cfg && typeof cfg.storage_peers_text === "string") storagePeersInput = cfg.storage_peers_text
-            if (cfg && typeof cfg.use_default_seed_peer === "boolean") useDefaultSeedPeer = cfg.use_default_seed_peer
+            useDefaultSeedPeer = Logic.seedPeerSettingFromConfig(cfg, true)
             if (cfg && typeof cfg.downloads_dir === "string") downloadsDir = cfg.downloads_dir
+            storageConfigLoaded = true
             probeStorageBackends()
         }, function() {
+            // RECHECK-FIXES3 N2: settings unreadable -> the built-in seed peer stays off.
+            useDefaultSeedPeer = Logic.seedPeerSettingFromConfig(null, false)
+            storageConfigLoaded = true
+            peerConnectStatus = "Settings could not be read, so the built-in seed peer stays off. Check Settings."
             probeStorageBackends()
         }, 5000)
     }
@@ -1587,6 +1594,11 @@ Item {
     }
 
     function connectStoragePeers(onDone) {
+        // RECHECK-FIXES3 N2: never dial (and never fall back to the seed peer) before settings are known.
+        if (!storageConfigLoaded) {
+            if (onDone) onDone(false, "Waiting for settings")
+            return
+        }
         var eff = Logic.resolveEffectiveStoragePeers(storagePeersInput, useDefaultSeedPeer)
         var effKey = Logic.storagePeersKey(eff)
         usingDefaultStoragePeers = !!eff.usingDefault

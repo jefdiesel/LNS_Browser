@@ -649,7 +649,8 @@ export function extractSiteInfo(record, requestedName) {
   return {
     name: boundName,
     display: sanitizeDisplayText(typeof texts.display === "string" ? texts.display : "", 200) || boundName,
-    bio: texts.bio || "",
+    // RECHECK-FIXES3 N3: the record's bio is shown in chrome; strip BiDi/control like titles.
+    bio: sanitizeDisplayText(typeof texts.bio === "string" ? texts.bio : "", 500),
     cid: cid,
     sha256: sha256,
     siteType: siteType,
@@ -5472,9 +5473,23 @@ export function conflictActionForDownload(dl) {
  */
 export function seedInlineImagePixels(budget, doc) {
   if (!budget || !doc) return budget;
+  // RECHECK-FIXES3 N1: inline pixels are ADDED (once per page) to whatever decoded/cached images
+  // already used, never max'ed, so inline + fetched images together stay within one 64 MP cap.
+  if (budget.inlineImagePixelsSeeded) return budget;
   const px = Number(doc.inline_image_pixels || 0);
+  budget.inlineImagePixelsSeeded = true;
   if (!isFinite(px) || px <= 0) return budget;
-  const capped = Math.min(Math.floor(px), MAX_PAGE_IMAGE_PIXELS);
-  if ((budget.imagePixels || 0) < capped) budget.imagePixels = capped;
+  const maxTotal = budget.maxImagePixels || MAX_PAGE_IMAGE_PIXELS;
+  budget.imagePixels = Math.min((budget.imagePixels || 0) + Math.floor(px), maxTotal);
   return budget;
+}
+
+/**
+ * RECHECK-FIXES3 N2: the built-in seed peer setting fails closed. Until settings are read the seed
+ * is off, a failed read keeps it off, and only an explicit `use_default_seed_peer: false` from a
+ * successful read turns it off (a missing field from an older core means the default, on).
+ */
+export function seedPeerSettingFromConfig(cfg, readOk) {
+  if (!readOk || !cfg || typeof cfg !== "object") return false;
+  return cfg.use_default_seed_peer !== false;
 }

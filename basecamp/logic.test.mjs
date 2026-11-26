@@ -215,6 +215,7 @@ import {
   sanitizeHistoryList,
   sanitizeStoredUrl,
   seedInlineImagePixels,
+  seedPeerSettingFromConfig,
   shouldDialStoragePeers,
   STAGED_SAVE_TIMEOUT_MS,
   STORAGE_PEER_REDIAL_MS,
@@ -2760,11 +2761,51 @@ test("Round 3 (section 1 follow-ups): inline data: image pixels seed the page bu
   const b2 = createPageAssetBudget(0, 0);
   seedInlineImagePixels(b2, { inline_image_pixels: "junk" });
   assert.equal(b2.imagePixels, 0);
-  seedInlineImagePixels(b2, { inline_image_pixels: 1e12 });
-  assert.equal(b2.imagePixels, MAX_PAGE_IMAGE_PIXELS);
+  const b3 = createPageAssetBudget(0, 0);
+  seedInlineImagePixels(b3, { inline_image_pixels: 1e12 });
+  assert.equal(b3.imagePixels, MAX_PAGE_IMAGE_PIXELS);
 
   const src = round3MainQml();
   assert.ok(round3Fn(src, "attachNativeStaticPage").includes("Logic.seedInlineImagePixels(nextBudget, patchedDoc)"));
   const av = round3Fn(src, "cacheRecordAvatarIfPresent");
   assert.ok((av.match(/forgetCachedAvatar\(cleanName\)/g) || []).length === 2, "invalid or missing avatar forgets the cached one");
+});
+
+test("RECHECK-FIXES3 N1: inline data: pixels ADD to images already counted (one 64 MP page budget)", () => {
+  const budget = createPageAssetBudget(0, 0);
+  // A memory-cached image applied before the page attaches
+  assert.equal(consumeImagePixelBudget(budget, 4096, 4096), true);
+  const before = budget.imagePixels;
+  seedInlineImagePixels(budget, { inline_image_pixels: 40 * 1024 * 1024 });
+  assert.equal(budget.imagePixels, before + 40 * 1024 * 1024, "sum, not max");
+  // Seeding twice (re-attach) does not double count
+  seedInlineImagePixels(budget, { inline_image_pixels: 40 * 1024 * 1024 });
+  assert.equal(budget.imagePixels, before + 40 * 1024 * 1024);
+  // 16 + 40 = 56 MP used: a further 16 MP image no longer fits
+  assert.equal(consumeImagePixelBudget(budget, 4096, 4096), false);
+  const full = createPageAssetBudget(0, 0);
+  seedInlineImagePixels(full, { inline_image_pixels: 1e12 });
+  assert.equal(full.imagePixels, MAX_PAGE_IMAGE_PIXELS);
+});
+
+test("RECHECK-FIXES3 N2: seed peer setting fails closed before/without readable settings", () => {
+  assert.equal(seedPeerSettingFromConfig(null, false), false, "unreadable settings -> seed off");
+  assert.equal(seedPeerSettingFromConfig({ use_default_seed_peer: true }, false), false);
+  assert.equal(seedPeerSettingFromConfig({ use_default_seed_peer: false }, true), false);
+  assert.equal(seedPeerSettingFromConfig({ use_default_seed_peer: true }, true), true);
+  assert.equal(seedPeerSettingFromConfig({}, true), true, "older core without the field: default on");
+  const src = round3MainQml();
+  assert.ok(src.includes("property bool useDefaultSeedPeer: false"), "off until settings are read");
+  const conn = round3Fn(src, "connectStoragePeers");
+  assert.ok(conn.indexOf("if (!storageConfigLoaded)") !== -1 && conn.indexOf("if (!storageConfigLoaded)") < conn.indexOf("resolveEffectiveStoragePeers"), "no dial before settings load");
+  const init = round3Fn(src, "initStorage");
+  assert.ok(init.includes("Logic.seedPeerSettingFromConfig(null, false)"), "read failure keeps the seed off");
+});
+
+test("RECHECK-FIXES3 N3: the name record's bio is stripped of BiDi/control characters", () => {
+  const info = extractSiteInfo({ name: "x", texts: { bio: "Hi ‮evil⁦\u0007 there\n" + "b".repeat(600) } }, "x");
+  assert.ok(!hasBidiOrControlChars(info.bio));
+  assert.ok(info.bio.startsWith("Hi evil there"));
+  assert.ok(info.bio.length <= 500);
+  assert.equal(extractSiteInfo({ texts: { bio: 42 } }, "x").bio, "");
 });
