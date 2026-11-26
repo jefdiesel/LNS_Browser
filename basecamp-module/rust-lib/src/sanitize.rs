@@ -24,6 +24,15 @@ const MAX_DEPTH: usize = 32;
 const MAX_TITLE: usize = 200;
 const MAX_HREF: usize = 1024;
 const MAX_SVG_BYTES: usize = 64 * 1024;
+pub const MAX_SVG_OPS: usize = 256;
+pub const MAX_SVG_USE_EXPANSIONS: usize = 64;
+pub const MAX_SVG_TOTAL_PATH_BYTES: usize = 64 * 1024;
+pub const MAX_SVG_CANVAS_DIM: u32 = 2048;
+pub const MAX_PAGE_SVG_OPS: usize = 1024;
+pub const MAX_PAGE_SVG_PATH_BYTES: usize = 128 * 1024;
+pub const MAX_PAGE_DOWNLOADS: usize = 16;
+pub const MAX_DOWNLOAD_LABEL_CHARS: usize = 64;
+const MAX_SVG_VIEWBOX_RATIO: f64 = 100.0;
 const MAX_DATA_IMG_BYTES: usize = 128 * 1024;
 
 const ALLOWED: [&str; 29] = [
@@ -45,9 +54,14 @@ pub struct SvgOp {
     pub y: f64,
     pub w: Option<f64>,
     pub h: Option<f64>,
+    pub rx: Option<f64>,
     pub r: Option<f64>,
     pub points: Option<String>,
     pub fill: String,
+    pub stroke: Option<String>,
+    pub stroke_width: Option<f64>,
+    pub stroke_linecap: Option<String>,
+    pub stroke_linejoin: Option<String>,
     pub opacity: f64,
 }
 
@@ -117,6 +131,8 @@ pub fn sanitize_html(source: &str, site_base: &str, current_path: &str) -> Sanit
     let mut title: Option<String> = None;
     let mut truncated = cut < source.len();
     let mut skip_hidden_depth: usize = 0;
+    let mut page_svg_ops_used: usize = 0;
+    let mut page_svg_path_bytes_used: usize = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -237,10 +253,32 @@ pub fn sanitize_html(source: &str, site_base: &str, current_path: &str) -> Sanit
                 (&input[tag_start..end_i], end_i)
             };
             i = next_i;
-            if skip_hidden_depth == 0 {
-                if let Some(img_block) = sanitize_svg_block(svg_block, attrs, &sheet) {
-                    flush_html_block(&mut out, &mut open, &mut blocks);
-                    blocks.push(img_block);
+            if skip_hidden_depth == 0
+                && page_svg_ops_used < MAX_PAGE_SVG_OPS
+                && page_svg_path_bytes_used < MAX_PAGE_SVG_PATH_BYTES
+            {
+                if let Some(mut img_block) = sanitize_svg_block(svg_block, attrs, &sheet) {
+                    let mut kept_ops = Vec::new();
+                    for op in img_block.ops {
+                        if page_svg_ops_used >= MAX_PAGE_SVG_OPS {
+                            truncated = true;
+                            break;
+                        }
+                        let op_bytes = op.d.as_deref().map(str::len).unwrap_or(0)
+                            + op.points.as_deref().map(str::len).unwrap_or(0);
+                        if page_svg_path_bytes_used.saturating_add(op_bytes) > MAX_PAGE_SVG_PATH_BYTES {
+                            truncated = true;
+                            break;
+                        }
+                        page_svg_ops_used += 1;
+                        page_svg_path_bytes_used = page_svg_path_bytes_used.saturating_add(op_bytes);
+                        kept_ops.push(op);
+                    }
+                    if !kept_ops.is_empty() {
+                        img_block.ops = kept_ops;
+                        flush_html_block(&mut out, &mut open, &mut blocks);
+                        blocks.push(img_block);
+                    }
                 }
             }
             continue;
@@ -304,8 +342,12 @@ pub fn sanitize_html(source: &str, site_base: &str, current_path: &str) -> Sanit
         if allowed == "a" {
             if let Some(raw_href) = extract_attr(attrs, "href") {
                 if let Some(safe_href) = resolve_safe_link(&raw_href, site_base, current_path) {
-                    if let Some(dl) = extract_download_link(&safe_href, attrs, site_base) {
-                        downloads.push(dl);
+                    if downloads.len() < MAX_PAGE_DOWNLOADS {
+                        if let Some(dl) = extract_download_link(&safe_href, attrs, site_base) {
+                            if !downloads.iter().any(|d| d.href == dl.href && d.filename == dl.filename) {
+                                downloads.push(dl);
+                            }
+                        }
                     }
                     out.push_str("<a href=\"");
                     push_escaped(&mut out, &safe_href);
@@ -528,17 +570,10 @@ pub fn resolve_safe_link(raw: &str, site_base: &str, current_path: &str) -> Opti
         return Some(trimmed);
     }
     if lower.starts_with("https://") {
-        let rest = &trimmed[8..];
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        // Require a non-empty hostname without whitespace, embedded user:pass@, or weird chars
-        if authority.is_empty()
-            || authority.contains('@')
-            || authority.chars().any(|c| c.is_whitespace())
-            || !authority.contains('.')
-        {
-            return None;
+        if crate::is_safe_external_https_url(&trimmed) {
+            return Some(trimmed);
         }
-        return Some(trimmed);
+        return None;
     }
     // Reject any other explicit scheme (http:, javascript:, data:, file:, mailto:, basecamp:, etc.)
     if trimmed.contains(':') || trimmed.starts_with("//") || trimmed.starts_with('#') {
@@ -627,7 +662,7 @@ fn flush_html_block(out: &mut String, open: &mut Vec<&'static str>, blocks: &mut
     }
 }
 
-fn find_raw_close(input: &str, start: usize, tag_name: &str) -> (usize, usize) {
+pub(crate) fn find_raw_close(input: &str, start: usize, tag_name: &str) -> (usize, usize) {
     let bytes = input.as_bytes();
     let close_needle = format!("</{tag_name}");
     let lower_rem = input[start..].to_ascii_lowercase();
@@ -801,6 +836,7 @@ fn sanitize_css_prop(key: &str, val: &str) -> Option<(&'static str, String)> {
     match key {
         "color" => sanitize_color(val).map(|c| ("color", c)),
         "fill" => sanitize_color(val).map(|c| ("fill", c)),
+        "stroke" => sanitize_color(val).map(|c| ("stroke", c)),
         "opacity" | "fill-opacity" => val
             .trim()
             .parse::<f64>()
@@ -874,7 +910,7 @@ fn sanitize_font_size(val: &str) -> Option<String> {
     None
 }
 
-fn sanitize_color(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_color(raw: &str) -> Option<String> {
     // Allow first token for shorthand `background: #ffffff none ...`
     let token = raw.split_whitespace().next()?.trim().to_ascii_lowercase();
     if let Some(hex) = token.strip_prefix('#') {
@@ -980,11 +1016,87 @@ fn compute_safe_style(tag: &str, attrs: &str, sheet: &StyleSheet) -> Option<Stri
     Some(joined.join(";"))
 }
 
+/// Sanitizes an inline `<svg>...</svg>` element for the static profile renderer,
+/// reusing the exact same security gate and Canvas op extraction as `sanitize_html`.
+pub(crate) fn sanitize_svg_ops_with_fill(
+    raw_svg: &str,
+    attrs: &str,
+    default_fill: &str,
+    class_fills: &HashMap<String, String>,
+) -> Option<RenderBlock> {
+    let mut sheet = StyleSheet::default();
+    sheet.fg_color = Some(default_fill.to_owned());
+    for (cls, color) in class_fills {
+        let mut map = HashMap::new();
+        map.insert("fill".to_owned(), color.clone());
+        sheet.class_styles.insert(cls.clone(), map);
+    }
+    sanitize_svg_block(raw_svg, attrs, &sheet)
+}
+
+/// Strips only benign standard SVG XML namespace declarations so `http://` check still blocks
+/// every real external URL while allowing standard standalone `.svg` files.
+fn strip_benign_svg_xmlns(lower_svg: &str) -> String {
+    let mut s = lower_svg.to_owned();
+    for pat in [
+        r#"xmlns="http://www.w3.org/2000/svg""#,
+        "xmlns='http://www.w3.org/2000/svg'",
+        r#"xmlns:xlink="http://www.w3.org/1999/xlink""#,
+        "xmlns:xlink='http://www.w3.org/1999/xlink'",
+    ] {
+        s = s.replace(pat, "");
+    }
+    s
+}
+
+/// Sanitizes a standalone `.svg` file (such as `<img src="/assets/mark.svg">`) through the exact
+/// same security gate and Canvas op extraction as inline `<svg>`.
+pub(crate) fn sanitize_standalone_svg(raw_svg: &str, default_fill: &str) -> Option<RenderBlock> {
+    if raw_svg.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let trimmed = raw_svg.trim_start_matches('\u{feff}').trim();
+    let lower_full = trimmed.to_ascii_lowercase();
+    let checked_full = strip_benign_svg_xmlns(&lower_full);
+    if checked_full.contains("<!doctype")
+        || checked_full.contains("<!entity")
+        || checked_full.contains("<script")
+    {
+        return None;
+    }
+    let svg_pos = lower_full.find("<svg")?;
+    let after_open = &trimmed[svg_pos..];
+    let gt = find_tag_end(after_open.as_bytes(), 1)?;
+    let open_body = after_open[1..gt].trim();
+    let is_self_closing = open_body.ends_with('/');
+    let rest = open_body.trim_end_matches('/').trim();
+    let name_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(rest.len());
+    if !rest[..name_end].eq_ignore_ascii_case("svg") {
+        return None;
+    }
+    let attrs = &rest[name_end..];
+    let svg_slice = if is_self_closing {
+        &after_open[..=gt]
+    } else {
+        let (_, end_i) = find_raw_close(after_open, gt + 1, "svg");
+        &after_open[..end_i]
+    };
+    let block = sanitize_svg_ops_with_fill(svg_slice, attrs, default_fill, &HashMap::new())?;
+    if block.kind == "svg" && !block.ops.is_empty() {
+        Some(block)
+    } else {
+        None
+    }
+}
+
 fn sanitize_svg_block(raw_svg: &str, attrs: &str, sheet: &StyleSheet) -> Option<RenderBlock> {
     if raw_svg.len() > MAX_SVG_BYTES {
         return None;
     }
     let lower = raw_svg.to_ascii_lowercase();
+    let lower_no_xmlns = strip_benign_svg_xmlns(&lower);
     // Hard security gate: reject scripts, event handlers, foreignObject, external refs, entities
     const FORBIDDEN_SVG: [&str; 17] = [
         "<script",
@@ -1005,10 +1117,10 @@ fn sanitize_svg_block(raw_svg: &str, attrs: &str, sheet: &StyleSheet) -> Option<
         "url(http",
         "url(data",
     ];
-    if FORBIDDEN_SVG.iter().any(|bad| lower.contains(bad)) {
+    if FORBIDDEN_SVG.iter().any(|bad| lower_no_xmlns.contains(bad)) {
         return None;
     }
-    if contains_event_handler(&lower) {
+    if contains_event_handler(&lower_no_xmlns) {
         return None;
     }
 
@@ -1038,27 +1150,38 @@ fn sanitize_svg_block(raw_svg: &str, attrs: &str, sheet: &StyleSheet) -> Option<
     }
 
     // Parse viewBox or width/height so QML Canvas can size cleanly
-    let (vb_x, vb_y, vb_w, vb_h) = extract_attr(attrs, "viewBox")
-        .and_then(|vb| parse_viewbox_full(&vb))
-        .unwrap_or((0.0, 0.0, 600.0, 120.0));
-    let width = extract_attr(attrs, "width")
-        .and_then(|v| parse_px_u32(&v))
+    let attr_w = extract_attr(attrs, "width").and_then(|v| parse_px_u32(&v));
+    let attr_h = extract_attr(attrs, "height").and_then(|v| parse_px_u32(&v));
+    let (vb_x, vb_y, vb_w, vb_h) = if let Some(vb_raw) = extract_attr(attrs, "viewBox") {
+        parse_viewbox_full(&vb_raw)?
+    } else {
+        let w = attr_w.map(|v| v as f64).unwrap_or(600.0);
+        let h = attr_h.map(|v| v as f64).unwrap_or(120.0);
+        (0.0, 0.0, w, h)
+    };
+    let width = attr_w
         .unwrap_or_else(|| {
             if vb_w < 120.0 {
                 ((vb_w * 10.0).ceil() as u32).min(760)
             } else {
                 (vb_w.ceil() as u32).min(760)
             }
-        });
-    let height = extract_attr(attrs, "height")
-        .and_then(|v| parse_px_u32(&v))
+        })
+        .clamp(1, MAX_SVG_CANVAS_DIM);
+    let height = attr_h
         .unwrap_or_else(|| {
             if vb_w > 0.0 {
-                (((width as f64) * vb_h / vb_w).round() as u32).max(24)
+                let h_f = ((width as f64) * vb_h / vb_w).round();
+                if h_f.is_finite() && h_f >= 1.0 {
+                    (h_f.min(MAX_SVG_CANVAS_DIM as f64)) as u32
+                } else {
+                    1
+                }
             } else {
                 120
             }
-        });
+        })
+        .clamp(1, MAX_SVG_CANVAS_DIM);
 
     let alt = extract_attr(attrs, "aria-label").map(|a| decode_entities(&a));
     let default_fill = resolved_fill
@@ -1139,46 +1262,54 @@ fn sanitize_svg_block(raw_svg: &str, attrs: &str, sheet: &StyleSheet) -> Option<
     })
 }
 
-fn resolve_elem_fill(attrs: &str, default_fill: &str, sheet: &StyleSheet) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaintSpec {
+    Inherit,
+    None,
+    Color(String),
+}
+
+fn parse_paint_value(raw: &str, current_color: &str) -> Option<PaintSpec> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "none" || low == "transparent" {
+        return Some(PaintSpec::None);
+    }
+    if low == "currentcolor" {
+        return Some(PaintSpec::Color(current_color.to_owned()));
+    }
+    sanitize_color(raw).map(PaintSpec::Color)
+}
+
+fn resolve_elem_fill_spec(attrs: &str, current_color: &str, sheet: &StyleSheet) -> PaintSpec {
+    let mut spec = PaintSpec::Inherit;
+    if let Some(cls_attr) = extract_attr(attrs, "class") {
+        for cls in cls_attr.split_whitespace() {
+            if let Some(cls_map) = sheet.class_styles.get(&cls.to_ascii_lowercase()) {
+                if let Some(c) = cls_map.get("fill").or_else(|| cls_map.get("color")) {
+                    spec = PaintSpec::Color(c.clone());
+                }
+            }
+        }
+    }
     if let Some(f) = extract_attr(attrs, "fill") {
-        let low = f.trim().to_ascii_lowercase();
-        if low == "none" || low == "transparent" {
-            return None;
-        }
-        if low == "currentcolor" {
-            return Some(default_fill.to_owned());
-        }
-        if let Some(c) = sanitize_color(&f) {
-            return Some(c);
+        if let Some(p) = parse_paint_value(&f, current_color) {
+            spec = p;
         }
     }
     if let Some(st) = extract_attr(attrs, "style") {
         for (k, v) in parse_css_declarations(&st) {
             if k == "fill" {
-                let low = v.trim().to_ascii_lowercase();
-                if low == "none" || low == "transparent" {
-                    return None;
-                }
-                if let Some(c) = sanitize_color(&v) {
-                    return Some(c);
+                if let Some(p) = parse_paint_value(&v, current_color) {
+                    spec = p;
                 }
             }
         }
     }
-    if let Some(cls_attr) = extract_attr(attrs, "class") {
-        for cls in cls_attr.split_whitespace() {
-            if let Some(cls_map) = sheet.class_styles.get(&cls.to_ascii_lowercase()) {
-                if let Some(c) = cls_map.get("fill").or_else(|| cls_map.get("color")) {
-                    return Some(c.clone());
-                }
-            }
-        }
-    }
-    Some(default_fill.to_owned())
+    spec
 }
 
 fn resolve_elem_opacity(attrs: &str, sheet: &StyleSheet) -> f64 {
-    for key in ["opacity", "fill-opacity"] {
+    for key in ["opacity", "fill-opacity", "stroke-opacity"] {
         if let Some(v) = extract_attr(attrs, key) {
             if let Ok(n) = v.trim().parse::<f64>() {
                 return n.clamp(0.0, 1.0);
@@ -1187,7 +1318,7 @@ fn resolve_elem_opacity(attrs: &str, sheet: &StyleSheet) -> f64 {
     }
     if let Some(st) = extract_attr(attrs, "style") {
         for (k, v) in parse_css_declarations(&st) {
-            if k == "opacity" || k == "fill-opacity" {
+            if k == "opacity" || k == "fill-opacity" || k == "stroke-opacity" {
                 if let Ok(n) = v.trim().parse::<f64>() {
                     return n.clamp(0.0, 1.0);
                 }
@@ -1229,14 +1360,182 @@ fn parse_translate(transform: &str) -> (f64, f64) {
     }
 }
 
+fn sanitize_linecap(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "butt" | "round" | "square") {
+        Some(low)
+    } else {
+        None
+    }
+}
+
+fn sanitize_linejoin(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "miter" | "round" | "bevel") {
+        Some(low)
+    } else {
+        None
+    }
+}
+
+struct StrokeAttrs {
+    stroke: PaintSpec,
+    stroke_width: Option<f64>,
+    stroke_linecap: Option<String>,
+    stroke_linejoin: Option<String>,
+}
+
+fn resolve_elem_stroke(attrs: &str, current_color: &str, sheet: &StyleSheet) -> StrokeAttrs {
+    let mut stroke = PaintSpec::Inherit;
+    let mut stroke_width: Option<f64> = None;
+    let mut stroke_linecap: Option<String> = None;
+    let mut stroke_linejoin: Option<String> = None;
+
+    if let Some(cls_attr) = extract_attr(attrs, "class") {
+        for cls in cls_attr.split_whitespace() {
+            if let Some(cls_map) = sheet.class_styles.get(&cls.to_ascii_lowercase()) {
+                if let Some(c) = cls_map.get("stroke") {
+                    stroke = PaintSpec::Color(c.clone());
+                }
+            }
+        }
+    }
+    if let Some(s) = extract_attr(attrs, "stroke") {
+        if let Some(p) = parse_paint_value(&s, current_color) {
+            stroke = p;
+        }
+    }
+    if let Some(sw) = extract_attr(attrs, "stroke-width") {
+        if let Ok(n) = sw.trim().trim_end_matches("px").parse::<f64>() {
+            if n > 0.0 && n.is_finite() {
+                stroke_width = Some(n.clamp(0.1, 64.0));
+            }
+        }
+    }
+    if let Some(lc) = extract_attr(attrs, "stroke-linecap") {
+        if let Some(v) = sanitize_linecap(&lc) {
+            stroke_linecap = Some(v);
+        }
+    }
+    if let Some(lj) = extract_attr(attrs, "stroke-linejoin") {
+        if let Some(v) = sanitize_linejoin(&lj) {
+            stroke_linejoin = Some(v);
+        }
+    }
+    if let Some(st) = extract_attr(attrs, "style") {
+        for (k, v) in parse_css_declarations(&st) {
+            if k == "stroke" {
+                if let Some(p) = parse_paint_value(&v, current_color) {
+                    stroke = p;
+                }
+            } else if k == "stroke-width" {
+                if let Ok(n) = v.trim().trim_end_matches("px").parse::<f64>() {
+                    if n > 0.0 && n.is_finite() {
+                        stroke_width = Some(n.clamp(0.1, 64.0));
+                    }
+                }
+            } else if k == "stroke-linecap" {
+                if let Some(c) = sanitize_linecap(&v) {
+                    stroke_linecap = Some(c);
+                }
+            } else if k == "stroke-linejoin" {
+                if let Some(j) = sanitize_linejoin(&v) {
+                    stroke_linejoin = Some(j);
+                }
+            }
+        }
+    }
+    StrokeAttrs {
+        stroke,
+        stroke_width,
+        stroke_linecap,
+        stroke_linejoin,
+    }
+}
+
+#[derive(Clone)]
+struct SvgGroupState {
+    fill: Option<String>,
+    fill_none: bool,
+    stroke: Option<String>,
+    stroke_width: Option<f64>,
+    stroke_linecap: Option<String>,
+    stroke_linejoin: Option<String>,
+    opacity: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl SvgGroupState {
+    fn derive(&self, attrs: &str, default_fill: &str, sheet: &StyleSheet) -> Self {
+        let mut g_fill = self.fill.clone();
+        let mut g_fill_none = self.fill_none;
+        match resolve_elem_fill_spec(attrs, default_fill, sheet) {
+            PaintSpec::None => {
+                g_fill = None;
+                g_fill_none = true;
+            }
+            PaintSpec::Color(c) => {
+                g_fill = Some(c);
+                g_fill_none = false;
+            }
+            PaintSpec::Inherit => {}
+        }
+        let st_attrs = resolve_elem_stroke(attrs, default_fill, sheet);
+        let g_stroke = match st_attrs.stroke {
+            PaintSpec::None => None,
+            PaintSpec::Color(c) => Some(c),
+            PaintSpec::Inherit => self.stroke.clone(),
+        };
+        let g_op = resolve_elem_opacity(attrs, sheet);
+        let (tx, ty) = extract_attr(attrs, "transform")
+            .map(|t| parse_translate(&t))
+            .unwrap_or((0.0, 0.0));
+        Self {
+            fill: g_fill,
+            fill_none: g_fill_none,
+            stroke: g_stroke,
+            stroke_width: st_attrs.stroke_width.or(self.stroke_width),
+            stroke_linecap: st_attrs.stroke_linecap.or_else(|| self.stroke_linecap.clone()),
+            stroke_linejoin: st_attrs.stroke_linejoin.or_else(|| self.stroke_linejoin.clone()),
+            opacity: (self.opacity * g_op).clamp(0.0, 1.0),
+            tx: self.tx + tx,
+            ty: self.ty + ty,
+        }
+    }
+}
+
+struct ResolvedSvgPaint {
+    fill: String,
+    stroke: Option<String>,
+    stroke_width: Option<f64>,
+    stroke_linecap: Option<String>,
+    stroke_linejoin: Option<String>,
+}
+
 fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet) -> Vec<SvgOp> {
     let mut defs: HashMap<String, String> = HashMap::new();
     let mut ops: Vec<SvgOp> = Vec::new();
+    let mut root_state = SvgGroupState {
+        fill: Some(default_fill.to_owned()),
+        fill_none: false,
+        stroke: None,
+        stroke_width: None,
+        stroke_linecap: None,
+        stroke_linejoin: None,
+        opacity: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let mut groups: Vec<SvgGroupState> = Vec::new();
     let bytes = raw_svg.as_bytes();
     let mut in_defs = false;
+    let mut seen_root_svg = false;
+    let mut use_expansions: usize = 0;
+    let mut total_path_bytes: usize = 0;
     let mut i = 0;
 
-    while i < bytes.len() && ops.len() < 512 {
+    while i < bytes.len() && ops.len() < MAX_SVG_OPS {
         if bytes[i] != b'<' {
             i += 1;
             continue;
@@ -1250,6 +1549,7 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
             continue;
         }
         let is_close = tag_body.starts_with('/');
+        let is_self_closing = !is_close && tag_body.ends_with('/');
         let rest = if is_close {
             tag_body[1..].trim_start()
         } else {
@@ -1261,43 +1561,111 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
         let tag = rest[..name_end].to_ascii_lowercase();
         let attrs = &rest[name_end..];
 
+        if tag == "svg" && !in_defs && !is_close && !seen_root_svg {
+            seen_root_svg = true;
+            root_state = root_state.derive(attrs, default_fill, sheet);
+            continue;
+        }
         if tag == "defs" {
             in_defs = !is_close;
+            continue;
+        }
+        if tag == "g" && !in_defs {
+            if is_close {
+                groups.pop();
+            } else if !is_self_closing {
+                let parent = groups.last().unwrap_or(&root_state).clone();
+                groups.push(parent.derive(attrs, default_fill, sheet));
+            }
             continue;
         }
         if is_close {
             continue;
         }
 
+        let grp = groups.last().unwrap_or(&root_state);
+        let grp_tx = grp.tx;
+        let grp_ty = grp.ty;
+        let grp_op = grp.opacity;
+        let eff_current_color = grp.fill.as_deref().unwrap_or(default_fill);
+
+        let resolve_paint = |a: &str| -> Option<ResolvedSvgPaint> {
+            let fill_opt = match resolve_elem_fill_spec(a, eff_current_color, sheet) {
+                PaintSpec::None => None,
+                PaintSpec::Color(c) => Some(c),
+                PaintSpec::Inherit => {
+                    if grp.fill_none {
+                        None
+                    } else {
+                        grp.fill.clone().or_else(|| Some(default_fill.to_owned()))
+                    }
+                }
+            };
+            let st_attrs = resolve_elem_stroke(a, eff_current_color, sheet);
+            let stroke = match st_attrs.stroke {
+                PaintSpec::None => None,
+                PaintSpec::Color(c) => Some(c),
+                PaintSpec::Inherit => grp.stroke.clone(),
+            };
+            let stroke_width = st_attrs.stroke_width.or(grp.stroke_width);
+            let stroke_linecap = st_attrs.stroke_linecap.or_else(|| grp.stroke_linecap.clone());
+            let stroke_linejoin = st_attrs.stroke_linejoin.or_else(|| grp.stroke_linejoin.clone());
+            if fill_opt.is_none() && stroke.is_none() {
+                None
+            } else {
+                Some(ResolvedSvgPaint {
+                    fill: fill_opt.unwrap_or_default(),
+                    stroke,
+                    stroke_width,
+                    stroke_linecap,
+                    stroke_linejoin,
+                })
+            }
+        };
+
         if tag == "path" {
             let Some(d) = extract_attr(attrs, "d") else {
                 continue;
             };
             if let Some(id) = extract_attr(attrs, "id") {
-                defs.insert(id.trim().to_owned(), d.clone());
+                if defs.len() < 128 && d.len() <= MAX_SVG_TOTAL_PATH_BYTES {
+                    defs.insert(id.trim().to_owned(), d.clone());
+                }
             }
             if in_defs {
                 continue;
             }
-            let Some(fill) = resolve_elem_fill(attrs, default_fill, sheet) else {
+            if total_path_bytes.saturating_add(d.len()) > MAX_SVG_TOTAL_PATH_BYTES {
+                continue;
+            }
+            let Some(paint) = resolve_paint(attrs) else {
                 continue;
             };
             let (tx, ty) = extract_attr(attrs, "transform")
                 .map(|t| parse_translate(&t))
                 .unwrap_or((0.0, 0.0));
+            total_path_bytes = total_path_bytes.saturating_add(d.len());
             ops.push(SvgOp {
                 op: "path".to_owned(),
                 d: Some(d),
-                x: tx,
-                y: ty,
+                x: tx + grp_tx,
+                y: ty + grp_ty,
                 w: None,
                 h: None,
+                rx: None,
                 r: None,
                 points: None,
-                fill,
-                opacity: resolve_elem_opacity(attrs, sheet),
+                fill: paint.fill,
+                stroke: paint.stroke,
+                stroke_width: paint.stroke_width,
+                stroke_linecap: paint.stroke_linecap,
+                stroke_linejoin: paint.stroke_linejoin,
+                opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
             });
         } else if tag == "use" && !in_defs {
+            if use_expansions >= MAX_SVG_USE_EXPANSIONS {
+                continue;
+            }
             let href = extract_attr(attrs, "href")
                 .or_else(|| extract_attr(attrs, "xlink:href"))
                 .unwrap_or_default();
@@ -1305,7 +1673,10 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
             let Some(d) = defs.get(id).cloned() else {
                 continue;
             };
-            let Some(fill) = resolve_elem_fill(attrs, default_fill, sheet) else {
+            if total_path_bytes.saturating_add(d.len()) > MAX_SVG_TOTAL_PATH_BYTES {
+                continue;
+            }
+            let Some(paint) = resolve_paint(attrs) else {
                 continue;
             };
             let x = extract_attr(attrs, "x")
@@ -1317,20 +1688,27 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
             let (tx, ty) = extract_attr(attrs, "transform")
                 .map(|t| parse_translate(&t))
                 .unwrap_or((0.0, 0.0));
+            use_expansions += 1;
+            total_path_bytes = total_path_bytes.saturating_add(d.len());
             ops.push(SvgOp {
                 op: "path".to_owned(),
                 d: Some(d),
-                x: x + tx,
-                y: y + ty,
+                x: x + tx + grp_tx,
+                y: y + ty + grp_ty,
                 w: None,
                 h: None,
+                rx: None,
                 r: None,
                 points: None,
-                fill,
-                opacity: resolve_elem_opacity(attrs, sheet),
+                fill: paint.fill,
+                stroke: paint.stroke,
+                stroke_width: paint.stroke_width,
+                stroke_linecap: paint.stroke_linecap,
+                stroke_linejoin: paint.stroke_linejoin,
+                opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
             });
         } else if tag == "rect" && !in_defs {
-            let Some(fill) = resolve_elem_fill(attrs, default_fill, sheet) else {
+            let Some(paint) = resolve_paint(attrs) else {
                 continue;
             };
             let x = extract_attr(attrs, "x")
@@ -1345,22 +1723,31 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
             let Some(h) = extract_attr(attrs, "height").and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok()) else {
                 continue;
             };
+            let rx = extract_attr(attrs, "rx")
+                .or_else(|| extract_attr(attrs, "ry"))
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+                .filter(|&v| v > 0.0 && v.is_finite());
             if w > 0.0 && h > 0.0 {
                 ops.push(SvgOp {
                     op: "rect".to_owned(),
                     d: None,
-                    x,
-                    y,
+                    x: x + grp_tx,
+                    y: y + grp_ty,
                     w: Some(w),
                     h: Some(h),
+                    rx,
                     r: None,
                     points: None,
-                    fill,
-                    opacity: resolve_elem_opacity(attrs, sheet),
+                    fill: paint.fill,
+                    stroke: paint.stroke,
+                    stroke_width: paint.stroke_width,
+                    stroke_linecap: paint.stroke_linecap,
+                    stroke_linejoin: paint.stroke_linejoin,
+                    opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
                 });
             }
         } else if tag == "circle" && !in_defs {
-            let Some(fill) = resolve_elem_fill(attrs, default_fill, sheet) else {
+            let Some(paint) = resolve_paint(attrs) else {
                 continue;
             };
             let cx = extract_attr(attrs, "cx")
@@ -1376,36 +1763,117 @@ fn extract_svg_canvas_ops(raw_svg: &str, default_fill: &str, sheet: &StyleSheet)
                 ops.push(SvgOp {
                     op: "circle".to_owned(),
                     d: None,
-                    x: cx,
-                    y: cy,
+                    x: cx + grp_tx,
+                    y: cy + grp_ty,
                     w: None,
                     h: None,
+                    rx: None,
                     r: Some(r),
                     points: None,
-                    fill,
-                    opacity: resolve_elem_opacity(attrs, sheet),
+                    fill: paint.fill,
+                    stroke: paint.stroke,
+                    stroke_width: paint.stroke_width,
+                    stroke_linecap: paint.stroke_linecap,
+                    stroke_linejoin: paint.stroke_linejoin,
+                    opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
                 });
             }
         } else if tag == "polygon" && !in_defs {
-            let Some(fill) = resolve_elem_fill(attrs, default_fill, sheet) else {
+            let Some(paint) = resolve_paint(attrs) else {
                 continue;
             };
             let Some(pts) = extract_attr(attrs, "points") else {
                 continue;
             };
-            if !pts.trim().is_empty() {
+            if !pts.trim().is_empty() && total_path_bytes.saturating_add(pts.len()) <= MAX_SVG_TOTAL_PATH_BYTES {
+                total_path_bytes = total_path_bytes.saturating_add(pts.len());
                 ops.push(SvgOp {
                     op: "polygon".to_owned(),
                     d: None,
-                    x: 0.0,
-                    y: 0.0,
+                    x: grp_tx,
+                    y: grp_ty,
                     w: None,
                     h: None,
+                    rx: None,
                     r: None,
                     points: Some(pts),
-                    fill,
-                    opacity: resolve_elem_opacity(attrs, sheet),
+                    fill: paint.fill,
+                    stroke: paint.stroke,
+                    stroke_width: paint.stroke_width,
+                    stroke_linecap: paint.stroke_linecap,
+                    stroke_linejoin: paint.stroke_linejoin,
+                    opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
                 });
+            }
+        } else if tag == "line" && !in_defs {
+            let st_attrs = resolve_elem_stroke(attrs, eff_current_color, sheet);
+            let stroke = match st_attrs.stroke {
+                PaintSpec::None => None,
+                PaintSpec::Color(c) => Some(c),
+                PaintSpec::Inherit => grp.stroke.clone(),
+            };
+            let Some(stroke_col) = stroke else {
+                continue;
+            };
+            let x1 = extract_attr(attrs, "x1").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let y1 = extract_attr(attrs, "y1").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let x2 = extract_attr(attrs, "x2").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let y2 = extract_attr(attrs, "y2").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            ops.push(SvgOp {
+                op: "path".to_owned(),
+                d: Some(format!("M{x1} {y1}L{x2} {y2}")),
+                x: grp_tx,
+                y: grp_ty,
+                w: None,
+                h: None,
+                rx: None,
+                r: None,
+                points: None,
+                fill: String::new(),
+                stroke: Some(stroke_col),
+                stroke_width: st_attrs.stroke_width.or(grp.stroke_width).or(Some(1.0)),
+                stroke_linecap: st_attrs.stroke_linecap.or_else(|| grp.stroke_linecap.clone()),
+                stroke_linejoin: st_attrs.stroke_linejoin.or_else(|| grp.stroke_linejoin.clone()),
+                opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
+            });
+        } else if tag == "polyline" && !in_defs {
+            let Some(paint) = resolve_paint(attrs) else {
+                continue;
+            };
+            let Some(pts) = extract_attr(attrs, "points") else {
+                continue;
+            };
+            let nums: Vec<&str> = pts
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if nums.len() >= 4 {
+                let mut d = format!("M{} {}", nums[0], nums[1]);
+                let mut idx = 2;
+                while idx + 1 < nums.len() && d.len() < MAX_SVG_TOTAL_PATH_BYTES {
+                    d.push_str(&format!(" L{} {}", nums[idx], nums[idx + 1]));
+                    idx += 2;
+                }
+                if total_path_bytes.saturating_add(d.len()) <= MAX_SVG_TOTAL_PATH_BYTES {
+                    total_path_bytes = total_path_bytes.saturating_add(d.len());
+                    ops.push(SvgOp {
+                        op: "path".to_owned(),
+                        d: Some(d),
+                        x: grp_tx,
+                        y: grp_ty,
+                        w: None,
+                        h: None,
+                        rx: None,
+                        r: None,
+                        points: None,
+                        fill: paint.fill,
+                        stroke: paint.stroke,
+                        stroke_width: paint.stroke_width,
+                        stroke_linecap: paint.stroke_linecap,
+                        stroke_linejoin: paint.stroke_linejoin,
+                        opacity: (resolve_elem_opacity(attrs, sheet) * grp_op).clamp(0.0, 1.0),
+                    });
+                }
             }
         }
     }
@@ -1477,13 +1945,17 @@ fn sanitize_img_block(attrs: &str, site_base: &str, current_path: &str) -> Optio
     })
 }
 
-fn has_attr_flag(attrs: &str, target: &str) -> bool {
+pub(crate) fn has_attr_flag(attrs: &str, target: &str) -> bool {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
+        let loop_start = i;
         let name_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -1496,7 +1968,7 @@ fn has_attr_flag(attrs: &str, target: &str) -> bool {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let matched = name.eq_ignore_ascii_case(target);
+        let matched = !name.is_empty() && name.eq_ignore_ascii_case(target);
         if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1520,14 +1992,25 @@ fn has_attr_flag(attrs: &str, target: &str) -> bool {
         if matched {
             return true;
         }
+        if i == loop_start {
+            i += 1;
+        }
     }
     false
 }
 
-fn extract_download_link(safe_href: &str, attrs: &str, site_base: &str) -> Option<DownloadLink> {
+pub(crate) fn sanitize_filename_display(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !crate::links::is_bidi_or_control(c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn extract_download_link(safe_href: &str, attrs: &str, site_base: &str) -> Option<DownloadLink> {
     let explicit_dl = has_attr_flag(attrs, "download");
     let dl_val = extract_attr(attrs, "download")
-        .map(|v| decode_entities(v.trim()))
+        .map(|v| sanitize_filename_display(&decode_entities(v.trim())))
         .unwrap_or_default();
 
     if safe_href.len() >= 6 && safe_href[..6].eq_ignore_ascii_case("cid://") {
@@ -1540,11 +2023,12 @@ fn extract_download_link(safe_href: &str, attrs: &str, site_base: &str) -> Optio
         } else {
             format!("{}.bin", &cid[..cid.len().min(12)])
         };
+        let label: String = filename.chars().take(MAX_DOWNLOAD_LABEL_CHARS).collect();
         return Some(DownloadLink {
             href: format!("cid://{cid}"),
             cid: Some(cid.to_owned()),
             path: None,
-            label: filename.clone(),
+            label,
             filename,
         });
     }
@@ -1556,17 +2040,22 @@ fn extract_download_link(safe_href: &str, attrs: &str, site_base: &str) -> Optio
             if !explicit_dl && !crate::links::is_binary_download_path(clean_rel) {
                 return None;
             }
-            let fallback_name = clean_rel.rsplit('/').next().unwrap_or("download.bin");
+            let fallback_name = sanitize_filename_display(
+                clean_rel.rsplit('/').next().unwrap_or("download.bin"),
+            );
             let filename = if !dl_val.is_empty() {
                 dl_val
+            } else if !fallback_name.is_empty() {
+                fallback_name
             } else {
-                fallback_name.to_owned()
+                "download.bin".to_owned()
             };
+            let label: String = filename.chars().take(MAX_DOWNLOAD_LABEL_CHARS).collect();
             return Some(DownloadLink {
                 href: safe_href.to_owned(),
                 cid: None,
                 path: Some(clean_rel.to_owned()),
-                label: filename.clone(),
+                label,
                 filename,
             });
         }
@@ -1644,14 +2133,22 @@ fn parse_viewbox_full(vb: &str) -> Option<(f64, f64, f64, f64)> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<f64>().ok())
         .collect();
-    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+    if nums.len() == 4
+        && nums.iter().all(|v| v.is_finite())
+        && nums[2] >= 1e-3
+        && nums[3] >= 1e-3
+        && nums[2] <= 1e6
+        && nums[3] <= 1e6
+        && (nums[2] / nums[3]) <= MAX_SVG_VIEWBOX_RATIO
+        && (nums[3] / nums[2]) <= MAX_SVG_VIEWBOX_RATIO
+    {
         Some((nums[0], nums[1], nums[2], nums[3]))
     } else {
         None
     }
 }
 
-fn parse_px_u32(raw: &str) -> Option<u32> {
+pub(crate) fn parse_px_u32(raw: &str) -> Option<u32> {
     let clean = raw.trim().trim_end_matches("px").trim();
     let v: f32 = clean.parse().ok()?;
     if v > 0.0 && v <= 2000.0 {
@@ -1718,14 +2215,14 @@ fn push_md_inline(out: &mut String, text: &str, site_base: &str, current_path: &
     }
 }
 
-fn memchr(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+pub(crate) fn memchr(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
     bytes[start..]
         .iter()
         .position(|&b| b == needle)
         .map(|off| start + off)
 }
 
-fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut quote: Option<u8> = None;
     let mut i = start;
     while i < bytes.len() {
@@ -1741,13 +2238,17 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn extract_attr(attrs: &str, target: &str) -> Option<String> {
+pub(crate) fn extract_attr(attrs: &str, target: &str) -> Option<String> {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
+        let loop_start = i;
         let name_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -1761,6 +2262,9 @@ fn extract_attr(attrs: &str, target: &str) -> Option<String> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            if i == loop_start {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -1789,14 +2293,17 @@ fn extract_attr(attrs: &str, target: &str) -> Option<String> {
             }
             &attrs[start..i]
         };
-        if name.eq_ignore_ascii_case(target) {
+        if !name.is_empty() && name.eq_ignore_ascii_case(target) {
             return Some(val.to_owned());
+        }
+        if i == loop_start {
+            i += 1;
         }
     }
     None
 }
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
@@ -1867,7 +2374,7 @@ fn decode_single_entity(ent: &str) -> Option<String> {
     Some(mapped.to_owned())
 }
 
-fn push_escaped(out: &mut String, text: &str) {
+pub(crate) fn push_escaped(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -2018,5 +2525,180 @@ mod tests {
             resolve_safe_link("./guide.html#section-2", "lns://nameswallet", "/browser/index.html").as_deref(),
             Some("lns://nameswallet/browser/guide.html#section-2")
         );
+    }
+
+    #[test]
+    fn standalone_svg_allows_svg_xmlns_rounded_rect_and_stroke_but_blocks_external_urls() {
+        let logo = r##"<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28">
+  <rect x="0" y="0" width="28" height="28" rx="6" fill="#e8662f"/>
+  <path d="M7 20V8h3l5 7V8h3v12h-3l-5-7v7z" fill="#1b1a17"/>
+  <circle cx="14" cy="14" r="10" fill="none" stroke="#ffffff" stroke-width="2"/>
+</svg>"##;
+        let block = sanitize_standalone_svg(logo, "#1b1a17").expect("valid standalone svg");
+        assert_eq!(block.kind, "svg");
+        assert_eq!(block.width, Some(28));
+        assert_eq!(block.height, Some(28));
+        assert_eq!(block.vb_w, Some(28.0));
+        assert_eq!(block.vb_h, Some(28.0));
+        assert_eq!(block.ops.len(), 3);
+        assert_eq!(block.ops[0].rx, Some(6.0));
+        assert_eq!(block.ops[0].fill, "#e8662f");
+        assert_eq!(block.ops[2].fill, "");
+        assert_eq!(block.ops[2].stroke.as_deref(), Some("#ffffff"));
+        assert_eq!(block.ops[2].stroke_width, Some(2.0));
+
+        // External http:// URL outside xmlns is still strictly blocked
+        let hostile = r##"<svg xmlns="http://www.w3.org/2000/svg"><a href="http://evil.example"><rect width="10" height="10" fill="#000"/></a></svg>"##;
+        assert!(sanitize_standalone_svg(hostile, "#000000").is_none());
+        let scripted = r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>"#;
+        assert!(sanitize_standalone_svg(scripted, "#000000").is_none());
+    }
+
+    #[test]
+    fn outlined_svg_shapes_keep_stroked_paths_rects_caps_joins_and_root_inheritance() {
+        // 1. Exact mark.svg pattern: filled rounded rect + fill="none" stroked path
+        let mark = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28"><rect x="1" y="1" width="26" height="26" rx="7" fill="#1b1a17"/><path d="M8 20V8l12 12V8" stroke="#f6f4ef" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"##;
+        let block = sanitize_standalone_svg(mark, "#1b1a17").expect("outlined mark svg");
+        assert_eq!(block.ops.len(), 2);
+        assert_eq!(block.ops[0].op, "rect");
+        assert_eq!(block.ops[0].rx, Some(7.0));
+        assert_eq!(block.ops[0].fill, "#1b1a17");
+        assert_eq!(block.ops[1].op, "path");
+        assert_eq!(block.ops[1].fill, "");
+        assert_eq!(block.ops[1].stroke.as_deref(), Some("#f6f4ef"));
+        assert_eq!(block.ops[1].stroke_width, Some(2.4));
+        assert_eq!(block.ops[1].stroke_linecap.as_deref(), Some("round"));
+        assert_eq!(block.ops[1].stroke_linejoin.as_deref(), Some("round"));
+
+        // 2. Root <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        let icon = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="bevel"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8"/><path d="M12 8v8" stroke="none" fill="#e8662f"/></svg>"##;
+        let ib = sanitize_standalone_svg(icon, "#1b1a17").expect("root-inherited outlined icon");
+        assert_eq!(ib.ops.len(), 3);
+        assert_eq!(ib.ops[0].op, "rect");
+        assert_eq!(ib.ops[0].fill, "");
+        assert_eq!(ib.ops[0].stroke.as_deref(), Some("#1b1a17"));
+        assert_eq!(ib.ops[0].stroke_width, Some(2.0));
+        assert_eq!(ib.ops[0].stroke_linecap.as_deref(), Some("round"));
+        assert_eq!(ib.ops[0].stroke_linejoin.as_deref(), Some("bevel"));
+        assert_eq!(ib.ops[1].op, "path");
+        assert_eq!(ib.ops[1].fill, "");
+        assert_eq!(ib.ops[1].stroke.as_deref(), Some("#1b1a17"));
+        // Explicit stroke="none" overrides inherited root stroke
+        assert_eq!(ib.ops[2].fill, "#e8662f");
+        assert_eq!(ib.ops[2].stroke, None);
+    }
+
+    #[test]
+    fn security_finding2_attr_scanners_terminate_on_slash_and_malformed_fuzz_inputs() {
+        // Direct PoCs from security review
+        assert_eq!(extract_attr(" / x", "x"), None);
+        assert_eq!(extract_attr("a/b=1", "b").as_deref(), Some("1"));
+        assert!(has_attr_flag(" / x", "x"));
+        assert!(has_attr_flag("a/b", "b"));
+        let _ = sanitize_html("<p / x><div a/b><a / download href=\"./f.lgx\">x</a><svg a/b></svg>", "lns://demo", "/");
+        let _ = sanitize_standalone_svg("<svg a/b><path / d=\"M0 0h1\"/></svg>", "#000000");
+
+        // Fuzz-style exhaustive sweep over many short malformed attribute strings
+        let alphabet: [&str; 9] = ["/", "=", " ", "\"", "'", "a", "x", "download", "href"];
+        let mut cases = Vec::new();
+        for &a in &alphabet {
+            cases.push(a.to_owned());
+            for &b in &alphabet {
+                cases.push(format!("{a}{b}"));
+                for &c in &alphabet {
+                    cases.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        assert!(cases.len() > 700);
+        for raw in &cases {
+            let _ = extract_attr(raw, "href");
+            let _ = has_attr_flag(raw, "download");
+            let html = format!("<a {raw}>t</a><img {raw}><svg {raw}><path {raw}/></svg>");
+            let _ = sanitize_html(&html, "lns://demo", "/");
+        }
+    }
+
+    #[test]
+    fn security_finding9_svg_use_amplification_and_extreme_viewbox_are_capped() {
+        // 1. <use> amplification bomb: 20 KiB path referenced 200 times
+        let big_d = format!("M0 0{}", " h1 v1".repeat(3300)); // ~19.8 KiB
+        let mut svg_bomb = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><path id="p" d="{big_d}"/></defs>"##
+        );
+        for _ in 0..200 {
+            svg_bomb.push_str(r##"<use href="#p" fill="#000"/>"##);
+        }
+        svg_bomb.push_str("</svg>");
+        assert!(svg_bomb.len() <= MAX_SVG_BYTES);
+        let block = sanitize_standalone_svg(&svg_bomb, "#000000").expect("valid svg capped");
+        let total_d_bytes: usize = block
+            .ops
+            .iter()
+            .filter_map(|op| op.d.as_deref())
+            .map(str::len)
+            .sum();
+        assert!(
+            total_d_bytes <= MAX_SVG_TOTAL_PATH_BYTES,
+            "total SVG path bytes {total_d_bytes} exceeded cap {MAX_SVG_TOTAL_PATH_BYTES}"
+        );
+        assert!(block.ops.len() <= MAX_SVG_USE_EXPANSIONS);
+        assert!(block.ops.len() <= 4, "20 KiB path should expand at most 3 times under 64 KiB cap");
+
+        // 2. Small path referenced 200 times still hits MAX_SVG_USE_EXPANSIONS (64)
+        let mut many_uses = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><path id="s" d="M0 0h1v1z"/></defs>"##,
+        );
+        for _ in 0..200 {
+            many_uses.push_str(r##"<use href="#s" fill="#000"/>"##);
+        }
+        many_uses.push_str("</svg>");
+        let block2 = sanitize_standalone_svg(&many_uses, "#000000").unwrap();
+        assert_eq!(block2.ops.len(), MAX_SVG_USE_EXPANSIONS);
+
+        // 3. Extreme viewBox ratio bomb (`0 0 0.0001 100000`) is rejected
+        let giant_vb = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0.0001 100000"><rect width="1" height="1" fill="#000"/></svg>"##;
+        assert!(
+            sanitize_standalone_svg(giant_vb, "#000000").is_none(),
+            "extreme viewBox aspect ratio must be rejected"
+        );
+    }
+
+    #[test]
+    fn security_round2_bidi_filename_stripping_downloads_cap_and_page_svg_cap() {
+        // New 7: BiDi RLO (&#x202E;) and control chars stripped from extracted download filename
+        let rlo_html = r#"<html><body><a href="./payload.command" download="Report_&#x202E;fdp.command">Get</a></body></html>"#;
+        let s = sanitize_html(rlo_html, "lns://demo", "/");
+        assert_eq!(s.downloads.len(), 1);
+        assert_eq!(s.downloads[0].filename, "Report_fdp.command");
+        assert!(!s.downloads[0].filename.contains('\u{202E}'));
+
+        // New 5: downloads capped at MAX_PAGE_DOWNLOADS (16) and label truncated
+        let mut many_dl = String::from("<html><body>");
+        for i in 0..100 {
+            many_dl.push_str(&format!(
+                r#"<a href="./f{i}.lgx" download="file_{i}_{}.lgx">dl</a>"#,
+                "x".repeat(100)
+            ));
+        }
+        many_dl.push_str("</body></html>");
+        let s2 = sanitize_html(&many_dl, "lns://demo", "/");
+        assert_eq!(s2.downloads.len(), MAX_PAGE_DOWNLOADS);
+        assert!(s2.downloads[0].label.chars().count() <= MAX_DOWNLOAD_LABEL_CHARS);
+
+        // New 4: multiple inline <svg> blocks respect page-wide MAX_PAGE_SVG_OPS
+        let mut many_svg = String::from("<html><body>");
+        for _ in 0..20 {
+            many_svg.push_str(r##"<svg viewBox="0 0 100 100">"##);
+            for j in 0..100 {
+                many_svg.push_str(&format!(r##"<rect x="{j}" y="0" width="1" height="1" fill="#000"/>"##));
+            }
+            many_svg.push_str("</svg>");
+        }
+        many_svg.push_str("</body></html>");
+        let s3 = sanitize_html(&many_svg, "lns://demo", "/");
+        let total_ops: usize = s3.blocks.iter().map(|b| b.ops.len()).sum();
+        assert!(total_ops <= MAX_PAGE_SVG_OPS, "expected <= {MAX_PAGE_SVG_OPS} total ops, got {total_ops}");
     }
 }

@@ -1,76 +1,208 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  addOrUpdateBookmark,
   answer,
+  assetRefKey,
   base64DecodedLength,
   base64ToBytes,
-  buildLoopbackEntryUrl,
+  beginTabNavigationState,
+  boundedCacheSet,
+  buildFallbackStaticTree,
   buildProfileEntries,
   buildPublishDeepLink,
   buildSaveTargetPath,
   bytesToBase64,
   bytesToUtf8,
   bytesToUtf8Strict,
+  canCoalesceDownload,
   canTabGoBack,
   canTabGoForward,
+  clampCanvasDim,
   clampWindowGeometry,
   clampZoomPercent,
-  classifyWebViewUrl,
   closeTabState,
   cmpCodePoint,
+  computeFlexColChildShrink,
+  computeFlexColHorizPass,
+  computeFlexColNaturalHeight,
+  computeFlexColVertPass,
+  computeFlexHorizPass,
+  computeFlexNaturalLinesHeight,
+  computeFlexNaturalWidth,
+  computeFlexRowLayout,
+  computeFlexVertPass,
+  computeGradientMeta,
+  computeGridLayout,
+  computeGridTrackWidths,
+  computeImageSourceSizeCap,
+  computeLineHeightPx,
+  computeResolvedBoxWidth,
+  computeTargetBoxWidth,
+  consumeImagePixelBudget,
+  consumeSvgWorkBudget,
+  countStaticTreeMatches,
+  countStaticTreeSvgWork,
   countTextMatches,
+  createDownloadRegistry,
+  createPageAssetBudget,
+  createPrefetchPool,
   createSafeMap,
+  createSaveRegistry,
   createTab,
+  DEFAULT_FAVORITES,
+  DEFAULT_MAX_CONCURRENT_PREFETCH,
+  DEFAULT_STORAGE_SEED_PEERS,
   drawSvgToCanvas,
+  enqueuePrefetchTask,
+  errorTabState,
   escapeHtml,
+  extractHtmlImageRefs,
+  extractHtmlStylesheetRefs,
   extractRecentSites,
   extractSiteInfo,
+  extractStaticTreeText,
   extractSvgCanvasOps,
+  fileUrlToLocalPath,
+  filterHistoryEntries,
+  filterVerifiedBarDownloads,
+  findActiveDownloadBySession,
+  findCoalesceableDownload,
   findPinnedSha256,
+  finishPrefetchTask,
+  formatBadgeState,
+  formatExhaustedStorageError,
+  formatHistoryDayLabel,
+  formatHistoryTime,
   formatLinksList,
+  formatStaleVersionBanner,
   formatStorageFetchError,
+  formatStorageRetryNotice,
   formatTabTitle,
   formatUnreachableCidError,
+  formatVersionTime,
   formatWindowTitle,
+  getAvatarUrlForName,
   getCachedImageEntry,
   getCachedLinksEntry,
+  getLastVerifiedSiteForName,
+  getStorageDownloadTimeoutMs,
+  getStorageRetryDelayMs,
+  getTabBackList,
+  getTabForwardList,
+  groupHistoryByDay,
+  hasActiveDownloadsInRegistry,
+  hasActiveSaves,
+  hasBidiOrControlChars,
+  hasConflictingActiveDownload,
+  hasDifferentVerifiedRoot,
+  INTERNAL_HISTORY_URL,
+  INTERNAL_HOME_URL,
   isArrayLike,
   isBinaryDownloadPath,
   isBookmarked,
   isBusyReply,
+  isCandidateAvatarDataUrl,
   isExternalHttpsUrl,
+  isGenericFontFamily,
   isLinksContentType,
   isLinksListText,
+  isNonRetryableStorageError,
   isPort8080Url,
+  isPrivateSiteFontName,
+  isReservedChromeFontFamily,
   isStaleDownload,
+  isSvgBytes,
+  isSvgPath,
+  isTransientBusyNotice,
+  isTransparentColor,
   isValidName,
   isValidSegmentName,
+  isValidSha256,
+  keepStaleOnUpdateFailureTabState,
+  listActiveDownloads,
+  listActiveSaves,
+  MAX_AVATAR_DATA_URL_BYTES,
+  MAX_DECODED_IMAGE_DIM,
+  MAX_DOWNLOADS_BAR_ITEMS,
+  MAX_DOWNLOAD_LABEL_LEN,
+  MAX_IMAGE_DIM,
   MAX_LINKS_ENTRIES,
   MAX_LINKS_LIST_BYTES,
+  MAX_NAV_DROPDOWN_ITEMS,
+  MAX_PAGE_IMAGE_PIXELS,
+  MAX_PAGE_SVG_OPS,
+  MAX_PAGE_SVG_PATH_BYTES,
+  MAX_SVG_CANVAS_DIM,
+  MAX_SVG_OPS,
+  MAX_SVG_POLYGON_TOKENS,
+  MAX_SVG_USE_EXPANSIONS,
+  MAX_URL_BYTES,
+  measureSvgPatchWork,
   normalizeModuleValue,
   normalizeName,
   normalizePath,
+  normalizeVerifiedSiteRecord,
+  noSiteTabState,
+  notFoundTabState,
+  parseImageDimensions,
   parseLinksList,
-  parseQueryString,
+  parseStandaloneSvgToNodePatch,
   parseStorageEventPayload,
   parseStoragePeers,
   parseUrl,
+  patchStaticDocAssets,
+  prepareDownloadConfirmation,
   pushTabHistory,
+  qtColor,
   recordHistoryEntry,
+  recordLastVerifiedSite,
+  registerActiveDownload,
+  registerActiveSave,
+  removeActiveDownload,
+  removeActiveSave,
+  removeBookmark,
+  removeHistoryEntry,
+  renameBookmark,
+  resetPrefetchPool,
+  resolveEffectiveStoragePeers,
   resolveLinksSync,
+  resolveQtFontFamily,
   resolveRelativeSitePath,
   safeMapSet,
+  sanitizeFilenameDisplay,
   sanitizeHtmlFallback,
+  seedDefaultFavorites,
   sha256HexUtf8,
   shortHash,
-  sitePathFromLoopbackUrl,
+  shouldShowNoticeBanner,
+  siteColorForName,
+  siteInitial,
+  siteNameForUrl,
   sniffImageMimeBytes,
+  staleVersionTabState,
   stepLinksResolve,
+  stopTabLoadingState,
+  STORAGE_ASSET_TIMEOUT_MS,
+  STORAGE_FIRST_ROOT_TIMEOUT_MS,
+  STORAGE_MAX_RETRIES,
+  STORAGE_RETRY_TIMEOUT_MS,
+  swapVerifiedUpdateTabState,
+  sweepExpiredSaves,
+  takeMatchingActiveSave,
+  takeNextPrefetchBatch,
   toArray,
   toggleBookmark,
+  updateTabHistoryMeta,
   utf8ToBytes,
+  validateImageDimensions,
   validateSaveFilename,
 } from "./qml/logic.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test("parseUrl normalizes lns://, .lez, @name, and cid:// without ES2018 lookbehind", () => {
   assert.deepEqual(parseUrl("lns://helloworld"), {
@@ -501,14 +633,14 @@ test("per-folder lns-links/1 parser, formatter, rejection rules, and nested reso
   assert.equal(rBrowser.canonicalUrlPath, "/browser/");
   assert.equal(loads, 1);
 
-  // Nested file reuses cached `browser/` list
+  // Nested file re-fetches unpinned `browser/` (unpinned folders are never cached — Finding 10)
   const rLgx = resolveLinksSync(rootList, "/browser/files/lns-browser-0.2.8.lgx", loadFolder, cache);
   assert.equal(rLgx.ok, true);
   assert.equal(rLgx.entry.cid, cidLgx);
   assert.equal(rLgx.entry.sha256, hashLgx);
   assert.equal(rLgx.resolvedPath, "/browser/files/lns-browser-0.2.8.lgx");
   assert.equal(rLgx.canonicalUrlPath, "/browser/files/lns-browser-0.2.8.lgx");
-  assert.equal(loads, 2);
+  assert.equal(loads, 3);
 
   // Exact file with trailing slash -> not_found
   const rBadSlash = resolveLinksSync(rootList, "/browser/shot.png/", loadFolder, cache);
@@ -596,7 +728,7 @@ test("Finding 4 & 5: escapeHtml, save filename/path validation (no /tmp fallback
   assert.equal(findPinnedSha256("z4W2jUnlisted00000000000000000000000000000000000", "", pageData), "");
 });
 
-test("Finding 7: CID caches verify expectedSha256, resist Object.prototype keys, and fold foldersVerified", () => {
+test("Finding 7 & 10: caches are keyed strictly by SHA-256 (never CID), resist Object.prototype keys, and fold foldersVerified", () => {
   const cidSub = "z4W2jSubDir00000000000000000000000000000000000000";
   const cidPage = "z4W2jSubPage0000000000000000000000000000000000000";
   const realSha = "1".repeat(64);
@@ -609,20 +741,17 @@ test("Finding 7: CID caches verify expectedSha256, resist Object.prototype keys,
   assert.equal(getCachedLinksEntry(plainCache, "constructor", "").hit, false);
   assert.equal(getCachedImageEntry(plainCache, "hasOwnProperty", "").hit, false);
 
+  // Keying by CID alone NEVER produces a cache hit; only valid 64-hex SHA-256 keys hit
   const safeCache = createSafeMap();
   safeMapSet(safeCache, cidSub, { list: subList, sha256: realSha });
+  assert.equal(getCachedLinksEntry(safeCache, cidSub, realSha).hit, false);
+
+  safeMapSet(safeCache, realSha, { list: subList, sha256: realSha });
   assert.equal(getCachedLinksEntry(safeCache, cidSub, realSha).hit, true);
-  const badHit = getCachedLinksEntry(safeCache, cidSub, wrongSha);
-  assert.equal(badHit.hit, false);
-  assert.equal(badHit.mismatch, true);
+  assert.equal(getCachedLinksEntry(safeCache, cidSub, "").hit, false);
+  assert.equal(getCachedLinksEntry(safeCache, cidSub, wrongSha).hit, false);
 
-  // Unhashed cache entry must miss (re-fetch) when a pinned sha256 is requested
-  const unhashedCache = createSafeMap();
-  safeMapSet(unhashedCache, cidSub, { list: subList, sha256: "" });
-  assert.equal(getCachedLinksEntry(unhashedCache, cidSub, realSha).hit, false);
-  assert.equal(getCachedLinksEntry(unhashedCache, cidSub, realSha).mismatch, false);
-
-  // resolveLinksSync verifies cached hashes and tracks foldersVerified
+  // resolveLinksSync caches ONLY pinned folders under SHA-256 and tracks foldersVerified
   const rootUnpinned = parseLinksList(`# lns-links/1\nsub/ ${cidSub}\n`);
   const rootPinnedWrong = parseLinksList(`# lns-links/1\nsub/ ${cidSub} ${wrongSha}\n`);
   const rootPinnedRight = parseLinksList(`# lns-links/1\nsub/ ${cidSub} ${realSha}\n`);
@@ -631,16 +760,26 @@ test("Finding 7: CID caches verify expectedSha256, resist Object.prototype keys,
   const r1 = resolveLinksSync(rootUnpinned, "/sub/", () => ({ ok: true, list: subList, sha256: realSha }), treeCache);
   assert.equal(r1.ok, true);
   assert.equal(r1.foldersVerified, false);
+  // Unpinned folder was NOT cached
+  assert.equal(Object.keys(treeCache).length, 0);
 
+  let pinnedLoads = 0;
   const r2 = resolveLinksSync(rootPinnedRight, "/sub/", () => {
-    throw new Error("should hit verified cache");
+    pinnedLoads += 1;
+    return { ok: true, list: subList, sha256: realSha };
   }, treeCache);
   assert.equal(r2.ok, true);
   assert.equal(r2.foldersVerified, true);
+  assert.equal(pinnedLoads, 1);
 
-  const r3 = resolveLinksSync(rootPinnedWrong, "/sub/", () => {
-    throw new Error("should reject mismatched cached hash");
+  const r2Cached = resolveLinksSync(rootPinnedRight, "/sub/", () => {
+    throw new Error("should hit SHA-256 verified cache");
   }, treeCache);
+  assert.equal(r2Cached.ok, true);
+  assert.equal(r2Cached.foldersVerified, true);
+
+  // Different pinned hash for same CID does NOT collide with Site A's cache entry; loader mismatch is rejected
+  const r3 = resolveLinksSync(rootPinnedWrong, "/sub/", () => ({ ok: true, list: subList, sha256: realSha }), treeCache);
   assert.equal(r3.ok, false);
   assert.match(r3.error, /SHA-256 mismatch/i);
 });
@@ -711,56 +850,6 @@ test("Finding 10: sanitizeHtmlFallback blocks slash-separated attributes and pro
   assert.equal(extractSvgCanvasOps('<svg><use href="#constructor"/></svg>', "#000000", {}).length, 0);
 });
 
-test("Round 6: classifyWebViewUrl enforces loopback origin/token isolation and routes ext/lns/dl", () => {
-  const origin = "http://127.0.0.1:51234";
-  const token = "0123456789abcdef0123456789abcdef";
-  const siteBase = "lns://nameswallet";
-
-  assert.equal(classifyWebViewUrl("about:blank", origin, token, siteBase).action, "ignore");
-
-  // Same-site loopback path allowed and mapped back to canonical LNS URL
-  const okNav = classifyWebViewUrl(`${origin}/${token}/browser/index.html#dl`, origin, token, siteBase);
-  assert.equal(okNav.action, "allow");
-  assert.equal(okNav.sitePath, "/browser/index.html");
-  assert.equal(okNav.canonical, "lns://nameswallet/browser/index.html#dl");
-
-  // Rewritten /_ext, /_lns, /_dl endpoints
-  const ext = classifyWebViewUrl(`${origin}/${token}/_ext?u=https%3A%2F%2Fnameswallet.app%2Fbrowser`, origin, token, siteBase);
-  assert.deepEqual(ext, { action: "ext", url: "https://nameswallet.app/browser" });
-
-  const lns = classifyWebViewUrl(`${origin}/${token}/_lns?u=lns%3A%2F%2Fjef%2Fabout`, origin, token, siteBase);
-  assert.deepEqual(lns, { action: "lns", url: "lns://jef/about" });
-
-  const dl = classifyWebViewUrl(`${origin}/${token}/_dl?path=%2Fbrowser%2Ffiles%2Fapp.lgx&name=app.lgx`, origin, token, siteBase);
-  assert.deepEqual(dl, { action: "dl", cid: "", path: "/browser/files/app.lgx", filename: "app.lgx" });
-
-  // Direct https://, lns://, cid:// routed properly
-  assert.deepEqual(classifyWebViewUrl("https://nameswallet.app/docs", origin, token, siteBase), {
-    action: "ext",
-    url: "https://nameswallet.app/docs",
-  });
-  assert.deepEqual(classifyWebViewUrl("lns://helloworld/page", origin, token, siteBase), {
-    action: "lns",
-    url: "lns://helloworld/page",
-  });
-
-  // Wrong port, wrong token, traversal, and dangerous schemes blocked
-  assert.equal(classifyWebViewUrl(`http://127.0.0.1:59999/${token}/`, origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl(`${origin}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/`, origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl(`${origin}/${token}/../etc/passwd`, origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl(`${origin}/${token}/%2e%2e/secret`, origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl("http://evil.example/leak", origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl("file:///etc/passwd", origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl("basecamp://intent/wallet.send", origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl("javascript:alert(1)", origin, token, siteBase).action, "block");
-  assert.equal(classifyWebViewUrl("https://user:pass@evil.example/", origin, token, siteBase).action, "block");
-
-  // Helper round-trips
-  assert.equal(buildLoopbackEntryUrl(origin, token, "/browser/"), `${origin}/${token}/browser/`);
-  assert.equal(sitePathFromLoopbackUrl(`${origin}/${token}/browser/?x=1#top`, origin, token).path, "/browser/");
-  assert.equal(parseQueryString("a=1&b=hello+world")["b"], "hello world");
-});
-
 test("Round 6: tabs, window title/geometry, zoom, bookmarks, history, recent sites, and find", () => {
   const t1 = createTab(1, { kind: "lns", host: "nameswallet", url: "lns://nameswallet", siteBase: "lns://nameswallet" });
   const t2 = createTab(2, { kind: "cid", host: "z4W2jHomeHtml00000000000000000000000000000000000" });
@@ -825,4 +914,1559 @@ test("Round 6: tabs, window title/geometry, zoom, bookmarks, history, recent sit
   // Reader Mode find count
   assert.equal(countTextMatches("<h1>Logos Browser</h1><p>Welcome to logos LNS!</p>", "logos"), 2);
   assert.equal(countTextMatches("<p>hello</p>", ""), 0);
+});
+
+test("Native Static Profile v1: qtColor, font resolution, grid tracks, gradients, asset patching, and find", () => {
+  // qtColor converts CSS rgba() into Qt #aarrggbb and normalizes #rgb/#rrggbb;
+  // explicit `transparent` or alpha-0 colors MUST stay `"transparent"` (never a visible fallback).
+  assert.equal(qtColor("#fff"), "#ffffff");
+  assert.equal(qtColor("#0055FF"), "#0055ff");
+  assert.equal(qtColor("rgba(15,23,42,0.5)"), "#800f172a");
+  assert.equal(qtColor("rgba(255,0,0,1)"), "#ff0000");
+  assert.equal(qtColor("rgba(255,0,0,0)", "#123456"), "transparent");
+  assert.equal(qtColor("transparent", "#123456"), "transparent");
+  assert.equal(qtColor(null, "#123456"), "#123456");
+  assert.equal(isTransparentColor("transparent"), true);
+  assert.equal(isTransparentColor("rgba(10, 20, 30, 0)"), true);
+  assert.equal(isTransparentColor("#00ffffff"), true);
+  assert.equal(isTransparentColor("#123456"), false);
+
+  // resolveQtFontFamily prefers loaded @font-face fonts, then generic stacks
+  const loaded = { sitedisplay: "SiteDisplayLoaded" };
+  assert.equal(resolveQtFontFamily('"SiteDisplay", sans-serif', loaded, "Avenir Next", "Menlo"), "SiteDisplayLoaded");
+  assert.equal(resolveQtFontFamily('"MissingFont", monospace', loaded, "Avenir Next", "Menlo"), "Menlo");
+  assert.equal(resolveQtFontFamily("system-ui, sans-serif", loaded, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily("serif", loaded, "Avenir Next", "Menlo"), "Georgia");
+
+  // computeGridTrackWidths handles fixed px + fr tracks cleanly
+  const widths = computeGridTrackWidths(
+    [
+      { kind: "px", value: 200 },
+      { kind: "fr", value: 1 },
+      { kind: "fr", value: 2 },
+    ],
+    832,
+    16,
+  );
+  // Usable = 832 - 32 = 800; fixed = 200; remaining = 600 -> 200, 200, 400
+  assert.deepEqual(widths, [200, 200, 400]);
+
+  // computeGradientMeta handles horizontal/vertical and stop reversal
+  const gVert = computeGradientMeta({
+    angle_deg: 180,
+    stops: [
+      { color: "#0f172a", pos: 0 },
+      { color: "#1d4ed8", pos: 1 },
+    ],
+  });
+  assert.equal(gVert.horizontal, false);
+  assert.deepEqual(gVert.stops, [
+    { pos: 0, color: "#0f172a" },
+    { pos: 1, color: "#1d4ed8" },
+  ]);
+  const gRev = computeGradientMeta({
+    angle_deg: 270,
+    stops: [
+      { color: "#ff0000", pos: 0 },
+      { color: "#0000ff", pos: 1 },
+    ],
+  });
+  assert.equal(gRev.horizontal, true);
+  assert.deepEqual(gRev.stops, [
+    { pos: 0, color: "#0000ff" },
+    { pos: 1, color: "#ff0000" },
+  ]);
+
+  // Tree text search and asset patching (including QVariantList-like children)
+  const doc = {
+    version: 1,
+    fonts: [{ family: "SiteDisplay", src_path: "/fonts/site.ttf", src_cid: null, file_url: null }],
+    root: {
+      kind: "box",
+      tag: "body",
+      children: {
+        0: { kind: "text", runs: { 0: { text: "Hello Logos Native" }, length: 1 } },
+        1: { kind: "image", src_path: "/hero.png", src_cid: null, data_uri: null, alt: "Logos Banner" },
+        length: 2,
+      },
+    },
+  };
+  assert.equal(assetRefKey({ src_path: "/hero.png" }), "/hero.png");
+  assert.equal(assetRefKey({ src_cid: "zCid123456" }), "cid://zCid123456");
+  assert.match(extractStaticTreeText(doc.root), /Hello Logos Native/);
+  assert.equal(countStaticTreeMatches(doc, "logos"), 2);
+
+  const imgMap = createSafeMap();
+  safeMapSet(imgMap, "/hero.png", "file:///cache/deadbeef.png");
+  const fontMap = createSafeMap();
+  safeMapSet(fontMap, "/fonts/site.ttf", "file:///cache/abc.ttf");
+  const patched = patchStaticDocAssets(doc, imgMap, fontMap);
+  assert.equal(patched.root.children[1].file_url, "file:///cache/deadbeef.png");
+  assert.equal(patched.root.children[1].data_uri, null);
+  assert.equal(patched.fonts[0].file_url, "file:///cache/abc.ttf");
+
+  // patchStaticDocAssets MUST refuse `data:` URLs for images
+  const badImgMap = createSafeMap();
+  safeMapSet(badImgMap, "/hero.png", "data:image/png;base64,AAA=");
+  const refused = patchStaticDocAssets(doc, badImgMap, fontMap);
+  assert.equal(refused.root.children[1].file_url, undefined);
+  assert.equal(refused.root.children[1].data_uri, null);
+
+  // Fallback static tree builder
+  const fb = buildFallbackStaticTree("<html><head><title>FB</title></head><body><h1>Hi</h1><p>Static</p></body></html>", "lns://demo", "/", "dark");
+  assert.equal(fb.version, 1);
+  assert.equal(fb.title, "FB");
+  assert.equal(fb.color_scheme, "dark");
+  assert.ok(fb.root.children.length > 0);
+});
+
+test("Native Static Profile v1: acyclic shrink-to-fit, padded pills, and flex-row layout math", () => {
+  // Badge pills / buttons with padding resolve to textNaturalW + padding (never 0 or padding-only)
+  const pillTarget = computeTargetBoxWidth({ margin_left: 0, margin_right: 0 }, 620, 1.0);
+  assert.equal(pillTarget, 620);
+  // e.g. "HTML5 Subset" (86px text + 20px padding = 106px)
+  assert.equal(computeResolvedBoxWidth(pillTarget, 106, true), 106);
+  // Hero button ("Explore Elements ->", 140px text + 36px padding = 176px)
+  assert.equal(computeResolvedBoxWidth(896, 176, true), 176);
+  // Clamps to container when natural width exceeds available slot
+  assert.equal(computeResolvedBoxWidth(120, 176, true), 120);
+  // Block elements (shrinkToFit=false) expand to targetBoxW
+  assert.equal(computeResolvedBoxWidth(960, 176, false), 960);
+
+  // Nav-links container natural width sums all link pills + gaps
+  const navNatural = computeFlexNaturalWidth(
+    [{ naturalW: 66, grow: 0 }, { naturalW: 179, grow: 0 }, { naturalW: 114, grow: 0 }],
+    10,
+  );
+  assert.equal(navNatural, 66 + 179 + 114 + 20);
+
+  // Topbar flex-row with space-between places brand left and nav-links right without clipping
+  const topbar = computeFlexRowLayout(
+    [{ naturalW: 190, grow: 0 }, { naturalW: navNatural, grow: 0 }],
+    922,
+    16,
+    "space-between",
+  );
+  assert.equal(topbar.growTotal, 0);
+  assert.equal(topbar.actualSum, 190 + navNatural);
+  assert.equal(topbar.offsetX, 0);
+  assert.equal(topbar.spacing, 922 - (190 + navNatural));
+  assert.ok(topbar.slotWidths[0] >= 190 && topbar.slotWidths[1] >= navNatural);
+
+  // Narrow viewport proportionally shrinks non-growing flex-row children instead of overflowing
+  const narrow = computeFlexRowLayout(
+    [{ naturalW: 550, grow: 0 }, { naturalW: 300, grow: 0 }],
+    512,
+    12,
+    "space-between",
+  );
+  assert.ok(narrow.slotWidths[0] + narrow.slotWidths[1] + 12 <= 512);
+  assert.ok(narrow.slotWidths[0] > narrow.slotWidths[1]);
+
+  // Flex-grow proportional row (flex: 1 and flex: 2)
+  const growRow = computeFlexRowLayout(
+    [{ naturalW: 80, grow: 1 }, { naturalW: 80, grow: 2 }],
+    912,
+    12,
+    "flex-start",
+  );
+  assert.equal(growRow.growTotal, 3);
+  assert.deepEqual(growRow.slotWidths, [300, 600]);
+  assert.equal(growRow.spacing, 12);
+  assert.equal(growRow.offsetX, 0);
+});
+
+test("Round Native 2: cache file URL conversion, line-height math, SVG img patching, and bounded parallel prefetch", () => {
+  // 1. fileUrlToLocalPath decodes macOS paths with spaces and rejects traversal / non-file schemes
+  assert.equal(
+    fileUrlToLocalPath("file:///Users/alice/Library/Application%20Support/Logos/plugins/lns_browser/cache/"),
+    "/Users/alice/Library/Application Support/Logos/plugins/lns_browser/cache",
+  );
+  assert.equal(fileUrlToLocalPath("file:///tmp/cache/../escape"), "");
+  assert.equal(fileUrlToLocalPath("https://example.com/cache"), "");
+  assert.equal(fileUrlToLocalPath("data:text/plain;base64,QQ=="), "");
+
+  // 2. Unitless CSS line-height multiplies the element's own font size (not font leading)
+  assert.equal(computeLineHeightPx(16, 1.5, 1.0), 24);
+  assert.equal(computeLineHeightPx(15, 1.2, 1.0), 18);
+  assert.equal(computeLineHeightPx(20, 1.0, 1.0), 20);
+  assert.equal(computeLineHeightPx(16, 1.5, 1.5), 36);
+
+  // 3. Standalone SVG files from `<img>` parse safely (allowing standard SVG xmlns) and patch `image` -> `svg`
+  const markSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28"><rect x="1" y="1" width="26" height="26" rx="7" fill="#1b1a17"/><path d="M8 20V8l12 12V8" stroke="#f6f4ef" stroke-width="2.4" fill="none"/></svg>';
+  assert.equal(isSvgPath("/assets/mark.svg"), true);
+  assert.equal(isSvgPath("/assets/hero.png"), false);
+  assert.equal(isSvgBytes(Array.from(Buffer.from(markSvg, "utf8"))), true);
+
+  const svgPatch = parseStandaloneSvgToNodePatch(markSvg, "#1b1a17");
+  assert.ok(svgPatch);
+  assert.equal(svgPatch.kind, "svg");
+  assert.equal(svgPatch.vb_w, 28);
+  assert.equal(svgPatch.ops.length, 2);
+  assert.equal(svgPatch.ops[0].op, "rect");
+  assert.equal(svgPatch.ops[0].rx, 7);
+  assert.equal(svgPatch.ops[1].op, "path");
+  assert.equal(svgPatch.ops[1].stroke, "#f6f4ef");
+
+  // External URLs and scripts inside SVG files are strictly rejected
+  assert.equal(
+    parseStandaloneSvgToNodePatch('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>'),
+    null,
+  );
+  assert.equal(
+    parseStandaloneSvgToNodePatch('<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/x.png"/></svg>'),
+    null,
+  );
+
+  // Patching an `<img>` node with an SVG patch converts it into a safe `svg` Canvas node with no `data_uri`
+  const svgDoc = {
+    version: 1,
+    fonts: [],
+    root: {
+      kind: "box",
+      tag: "a",
+      children: [
+        { kind: "image", src_path: "/assets/mark.svg", src_cid: null, file_url: null, data_uri: null, alt: "", natural_width: 28, natural_height: 28 },
+      ],
+    },
+  };
+  const svgImgMap = createSafeMap();
+  safeMapSet(svgImgMap, "/assets/mark.svg", svgPatch);
+  const patchedSvgDoc = patchStaticDocAssets(svgDoc, svgImgMap, null);
+  assert.equal(patchedSvgDoc.root.children[0].kind, "svg");
+  assert.equal(patchedSvgDoc.root.children[0].data_uri, null);
+  assert.equal(patchedSvgDoc.root.children[0].file_url, null);
+  assert.equal(patchedSvgDoc.root.children[0].ops.length, 2);
+
+  // 4. HTML eager stylesheet & image reference extraction ignores external https:// and data: URLs
+  const sampleHtml = `<!doctype html><html><head>
+    <link rel="stylesheet" href="./tokens.css">
+    <link rel="stylesheet" href="/chrome.css">
+    <link rel="stylesheet" href="https://cdn.example/bad.css">
+  </head><body>
+    <img src="/assets/mark.svg" alt="" width="28" height="28">
+    <img src="cid://zCidImage12345678" alt="ok">
+    <img src="https://evil.example/track.png" alt="no">
+  </body></html>`;
+  const sheets = extractHtmlStylesheetRefs(sampleHtml, "/docs/index.html");
+  assert.deepEqual(
+    sheets.map((s) => s.key),
+    ["/docs/tokens.css", "/chrome.css"],
+  );
+  const imgs = extractHtmlImageRefs(sampleHtml, "/docs/index.html");
+  assert.deepEqual(
+    imgs.map((i) => i.key),
+    ["/assets/mark.svg", "cid://zCidImage12345678"],
+  );
+
+  // 5. Bounded parallel prefetch scheduler respects max concurrency (6) and prioritizes CSS ahead of images
+  assert.equal(DEFAULT_MAX_CONCURRENT_PREFETCH, 6);
+  const pool = createPrefetchPool(6);
+  for (let i = 0; i < 12; i++) {
+    assert.equal(enqueuePrefetchTask(pool, { kind: "image", key: "/img/" + i + ".png" }), true);
+  }
+  // Duplicate enqueue is ignored
+  assert.equal(enqueuePrefetchTask(pool, { kind: "image", key: "/img/0.png" }), false);
+  // Late-added CSS jumps ahead of queued images
+  assert.equal(enqueuePrefetchTask(pool, { kind: "css", key: "/tokens.css" }), true);
+  assert.equal(enqueuePrefetchTask(pool, { kind: "css", key: "/site.css" }), true);
+
+  const batch1 = takeNextPrefetchBatch(pool);
+  assert.equal(batch1.length, 6);
+  assert.equal(pool.activeCount, 6);
+  assert.equal(pool.maxObserved, 6);
+  assert.equal(batch1[0].kind, "css");
+  assert.equal(batch1[1].kind, "css");
+  // Cannot exceed bound while 6 are active
+  assert.equal(takeNextPrefetchBatch(pool).length, 0);
+
+  // Finishing 2 tasks allows exactly 2 more to start
+  finishPrefetchTask(pool, batch1[0].taskId);
+  finishPrefetchTask(pool, batch1[1].taskId);
+  const batch2 = takeNextPrefetchBatch(pool);
+  assert.equal(batch2.length, 2);
+  assert.equal(pool.activeCount, 6);
+  assert.equal(pool.maxObserved, 6);
+
+  // Drain remaining tasks and verify bound never exceeded
+  const inFlight = batch1.slice(2).concat(batch2);
+  while (inFlight.length > 0) {
+    const done = inFlight.shift();
+    finishPrefetchTask(pool, done.taskId);
+    const more = takeNextPrefetchBatch(pool);
+    for (let m = 0; m < more.length; m++) inFlight.push(more[m]);
+    assert.ok(pool.activeCount <= 6);
+  }
+  assert.equal(pool.activeCount, 0);
+  assert.equal(pool.pending.length, 0);
+  assert.equal(pool.maxObserved, 6);
+
+  resetPrefetchPool(pool);
+  assert.equal(pool.pending.length, 0);
+  assert.equal(pool.activeCount, 0);
+});
+
+test("Round Native 3: flex auto margins, cross-axis alignment, min-height align-content, equal-height grid cards, and outlined SVG strokes", () => {
+  // 1. margin-left: auto / margin-right: auto on flex children (both nowrap and flex-wrap .site-top-in)
+  const headerItems = [
+    { naturalW: 150, grow: 0, marginLeftAuto: false, marginRightAuto: false }, // .site-brand
+    { naturalW: 340, grow: 0, marginLeftAuto: true, marginRightAuto: false },  // .site-nav { margin-left: auto }
+  ];
+  const headerRow = computeFlexRowLayout(headerItems, 1016, 14, "flex-start");
+  assert.equal(headerRow.positions[0], 0);
+  assert.equal(headerRow.positions[1], 1016 - 340); // flush at right edge (676)
+  assert.equal(headerRow.positions[1] + headerRow.widths[1], 1016);
+
+  // Also works in flex-wrap: wrap (`.site-top-in { display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px }`)
+  const headerWrap = computeFlexHorizPass(headerItems, 1016, 14, true, "flex-start");
+  assert.deepEqual(headerWrap.lines, [[0, 1]]);
+  assert.equal(headerWrap.xs[0], 0);
+  assert.equal(headerWrap.xs[1], 676);
+
+  // Three items where middle has margin-left: auto pushes middle + trailing slot to right edge
+  const threeHeader = computeFlexRowLayout(
+    [
+      { naturalW: 150, grow: 0 },
+      { naturalW: 300, grow: 0, marginLeftAuto: true },
+      { naturalW: 100, grow: 0 },
+    ],
+    1000,
+    14,
+    "flex-start",
+  );
+  assert.equal(threeHeader.positions[0], 0);
+  assert.equal(threeHeader.positions[1], 1000 - 100 - 14 - 300); // 586
+  assert.equal(threeHeader.positions[2], 1000 - 100); // 900
+
+  // margin-right: auto pushes following siblings right; both margin-left/right: auto centers item
+  const rightAuto = computeFlexRowLayout(
+    [
+      { naturalW: 120, grow: 0, marginRightAuto: true },
+      { naturalW: 200, grow: 0 },
+    ],
+    600,
+    10,
+    "flex-start",
+  );
+  assert.equal(rightAuto.positions[0], 0);
+  assert.equal(rightAuto.positions[1], 400);
+
+  const centeredAuto = computeFlexRowLayout(
+    [{ naturalW: 200, grow: 0, marginLeftAuto: true, marginRightAuto: true }],
+    600,
+    10,
+    "flex-start",
+  );
+  assert.equal(centeredAuto.positions[0], 200);
+
+  // 2. align-items (center, flex-start, flex-end, baseline, stretch) and align-self in flex row
+  const headerVertItems = [
+    { naturalH: 40, baselineOffset: 24, alignSelf: "auto" }, // .site-brand (28px logo + 12px padding)
+    { naturalH: 56, baselineOffset: 34, alignSelf: "auto" }, // .site-nav
+  ];
+  const headerNatLines = computeFlexNaturalLinesHeight(headerWrap.lines, headerVertItems, 0, "center");
+  assert.equal(headerNatLines.totalNaturalHeight, 56);
+  const headerVert = computeFlexVertPass(headerWrap.lines, headerVertItems, headerNatLines, 56, 0, true, "center", "stretch");
+  assert.equal(headerVert.ys[0], 8); // (56 - 40) / 2 = 8 -> brand centered against nav!
+  assert.equal(headerVert.ys[1], 0);
+
+  // align-self overrides container align-items (`flex-start`, `flex-end`, `center`, `stretch`, `baseline`)
+  const alignLines = [[0, 1, 2, 3]];
+  const alignVertItems = [
+    { naturalH: 20, baselineOffset: 16, alignSelf: "flex-start" },
+    { naturalH: 20, baselineOffset: 16, alignSelf: "center" },
+    { naturalH: 20, baselineOffset: 16, alignSelf: "flex-end" },
+    { naturalH: 20, baselineOffset: 16, alignSelf: "stretch", hasExplicitHeight: false },
+  ];
+  const alignNat = computeFlexNaturalLinesHeight(alignLines, alignVertItems, 0, "flex-start");
+  const alignRes = computeFlexVertPass(alignLines, alignVertItems, alignNat, 60, 0, false, "flex-start", "stretch");
+  assert.deepEqual(alignRes.ys, [0, 20, 40, 0]);
+  assert.deepEqual(alignRes.forcedHeights, [-1, -1, -1, 60]);
+
+  // Baseline alignment aligns different font heights on their text baselines
+  const baseLines = [[0, 1]];
+  const baseItems = [
+    { naturalH: 30, baselineOffset: 24, alignSelf: "auto" },
+    { naturalH: 18, baselineOffset: 14, alignSelf: "auto" },
+  ];
+  const baseNat = computeFlexNaturalLinesHeight(baseLines, baseItems, 0, "baseline");
+  assert.equal(baseNat.lineMaxAscents[0], 24);
+  const baseRes = computeFlexVertPass(baseLines, baseItems, baseNat, 30, 0, false, "baseline", "stretch");
+  assert.equal(baseRes.ys[0], 0);
+  assert.equal(baseRes.ys[1], 10); // 24 - 14 = 10 so both baselines sit at y = 24
+
+  // 3. min-height + align-content: center in flex-wrap (`.dcard .site-on { min-height: 3.4em; display: flex; flex-wrap: wrap; align-content: center }`)
+  const siteOnHoriz = computeFlexHorizPass(
+    [{ naturalW: 52, grow: 0 }, { naturalW: 96, grow: 0 }],
+    264,
+    5,
+    true,
+    "flex-start",
+  );
+  assert.deepEqual(siteOnHoriz.lines, [[0, 1]]);
+  const siteOnVertItems = [
+    { naturalH: 21, baselineOffset: 14.7, alignSelf: "auto" },
+    { naturalH: 21, baselineOffset: 14.7, alignSelf: "auto" },
+  ];
+  const siteOnNat = computeFlexNaturalLinesHeight(siteOnHoriz.lines, siteOnVertItems, 0, "baseline");
+  assert.equal(siteOnNat.totalNaturalHeight, 21);
+  // Inner height from min-height: 47.6px - 2px border - 6px padding = 39.6px -> centered at (39.6 - 21)/2 = 9.3px
+  const siteOnVert = computeFlexVertPass(siteOnHoriz.lines, siteOnVertItems, siteOnNat, 39.6, 0, true, "baseline", "center");
+  assert.ok(Math.abs(siteOnVert.ys[0] - 9.3) < 0.01);
+  assert.ok(Math.abs(siteOnVert.ys[1] - 9.3) < 0.01);
+
+  // min-height + justify-content: center in flex-column centers content vertically
+  const minHColVert = computeFlexColVertPass([{ naturalH: 20, grow: 0 }], 60, 0, "center");
+  assert.deepEqual(minHColVert.ys, [20]);
+
+  // 4. Equal-height cards in `.doors3` grid + `.dcard` flex-column (`.dcard-body { flex: 1 0 auto }`, `.site-on { margin-top: auto }`)
+  const cardCols = [
+    { kind: "fr", value: 1 },
+    { kind: "fr", value: 1 },
+    { kind: "fr", value: 1 },
+  ];
+  // Three cards with different natural heights (short 210, medium 250, tall 290)
+  const gridRes = computeGridLayout(
+    cardCols,
+    [
+      { naturalH: 210, alignSelf: "auto" },
+      { naturalH: 250, alignSelf: "auto" },
+      { naturalH: 290, alignSelf: "auto" },
+    ],
+    1016,
+    16,
+    16,
+    "stretch",
+  );
+  assert.equal(gridRes.totalHeight, 290);
+  assert.deepEqual(gridRes.rowHeights, [290]);
+  // All three cards stretch to 290px
+  assert.deepEqual(gridRes.forcedHeights, [290, 290, 290]);
+  assert.deepEqual(gridRes.ys, [0, 0, 0]);
+
+  // Grid with align-items: flex-start keeps natural heights unless align-self: stretch
+  const gridStart = computeGridLayout(
+    cardCols,
+    [
+      { naturalH: 100, alignSelf: "auto" },
+      { naturalH: 200, alignSelf: "center" },
+      { naturalH: 120, alignSelf: "stretch" },
+    ],
+    932,
+    16,
+    16,
+    "flex-start",
+  );
+  assert.deepEqual(gridStart.forcedHeights, [-1, -1, 200]);
+  assert.deepEqual(gridStart.ys, [0, 0, 0]);
+
+  // Inside each stretched 290px card (inner height = 250px, gap = 8px):
+  // Card 1 (short body 60px), Card 2 (medium body 100px), Card 3 (tall body 140px)
+  // All have .dcard-body (flex: 1 0 auto), .site-on (48px, margin-top: auto), .site-btn (46px)
+  const card1Vert = computeFlexColVertPass(
+    [
+      { naturalH: 60, grow: 1 },
+      { naturalH: 48, grow: 0, marginTopAuto: true },
+      { naturalH: 46, grow: 0 },
+    ],
+    250,
+    8,
+    "flex-start",
+  );
+  const card2Vert = computeFlexColVertPass(
+    [
+      { naturalH: 100, grow: 1 },
+      { naturalH: 48, grow: 0, marginTopAuto: true },
+      { naturalH: 46, grow: 0 },
+    ],
+    250,
+    8,
+    "flex-start",
+  );
+  const card3Vert = computeFlexColVertPass(
+    [
+      { naturalH: 140, grow: 1 },
+      { naturalH: 48, grow: 0, marginTopAuto: true },
+      { naturalH: 46, grow: 0 },
+    ],
+    250,
+    8,
+    "flex-start",
+  );
+  // Across all 3 cards, .site-on and .site-btn line up at exact same y (148 and 204)!
+  assert.equal(card1Vert.ys[1], 148);
+  assert.equal(card2Vert.ys[1], 148);
+  assert.equal(card3Vert.ys[1], 148);
+  assert.equal(card1Vert.ys[2], 204);
+  assert.equal(card2Vert.ys[2], 204);
+  assert.equal(card3Vert.ys[2], 204);
+  assert.equal(card1Vert.forcedHeights[0], 140); // .dcard-body grew from 60 -> 140
+
+  // Also test margin-top: auto WITHOUT flex-grow (pushes .site-on and .site-btn to bottom directly)
+  const autoPushVert = computeFlexColVertPass(
+    [
+      { naturalH: 60, grow: 0 },
+      { naturalH: 48, grow: 0, marginTopAuto: true },
+      { naturalH: 46, grow: 0 },
+    ],
+    250,
+    8,
+    "flex-start",
+  );
+  assert.equal(autoPushVert.ys[0], 0);
+  assert.equal(autoPushVert.ys[1], 148);
+  assert.equal(autoPushVert.ys[2], 204);
+
+  // Flex-column cross-axis shrink & alignment: `.dcard` (align-items: flex-start) stretches `.site-on` (align-self: stretch)
+  // and shrinks `.site-btn` (align-self: auto)
+  assert.equal(computeFlexColChildShrink({ width_pct: 100 }, "flex-start"), false);
+  assert.equal(computeFlexColChildShrink({ align_self: "stretch" }, "flex-start"), false);
+  assert.equal(computeFlexColChildShrink({ align_self: "auto" }, "flex-start"), true);
+  assert.equal(computeFlexColChildShrink({ align_self: "auto" }, "stretch"), false);
+  const colHoriz = computeFlexColHorizPass(
+    [
+      { naturalW: 120, targetOuterW: 286, shrink: false, alignSelf: "stretch" },
+      { naturalW: 120, targetOuterW: 286, shrink: true, alignSelf: "center" },
+      { naturalW: 100, targetOuterW: 286, shrink: true, alignSelf: "flex-end" },
+    ],
+    286,
+    "flex-start",
+  );
+  assert.deepEqual(colHoriz.xs, [0, 83, 186]);
+  assert.equal(computeFlexColNaturalHeight([{ naturalH: 60 }, { naturalH: 48 }, { naturalH: 46 }], 8), 170);
+
+  // 5. Outlined SVG shapes: stroke color, stroke-width, linecap/linejoin, root inheritance, and Canvas draw calls
+  const outlinedIcon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<rect x="2" y="2" width="20" height="20" rx="4"/>' +
+    '<path d="M7 12h10"/>' +
+    '<circle cx="12" cy="12" r="3" stroke="#e8662f" stroke-width="1.5"/>' +
+    '</svg>';
+  const iconPatch = parseStandaloneSvgToNodePatch(outlinedIcon, "#1b1a17");
+  assert.ok(iconPatch);
+  assert.equal(iconPatch.ops.length, 3);
+  assert.equal(iconPatch.ops[0].op, "rect");
+  assert.equal(iconPatch.ops[0].fill, "");
+  assert.equal(iconPatch.ops[0].stroke, "#1b1a17");
+  assert.equal(iconPatch.ops[0].stroke_width, 2);
+  assert.equal(iconPatch.ops[0].stroke_linecap, "round");
+  assert.equal(iconPatch.ops[0].stroke_linejoin, "round");
+  assert.equal(iconPatch.ops[1].op, "path");
+  assert.equal(iconPatch.ops[1].fill, "");
+  assert.equal(iconPatch.ops[1].stroke, "#1b1a17");
+  assert.equal(iconPatch.ops[2].op, "circle");
+  assert.equal(iconPatch.ops[2].fill, "");
+  assert.equal(iconPatch.ops[2].stroke, "#e8662f");
+  assert.equal(iconPatch.ops[2].stroke_width, 1.5);
+
+  const strokeCalls = [];
+  const strokeCtx = {
+    globalAlpha: 1,
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineCap: "butt",
+    lineJoin: "miter",
+    clearRect: () => {},
+    save: () => {},
+    restore: () => {},
+    scale: () => {},
+    translate: () => {},
+    beginPath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    quadraticCurveTo: () => {},
+    closePath: () => {},
+    arc: () => {},
+    fill: () => strokeCalls.push(["fill", strokeCtx.fillStyle]),
+    fillRect: () => strokeCalls.push(["fillRect", strokeCtx.fillStyle]),
+    stroke: () => strokeCalls.push(["stroke", strokeCtx.strokeStyle, strokeCtx.lineWidth, strokeCtx.lineCap, strokeCtx.lineJoin]),
+    strokeRect: () => strokeCalls.push(["strokeRect", strokeCtx.strokeStyle, strokeCtx.lineWidth]),
+  };
+  drawSvgToCanvas(strokeCtx, iconPatch, 24, 24);
+  assert.deepEqual(strokeCalls, [
+    ["stroke", "#1b1a17", 2, "round", "round"],
+    ["stroke", "#1b1a17", 2, "round", "round"],
+    ["stroke", "#e8662f", 1.5, "round", "round"],
+  ]);
+});
+
+// ── Security Hardening Regression Suite (Findings 1–16) ───────────────────
+
+function extractQmlTextBlocks(source) {
+  const blocks = [];
+  const re = /\bText\s*\{/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    let depth = 0;
+    let i = m.index + m[0].length - 1;
+    let inStr = "";
+    let esc = false;
+    for (; i < source.length; i++) {
+      const ch = source.charAt(i);
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === inStr) inStr = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = ch; continue; }
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          blocks.push(source.slice(m.index, i + 1));
+          break;
+        }
+      }
+    }
+  }
+  return blocks;
+}
+
+test("Security Finding 1: HTML metacharacters rejected in segment names and every non-RichText QML Text sets Text.PlainText", () => {
+  for (const bad of ["<img", "a>b", 'a"b', "a'b", "<img src=https://evil.example/x.png>"]) {
+    assert.equal(isValidSegmentName(bad), false, `expected segment rejection: ${bad}`);
+    const parsed = parseLinksList(`# lns-links/1\n${bad} z4W2jHomeHtml00000000000000000000000000000000000\n`);
+    assert.equal(parsed.ok, false);
+  }
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const mainTexts = extractQmlTextBlocks(mainQml);
+  assert.ok(mainTexts.length >= 25, "expected Text elements in Main.qml");
+  for (const blk of mainTexts) {
+    assert.ok(blk.includes("textFormat: Text.PlainText"), `Missing textFormat: Text.PlainText in Main.qml:\n${blk.slice(0, 160)}`);
+    assert.ok(!blk.includes("Text.RichText") && !blk.includes("Text.StyledText"), "Main.qml must not use RichText/StyledText");
+  }
+
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const pageTexts = extractQmlTextBlocks(pageQml);
+  assert.ok(pageTexts.length >= 2);
+  for (const blk of pageTexts) {
+    assert.ok(blk.includes("textFormat: Text.PlainText"), `Missing textFormat: Text.PlainText in StaticPage.qml:\n${blk.slice(0, 160)}`);
+  }
+
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  const nodeTexts = extractQmlTextBlocks(nodeQml);
+  assert.ok(nodeTexts.length >= 5);
+  let richCount = 0;
+  for (const blk of nodeTexts) {
+    if (blk.includes("textFormat: Text.RichText")) {
+      assert.ok(blk.includes("id: textMeasure") || blk.includes("id: textItem"), "Only textMeasure/textItem may use RichText");
+      richCount += 1;
+    } else {
+      assert.ok(blk.includes("textFormat: Text.PlainText"), `Missing textFormat: Text.PlainText in StaticNode.qml:\n${blk.slice(0, 160)}`);
+    }
+  }
+  assert.equal(richCount, 2);
+});
+
+test("Security Finding 6: download coalescing requires identical valid 64-hex SHA-256 and Main.qml refuses unverified bytes", () => {
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const base = { tabId: 1, navSeq: 3, cid: "zCid12345678", purpose: "asset", assetKind: "image", expectedSha256: shaA };
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base)), true);
+  // Mismatched hash, unpinned hash, different assetKind, different purpose, or different navSeq must NEVER coalesce
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base, { expectedSha256: shaB })), false);
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base, { expectedSha256: "" })), false);
+  assert.equal(canCoalesceDownload(Object.assign({}, base, { expectedSha256: "" }), Object.assign({}, base, { expectedSha256: "" })), false);
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base, { assetKind: "css" })), false);
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base, { purpose: "page" })), false);
+  assert.equal(canCoalesceDownload(base, Object.assign({}, base, { navSeq: 4 })), false);
+  assert.equal(isValidSha256(shaA), true);
+  assert.equal(isValidSha256("not-a-hash"), false);
+});
+
+test("Security Finding 7: verified badge clears on navigation, stop, error, 404, no-site, and restricts ON CHAIN", () => {
+  const verifiedTab = createTab(1, {
+    url: "lns://good",
+    siteBase: "lns://good",
+    host: "good",
+    kind: "lns",
+    mode: "links",
+    verified: true,
+    onChainVerified: false,
+    staticDoc: { version: 1, root: {} },
+  });
+  assert.deepEqual(formatBadgeState(verifiedTab, false), { visible: true, verified: true, label: "✓" });
+  assert.deepEqual(formatBadgeState(verifiedTab, true), { visible: true, verified: true, label: "✓ VERIFIED" });
+
+  // ON CHAIN only when onChainVerified === true AND mode === "onchain-page"
+  const onChainTab = createTab(2, {
+    url: "lns://hello",
+    mode: "onchain-page",
+    verified: true,
+    onChainVerified: true,
+    staticDoc: { version: 1, root: {} },
+  });
+  assert.equal(formatBadgeState(onChainTab, true).label, "✓ ON CHAIN");
+  const spoofedOnChain = Object.assign({}, onChainTab, { onChainVerified: false });
+  assert.equal(formatBadgeState(spoofedOnChain, true).label, "✓ VERIFIED");
+
+  // Starting a new navigation MUST immediately clear verified, onChainVerified, staticDoc
+  const parsed = parseUrl("lns://evil");
+  const navTab = beginTabNavigationState(verifiedTab, parsed, 2, { history: ["lns://good", "lns://evil"], historyIdx: 1 });
+  assert.equal(navTab.verified, false);
+  assert.equal(navTab.onChainVerified, false);
+  assert.equal(navTab.staticDoc, null);
+  assert.deepEqual(formatBadgeState(navTab, true), { visible: true, verified: false, label: "..." });
+
+  // Stop while loading leaves badge unverified
+  const stopped = stopTabLoadingState(navTab);
+  assert.equal(stopped.verified, false);
+  assert.deepEqual(formatBadgeState(stopped, true), { visible: true, verified: false, label: "UNVERIFIED" });
+
+  // Error, 404, and No-Site all clear verified
+  const errTab = errorTabState(verifiedTab, "zCid12345678", "/", "boom");
+  assert.equal(errTab.verified, false);
+  assert.equal(formatBadgeState(errTab, true).verified, false);
+
+  const nfTab = notFoundTabState(verifiedTab, "/missing", "lns://good", false);
+  assert.equal(nfTab.verified, false);
+  assert.equal(formatBadgeState(nfTab, true).verified, false);
+
+  const nsTab = noSiteTabState(verifiedTab, { name: "empty", hasSite: false });
+  assert.equal(nsTab.verified, false);
+  assert.equal(formatBadgeState(nsTab, true).verified, false);
+});
+
+test("Security Finding 8: strict RFC 3986 external HTTPS validation and no Qt.openUrlExternally fallback", () => {
+  assert.equal(isExternalHttpsUrl("https://nameswallet.app/browser?a=1&b=2#top"), true);
+  assert.equal(isExternalHttpsUrl("https://example.org:8443/path"), true);
+  for (const bad of [
+    "https://evil.com&calc.exe",
+    'https://evil.com/a"b',
+    "https://evil.com/a'b",
+    "https://evil.com/a`id`",
+    "https://evil.com/a|sh",
+    "https://evil.com/a>out",
+    "https://evil.com/a%0d%0a",
+    "https://evil.com/a%00b",
+    "https://evil.com/a%ZZ",
+    "https://user:pass@evil.com/",
+    "http://nameswallet.app/browser",
+    "https://-bad.example.com/",
+    "https://a..b.com/",
+    "https://evil.com/a b",
+  ]) {
+    assert.equal(isExternalHttpsUrl(bad), false, `expected rejection for ${bad}`);
+  }
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(!mainQml.includes("Qt.openUrlExternally"), "Main.qml must not fall back to Qt.openUrlExternally");
+});
+
+test("Security Finding 9: SVG use/viewBox/dim caps and raster image dimension decompression bomb rejection", () => {
+  // 1. SVG <use> amplification is capped at MAX_SVG_USE_EXPANSIONS and total path bytes <= 64 KiB
+  const bigPath = "M0 0 " + "L1 1 ".repeat(400);
+  let useBomb = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><path id="p" d="${bigPath}"/></defs>`;
+  for (let i = 0; i < 200; i++) useBomb += `<use href="#p" x="${i}" y="0"/>`;
+  useBomb += "</svg>";
+  const ops = extractSvgCanvasOps(useBomb, "#111111", null);
+  assert.ok(ops.length <= MAX_SVG_USE_EXPANSIONS && ops.length <= MAX_SVG_OPS);
+  const totalBytes = ops.reduce((acc, o) => acc + (o.d ? o.d.length : 0), 0);
+  assert.ok(totalBytes <= 65536, `expected <= 65536 path bytes, got ${totalBytes}`);
+
+  // 2. Extreme viewBox aspect ratio is rejected; canvas dims clamped
+  assert.equal(
+    parseStandaloneSvgToNodePatch('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0.0001 100000"><rect x="0" y="0" width="1" height="1" fill="#000"/></svg>', "#000"),
+    null,
+  );
+  assert.equal(clampCanvasDim(999999, MAX_SVG_CANVAS_DIM), MAX_SVG_CANVAS_DIM);
+  assert.equal(clampCanvasDim(999999, MAX_IMAGE_DIM), MAX_IMAGE_DIM);
+
+  // 3. Raster image dimension bombs rejected before decode
+  const okPng = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1];
+  assert.deepEqual(parseImageDimensions(okPng), { width: 1, height: 1 });
+  assert.equal(validateImageDimensions(okPng).ok, true);
+
+  // 32768 x 32768 PNG decompression bomb (4 GB RGBA if decoded!)
+  const bombPng = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0x80, 0, 0, 0, 0x80, 0];
+  assert.deepEqual(parseImageDimensions(bombPng), { width: 32768, height: 32768 });
+  assert.equal(validateImageDimensions(bombPng).ok, false);
+
+  // 5000 x 5000 GIF89a bomb (> 4096)
+  const bombGif = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x88, 0x13, 0x88, 0x13];
+  assert.deepEqual(parseImageDimensions(bombGif), { width: 5000, height: 5000 });
+  assert.equal(validateImageDimensions(bombGif).ok, false);
+
+  // 640 x 480 JPEG SOF0 passes; 8192 x 8192 JPEG SOF0 fails
+  const okJpg = [0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0xe0, 0x02, 0x80, 0x03, 0x01, 0x11, 0x00];
+  assert.deepEqual(parseImageDimensions(okJpg), { width: 640, height: 480 });
+  assert.equal(validateImageDimensions(okJpg).ok, true);
+  const bombJpg = [0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x20, 0x00, 0x20, 0x00, 0x03, 0x01, 0x11, 0x00];
+  assert.equal(validateImageDimensions(bombJpg).ok, false);
+
+  // Truncated / unknown bytes rejected
+  assert.equal(validateImageDimensions([0x89, 0x50, 0x4e, 0x47]).ok, false);
+});
+
+test("Security Finding 10 & 11: hash-only image cache, boundedCacheSet, and private non-advertising downloads", () => {
+  const imgCache = createSafeMap();
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const cidX = "z4W2jSharedCid0000000000000000000000000000000000";
+  boundedCacheSet(imgCache, shaA, { file_url: "file:///cache/a.png", sha256: shaA }, 2);
+  assert.equal(getCachedImageEntry(imgCache, cidX, shaA).hit, true);
+  assert.equal(getCachedImageEntry(imgCache, cidX, shaB).hit, false);
+  assert.equal(getCachedImageEntry(imgCache, cidX, "").hit, false);
+
+  boundedCacheSet(imgCache, shaB, { file_url: "file:///cache/b.png", sha256: shaB }, 2);
+  const shaC = "c".repeat(64);
+  boundedCacheSet(imgCache, shaC, { file_url: "file:///cache/c.png", sha256: shaC }, 2);
+  assert.equal(Object.keys(imgCache).length, 2);
+  assert.equal(getCachedImageEntry(imgCache, cidX, shaA).hit, false);
+
+  // Finding 11: Main.qml passes isPrivate="true", advertise="false" to storage_download_chunks
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes('"storage_download_chunks", [cid, "false", "65536", "true", "false"]'));
+  assert.ok(!mainQml.includes('"storage_download_chunks", [cid, "false", "65536", "false", "true"]'));
+});
+
+test("Security Finding 12: generic CSS font families cannot be hijacked and loadedFontMap resets on navigation", () => {
+  assert.equal(isGenericFontFamily("sans-serif"), true);
+  assert.equal(isGenericFontFamily("monospace"), true);
+  assert.equal(isGenericFontFamily("system-ui"), true);
+  assert.equal(isGenericFontFamily("SiteDisplay"), false);
+
+  const hostileLoaded = {
+    "sans-serif": "SpoofedFont",
+    monospace: "SpoofedMono",
+    serif: "SpoofedSerif",
+    "system-ui": "SpoofedSys",
+    sitedisplay: "LegitSiteDisplay",
+  };
+  assert.equal(resolveQtFontFamily("sans-serif", hostileLoaded, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily("monospace", hostileLoaded, "Avenir Next", "Menlo"), "Menlo");
+  assert.equal(resolveQtFontFamily("serif", hostileLoaded, "Avenir Next", "Menlo"), "Georgia");
+  assert.equal(resolveQtFontFamily("system-ui", hostileLoaded, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily('"SiteDisplay", sans-serif', hostileLoaded, "Avenir Next", "Menlo"), "LegitSiteDisplay");
+
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  assert.ok(pageQml.includes("loadedFontMap = ({})"), "StaticPage.qml must clear loadedFontMap on page change");
+  assert.ok(pageQml.includes("Logic.isGenericFontFamily(key)"), "StaticPage.qml must reject generic font families");
+});
+
+test("Security Finding 13, 14, 15 & 16: download confirmation, WebKit/RPC removal, chrome downloads bar, and URL cap", () => {
+  // Finding 13: prepareDownloadConfirmation requires pinned SHA-256 and safe filename
+  const cid = "z4W2jLgxDownload00000000000000000000000000000000";
+  const sha = "d".repeat(64);
+  assert.equal(prepareDownloadConfirmation({ filename: "app.lgx" }, "/Users/a/Downloads", cid, "").ok, false);
+  assert.equal(prepareDownloadConfirmation({ filename: ".bashrc" }, "/Users/a/Downloads", cid, sha).ok, false);
+  const prep = prepareDownloadConfirmation({ filename: "app.lgx", path: "/app.lgx" }, "/Users/a/Downloads", cid, sha);
+  assert.equal(prep.ok, true);
+  assert.equal(prep.requiresConfirmation, true);
+  assert.equal(prep.filename, "app.lgx");
+  assert.equal(prep.sha256, sha);
+
+  // Finding 14 & 15: No WebKit/loopback/RPC code remains in QML; Verified Downloads moved out of StaticPage into Main chrome
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  assert.ok(!fs.existsSync(path.join(__dirname, "qml/BrowserWindow.qml")), "the WebKit window file must be gone");
+  for (const forbidden of ["QtWebView", "WebView", "experimentalWebKit", "site_open", "site_close_all", "site_blob_ready", "rpc_url", "rpcUrlInput"]) {
+    assert.ok(!mainQml.includes(forbidden), `Main.qml must not reference removed feature: ${forbidden}`);
+  }
+  assert.ok(!pageQml.includes("Verified Downloads"), "StaticPage.qml must not embed Verified Downloads inside scrollable page content");
+  assert.ok(mainQml.includes("Confirm Save") && mainQml.includes("pendingDownload"), "Main.qml must show download confirmation strip");
+
+  // Finding 16: URL length capped at MAX_URL_BYTES (2048)
+  assert.equal(MAX_URL_BYTES, 2048);
+  assert.equal(parseUrl("lns://demo/" + "a".repeat(MAX_URL_BYTES + 10)).ok, false);
+  assert.equal(parseUrl("lns://demo/short/path").ok, true);
+});
+
+// ── Security Round 2 Regression Suite (Recheck Findings + New 1–New 9) ────
+
+test("Security Round 2 New 1: staged save registry tracks concurrent saves without overwriting and cleans up on timeout", () => {
+  const reg = createSaveRegistry();
+  const s1 = registerActiveSave(reg, { saveId: "save-1", sessionId: "zCidSaveOne00000000", cid: "zCidSaveOne00000000", sha256: "a".repeat(64), filename: "one.bin", startedAt: 1000 });
+  const s2 = registerActiveSave(reg, { saveId: "save-2", sessionId: "zCidSaveTwo00000000", cid: "zCidSaveTwo00000000", sha256: "b".repeat(64), filename: "two.bin", startedAt: 2000 });
+  assert.equal(s1.saveId, "save-1");
+  assert.equal(s2.saveId, "save-2");
+  assert.equal(hasActiveSaves(reg), true);
+  assert.equal(listActiveSaves(reg).length, 2);
+
+  // Completing the second save must NOT drop or overwrite the first save
+  const taken2 = takeMatchingActiveSave(reg, "zCidSaveTwo00000000");
+  assert.equal(taken2.saveId, "save-2");
+  assert.equal(listActiveSaves(reg).length, 1);
+
+  // Expiring saves returns the timed-out entry so QML can call abort_staged_download
+  const expired = sweepExpiredSaves(reg, 35000, 30000);
+  assert.equal(expired.length, 1);
+  assert.equal(expired[0].saveId, "save-1");
+  assert.equal(hasActiveSaves(reg), false);
+
+  // Explicit removal by saveId works
+  const s3 = registerActiveSave(reg, { saveId: "save-3", sessionId: "zCidSaveThr00000000", cid: "zCidSaveThr00000000", sha256: "c".repeat(64), filename: "three.bin", startedAt: 5000 });
+  assert.equal(removeActiveSave(reg, s3.saveId).saveId, "save-3");
+  assert.equal(hasActiveSaves(reg), false);
+
+  // Main.qml must use staged finalize/abort flow and must NEVER invoke storage_download_to_url
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("finalize_staged_download"), "Main.qml must finalize staged downloads via core");
+  assert.ok(mainQml.includes("abort_staged_download"), "Main.qml must abort staged downloads on error/timeout/destruction");
+  assert.ok(!mainQml.includes("storage_download_to_url"), "Main.qml must not reference removed storage_download_to_url");
+});
+
+test("Security Round 2 New 3: chrome font families cannot be hijacked and StaticPage enforces private lns-<12hex> font names", () => {
+  for (const reserved of ["Menlo", "Avenir Next", "SF Pro", "Helvetica Neue", "Georgia", "sans-serif", "monospace", ".SFNS-Regular", "lns-1234567890ab"]) {
+    assert.equal(isReservedChromeFontFamily(reserved), true, `expected reserved chrome font: ${reserved}`);
+  }
+  assert.equal(isReservedChromeFontFamily("BrandDisplay"), false);
+  assert.equal(isPrivateSiteFontName("lns-0123456789ab"), true);
+  assert.equal(isPrivateSiteFontName("Menlo"), false);
+  assert.equal(isPrivateSiteFontName("Avenir Next"), false);
+  assert.equal(isPrivateSiteFontName("lns-short"), false);
+
+  // Even if loadedFontMap were tampered with chrome keys or chrome target values, resolveQtFontFamily refuses hijacking
+  const hostile = {
+    menlo: "lns-111111111111",
+    "avenir next": "lns-222222222222",
+    sitehijack: "Menlo",
+    sitehijack2: "Avenir Next",
+    branddisplay: "lns-abcdef012345",
+  };
+  assert.equal(resolveQtFontFamily("Menlo, monospace", hostile, "Avenir Next", "Menlo"), "Menlo");
+  assert.equal(resolveQtFontFamily('"Avenir Next", sans-serif', hostile, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily('"SiteHijack", sans-serif', hostile, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily('"SiteHijack2", sans-serif', hostile, "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveQtFontFamily('"BrandDisplay", sans-serif', hostile, "Avenir Next", "Menlo"), "lns-abcdef012345");
+
+  // patchStaticDocAssets propagates { file_url, private_family }
+  const doc = {
+    root: { kind: "box", children: [] },
+    fonts: [{ family: "BrandDisplay", src_path: "/f.ttf", file_url: null, private_family: null }],
+  };
+  const patched = patchStaticDocAssets(doc, null, { "/f.ttf": { file_url: "file:///cache/isolated-abc.ttf", private_family: "lns-abcdef012345" } });
+  assert.equal(patched.fonts[0].file_url, "file:///cache/isolated-abc.ttf");
+  assert.equal(patched.fonts[0].private_family, "lns-abcdef012345");
+
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  assert.ok(pageQml.includes("Logic.isReservedChromeFontFamily(key)"), "StaticPage.qml must reject reserved chrome font keys");
+  assert.ok(pageQml.includes("Logic.isPrivateSiteFontName"), "StaticPage.qml must require private lns-<12hex> font family names");
+});
+
+test("Security Round 2 New 4 & New 9: page-wide pixel/SVG budgets, polygon/polyline caps, and StaticNode sourceSize", () => {
+  // 1. Acyclic Image.sourceSize cap stays <= MAX_DECODED_IMAGE_DIM (2048)
+  const smallCap = computeImageSourceSizeCap(800, { width: 64, height: 64 }, 1.0);
+  assert.deepEqual(smallCap, { width: 128, height: 128 });
+  const bigCap = computeImageSourceSizeCap(4000, {}, 2.0);
+  assert.equal(bigCap.width, MAX_DECODED_IMAGE_DIM);
+  assert.equal(bigCap.height, MAX_DECODED_IMAGE_DIM);
+
+  // 2. Page-wide 64 MP decoded pixel cap rejects the 5th 4096x4096 (16 MP) image
+  const budget = createPageAssetBudget(0, 0);
+  assert.equal(MAX_PAGE_IMAGE_PIXELS, 64 * 1024 * 1024);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(consumeImagePixelBudget(budget, 4096, 4096), true);
+  }
+  assert.equal(consumeImagePixelBudget(budget, 100, 100), false);
+
+  // 3. Page-wide SVG op/path-byte budget rejects unbounded standalone SVG accumulation
+  const bigSvgPatch = {
+    kind: "svg",
+    ops: Array.from({ length: 256 }, () => ({ op: "path", d: "M0 0 L10 10", fill: "#000" })),
+  };
+  assert.equal(measureSvgPatchWork(bigSvgPatch).ops, 256);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(consumeSvgWorkBudget(budget, bigSvgPatch), true);
+  }
+  assert.equal(budget.svgOps, MAX_PAGE_SVG_OPS);
+  assert.equal(consumeSvgWorkBudget(budget, { kind: "svg", ops: [{ op: "rect", fill: "#000" }] }), false);
+
+  // 4. Multiple inline <svg> blocks in sanitizeHtmlFallback respect MAX_PAGE_SVG_OPS & MAX_PAGE_SVG_PATH_BYTES
+  let multiSvgHtml = "<html><body>";
+  const rectChunk = '<rect x="0" y="0" width="2" height="2" fill="#000"/>'.repeat(200);
+  for (let i = 0; i < 10; i++) {
+    multiSvgHtml += `<svg viewBox="0 0 100 100">${rectChunk}</svg>`;
+  }
+  multiSvgHtml += "</body></html>";
+  const fb = sanitizeHtmlFallback(multiSvgHtml, "lns://demo", "/");
+  const totalFbOps = fb.blocks.filter((b) => b.kind === "svg").reduce((acc, b) => acc + b.ops.length, 0);
+  assert.ok(totalFbOps > 0 && totalFbOps <= MAX_PAGE_SVG_OPS, `expected <= ${MAX_PAGE_SVG_OPS} ops, got ${totalFbOps}`);
+
+  // 5. Polygon/polyline points obey MAX_SVG_TOTAL_PATH_BYTES and MAX_SVG_POLYGON_TOKENS
+  const hugePts = "1,2 ".repeat(8000); // 32 KiB per polygon
+  const polySvg = `<svg viewBox="0 0 100 100"><polygon fill="#111" points="${hugePts}"/><polygon fill="#111" points="${hugePts}"/><polygon fill="#111" points="${hugePts}"/></svg>`;
+  const polyOps = extractSvgCanvasOps(polySvg, "#111", null);
+  assert.ok(polyOps.length <= 2, `expected totalPathBytes to cap 3x32KiB polygons to <=2, got ${polyOps.length}`);
+
+  let lineToCount = 0;
+  const mockCtx = {
+    clearRect() {}, save() {}, restore() {}, scale() {}, translate() {},
+    beginPath() {}, moveTo() {}, lineTo() { lineToCount += 1; }, closePath() {}, fill() {}, stroke() {},
+  };
+  drawSvgToCanvas(mockCtx, {
+    vb_x: 0, vb_y: 0, vb_w: 100, vb_h: 100,
+    ops: [{ op: "polygon", points: "1 2 ".repeat(6000), fill: "#000" }],
+  }, 100, 100);
+  assert.ok(lineToCount <= MAX_SVG_POLYGON_TOKENS / 2, `polygon lineTo calls must be capped, got ${lineToCount}`);
+
+  // 6. StaticNode.qml sets sourceSize on Image and Main.qml offloads chunks via cache_put_verified_chunks
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  assert.ok(nodeQml.includes("sourceSize.width:") && nodeQml.includes("sourceSize.height:"), "StaticNode.qml must cap Image.sourceSize");
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("cache_put_verified_chunks"), "Main.qml must offload binary asset verification/caching to Rust");
+});
+
+test("Security Round 2 New 5: Verified Downloads chrome bar excludes unpinned cid:// links, caps at 16, and uses fixed height", () => {
+  const sha = "e".repeat(64);
+  const raw = [];
+  for (let i = 0; i < 30; i++) {
+    raw.push({
+      href: `lns://demo/file-${i}.bin`,
+      cid: `z4W2jVerifiedFile${String(i).padStart(2, "0")}00000000000000`,
+      sha256: sha,
+      path: `/file-${i}.bin`,
+      filename: `${"very-long-name-".repeat(5)}${i}.bin`,
+    });
+  }
+  // Unpinned cid:// item (no SHA-256) and BiDi-spoofed filename must be excluded
+  raw.unshift({ href: "cid://z4W2jUnpinned00000000000000000000", cid: "z4W2jUnpinned00000000000000000000", sha256: "", filename: "spoof.bin" });
+  raw.unshift({ href: "cid://z4W2jBidiFile00000000000000000000", cid: "z4W2jBidiFile00000000000000000000", sha256: sha, filename: "evil\u202Efdp.exe" });
+
+  const filtered = filterVerifiedBarDownloads(raw, null, null, null, createSafeMap());
+  assert.equal(filtered.length, MAX_DOWNLOADS_BAR_ITEMS);
+  for (const item of filtered) {
+    assert.ok(item.displayLabel.length <= MAX_DOWNLOAD_LABEL_LEN);
+    assert.equal(hasBidiOrControlChars(item.displayLabel), false);
+    assert.equal(item.sha256, sha);
+  }
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("activeTabVerifiedDownloads"), "Main.qml chrome bar must bind to verified downloads only");
+  assert.ok(mainQml.includes("Flickable.HorizontalFlick"), "Main.qml chrome bar must scroll horizontally at fixed height");
+});
+
+test("Security Round 2 New 6: iterative JS tree walks handle MAX_DEPTH (64+) trees without recursion overflow", () => {
+  // Build a 72-level nested render tree containing text and an image at the leaf
+  let leaf = {
+    kind: "box",
+    children: [
+      { kind: "text", runs: [{ text: "deep-needle-token" }] },
+      { kind: "image", src_path: "/deep.png", file_url: null, alt: "deep-alt" },
+      { kind: "svg", ops: [{ op: "rect", fill: "#000" }] },
+    ],
+  };
+  let cur = leaf;
+  for (let d = 0; d < 72; d++) {
+    cur = { kind: "box", children: [cur] };
+  }
+  const doc = { root: cur, fonts: [] };
+  assert.equal(extractStaticTreeText(cur).includes("deep-needle-token"), true);
+  assert.equal(countStaticTreeMatches(doc, "deep-needle-token"), 1);
+  assert.equal(countStaticTreeSvgWork(cur).ops, 1);
+
+  // Structural sharing when nothing matches
+  const unchanged = patchStaticDocAssets(doc, { "/other.png": "file:///cache/other.png" }, null);
+  assert.equal(unchanged.root, doc.root);
+
+  // Leaf image patched cleanly at depth 72
+  const patched = patchStaticDocAssets(doc, { "/deep.png": { file_url: "file:///cache/deep.png", natural_width: 64, natural_height: 64 } }, null);
+  assert.notEqual(patched.root, doc.root);
+  let node = patched.root;
+  for (let d = 0; d < 72; d++) node = node.children[0];
+  assert.equal(node.children[1].file_url, "file:///cache/deep.png");
+  assert.equal(node.children[1].natural_width, 64);
+});
+
+test("Security Round 2 New 7: BiDi override and invisible format characters rejected in filenames/segments and stripped in display", () => {
+  const rloName = "invoice_\u202Efdp.exe";
+  const lriName = "readme_\u2066txt.sh";
+  const bomName = "\uFEFFreport.pdf";
+  for (const bad of [rloName, lriName, bomName, "test\u200B.txt", "a\u061Cb.txt"]) {
+    assert.equal(hasBidiOrControlChars(bad), true);
+    assert.equal(validateSaveFilename(bad).ok, false, `validateSaveFilename must reject ${JSON.stringify(bad)}`);
+    assert.equal(isValidSegmentName(bad), false, `isValidSegmentName must reject ${JSON.stringify(bad)}`);
+    assert.equal(prepareDownloadConfirmation({ filename: bad }, "/Users/a/Downloads", "z4W2jBidi0000000000000", "f".repeat(64)).ok, false);
+  }
+  assert.equal(sanitizeFilenameDisplay(rloName), "invoice_fdp.exe");
+  assert.equal(sanitizeFilenameDisplay(bomName), "report.pdf");
+});
+
+test("Security Round 2 New 8: download registry prevents CID-key overwrites across all purposes and Main.qml handles HTTP binary", () => {
+  const reg = createDownloadRegistry();
+  const cid = "z4W2jSharedCid0000000000000000000000000000000000";
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+
+  const dl1 = { tabId: 1, navSeq: 1, cid, sessionId: cid, purpose: "page", assetKind: "", expectedSha256: shaA };
+  const id1 = registerActiveDownload(reg, dl1);
+  assert.ok(id1.startsWith("dl-"));
+  assert.equal(hasActiveDownloadsInRegistry(reg), true);
+  assert.equal(findActiveDownloadBySession(reg, cid), dl1);
+
+  // Same CID + different purpose/hash MUST be detected as conflicting (NEVER overwrite active slot!)
+  const dlConflictPage = { tabId: 1, navSeq: 1, cid, purpose: "links_dir", assetKind: "", expectedSha256: shaB };
+  assert.equal(findCoalesceableDownload(reg, dlConflictPage), null);
+  assert.equal(hasConflictingActiveDownload(reg, dlConflictPage), true);
+
+  // Identical CID/tab/nav/purpose/assetKind/sha256 CAN coalesce
+  const dlSame = { tabId: 1, navSeq: 1, cid, purpose: "page", assetKind: "", expectedSha256: shaA };
+  assert.equal(findCoalesceableDownload(reg, dlSame), dl1);
+  assert.equal(hasConflictingActiveDownload(reg, dlSame), false);
+
+  // Removing by unique downloadId cleans up cleanly
+  assert.equal(removeActiveDownload(reg, id1), dl1);
+  assert.equal(listActiveDownloads(reg).length, 0);
+  assert.equal(hasActiveDownloadsInRegistry(reg), false);
+
+  // Main.qml handles HTTP-mode binary response (kind === "binary" && can_save)
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes('data.kind === "binary" && data.can_save'), "Main.qml must handle HTTP binary responses");
+  assert.ok(mainQml.includes("Logic.createDownloadRegistry()"), "Main.qml must use unique-ID download registry");
+});
+
+// ── UI Round Regression Suite (Favorites, History, Back/Forward, Avatars) ─
+
+test("UI Round: Favorites default seeding (once), add/rename/remove, first-letter & stable site colors", () => {
+  // 1. First run with empty favorites seeds lns://nameswallet and lns://helloworld once
+  const first = seedDefaultFavorites([], false, 1700000000);
+  assert.equal(first.seeded, true);
+  assert.equal(first.shouldMarkSeeded, true);
+  assert.deepEqual(
+    first.bookmarks.map((b) => b.url),
+    ["lns://nameswallet", "lns://helloworld"],
+  );
+  assert.equal(DEFAULT_FAVORITES.length, 2);
+
+  // Removing seeded defaults sticks once favoritesSeeded is true
+  const afterRemoveAll = removeBookmark(removeBookmark(first.bookmarks, "lns://nameswallet"), "lns://helloworld");
+  assert.equal(afterRemoveAll.length, 0);
+  const second = seedDefaultFavorites(afterRemoveAll, true, 1700000100);
+  assert.equal(second.seeded, false);
+  assert.equal(second.shouldMarkSeeded, false);
+  assert.equal(second.bookmarks.length, 0);
+
+  // Existing bookmarks on first run are NOT overwritten, just marked seeded
+  const existing = [{ url: "lns://jef", title: "Jef", name: "jef", added_at: 100 }];
+  const keepExisting = seedDefaultFavorites(existing, false, 1700000200);
+  assert.equal(keepExisting.seeded, false);
+  assert.equal(keepExisting.shouldMarkSeeded, true);
+  assert.deepEqual(keepExisting.bookmarks.map((b) => b.url), ["lns://jef"]);
+
+  // 2. Add, update, rename, and remove favorites
+  const badAdd = addOrUpdateBookmark([], { url: "not a valid url!!!" });
+  assert.equal(badAdd.ok, false);
+  const okAdd = addOrUpdateBookmark([], { url: "nameswallet/browser", title: "Browser Docs" });
+  assert.equal(okAdd.ok, true);
+  assert.equal(okAdd.bookmarks.length, 1);
+  assert.equal(okAdd.bookmarks[0].url, "lns://nameswallet/browser");
+  assert.equal(okAdd.bookmarks[0].title, "Browser Docs");
+  assert.equal(okAdd.bookmarks[0].name, "nameswallet");
+
+  const renamed = renameBookmark(okAdd.bookmarks, "lns://nameswallet/browser", "LNS Browser");
+  assert.equal(renamed[0].title, "LNS Browser");
+  assert.equal(removeBookmark(renamed, "lns://nameswallet/browser").length, 0);
+
+  // 3. First-letter initial & deterministic color from name
+  assert.equal(siteInitial("Names Wallet", "nameswallet", "lns://nameswallet"), "N");
+  assert.equal(siteInitial("lns://helloworld", "helloworld", "lns://helloworld"), "H");
+  assert.equal(siteInitial("", "", "lns://vest"), "V");
+  assert.equal(siteNameForUrl("lns://nameswallet/browser/", ""), "nameswallet");
+  const c1 = siteColorForName("nameswallet");
+  const c2 = siteColorForName("lns://nameswallet/browser/");
+  assert.match(c1, /^#[0-9A-Fa-f]{6}$/);
+  assert.equal(c1, c2, "same LNS site name must yield a stable color regardless of path");
+});
+
+test("UI Round: History search, single-entry remove, time labels, and day grouping (Today/Yesterday/date/Earlier)", () => {
+  // Reference "now": 2026-11-26 15:30:00 UTC
+  const nowMs = Date.UTC(2026, 10, 26, 15, 30, 0);
+  const todayEarly = Math.floor(Date.UTC(2026, 10, 26, 9, 5, 0) / 1000);
+  const todayLate = Math.floor(Date.UTC(2026, 10, 26, 14, 45, 0) / 1000);
+  const yesterday = Math.floor(Date.UTC(2026, 10, 25, 18, 20, 0) / 1000);
+  const older = Math.floor(Date.UTC(2026, 10, 20, 8, 0, 0) / 1000);
+
+  assert.equal(formatHistoryTime(todayEarly, true), "09:05");
+  assert.equal(formatHistoryTime(todayLate, true), "14:45");
+  assert.equal(formatHistoryTime(0, true), "");
+  assert.equal(formatHistoryTime(undefined, true), "");
+
+  assert.equal(formatHistoryDayLabel(todayLate, nowMs, true), "Today");
+  assert.equal(formatHistoryDayLabel(yesterday, nowMs, true), "Yesterday");
+  assert.equal(formatHistoryDayLabel(older, nowMs, true), "Fri, Nov 20, 2026");
+  assert.equal(formatHistoryDayLabel(0, nowMs, true), "Earlier");
+
+  const entries = [
+    { url: "lns://nameswallet", title: "Names Wallet", name: "nameswallet", visited_at: todayEarly },
+    { url: "lns://legacy", title: "Legacy Site", name: "legacy" }, // no timestamp -> Earlier
+    { url: "lns://helloworld", title: "Hello World", name: "helloworld", visited_at: todayLate },
+    { url: "lns://vest", title: "Vest", name: "vest", visited_at: yesterday },
+    { url: "lns://archive", title: "Archive", name: "archive", visited_at: older },
+  ];
+
+  const groups = groupHistoryByDay(entries, nowMs, true);
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ["Today", "Yesterday", "Fri, Nov 20, 2026", "Earlier"],
+  );
+  // Newest first within Today
+  assert.deepEqual(
+    groups[0].items.map((i) => i.url),
+    ["lns://helloworld", "lns://nameswallet"],
+  );
+  assert.deepEqual(
+    groups[0].items.map((i) => i.timeLabel),
+    ["14:45", "09:05"],
+  );
+  assert.equal(groups[3].items[0].url, "lns://legacy");
+  assert.equal(groups[3].items[0].timeLabel, "");
+
+  // Search filters by title, URL, or name (case-insensitive)
+  const searchRes = filterHistoryEntries(entries, "WALLET");
+  assert.deepEqual(searchRes.map((e) => e.url), ["lns://nameswallet"]);
+  assert.equal(filterHistoryEntries(entries, "").length, entries.length);
+
+  // Single-entry remove leaves others intact
+  const afterRm = removeHistoryEntry(entries, "lns://vest");
+  assert.equal(afterRm.length, 4);
+  assert.equal(afterRm.some((e) => e.url === "lns://vest"), false);
+});
+
+test("UI Round: Back/Forward tab navigation lists (most recent first, capped at 15, internal pages)", () => {
+  let tab = createTab(1, {});
+  // Push 20 pages into this tab's stack
+  for (let i = 1; i <= 20; i++) {
+    const url = `lns://site${i}`;
+    const pushed = pushTabHistory(tab, url, `Site ${i}`, `site${i}`);
+    tab = Object.assign({}, tab, pushed);
+  }
+  // Update current entry title (simulating <title> loaded)
+  tab = Object.assign({}, tab, { historyMeta: updateTabHistoryMeta(tab, "Site 20 Loaded", "site20") });
+
+  const backList = getTabBackList(tab, 15);
+  assert.equal(backList.length, MAX_NAV_DROPDOWN_ITEMS);
+  assert.equal(backList[0].url, "lns://site19");
+  assert.equal(backList[0].title, "Site 19");
+  assert.equal(backList[0].index, 18);
+  assert.equal(backList[14].url, "lns://site5");
+  assert.equal(backList[14].index, 4);
+  assert.equal(getTabForwardList(tab, 15).length, 0);
+
+  // Move back to index 2 (site3) -> 2 pages behind, 15 (capped from 17) ahead
+  tab.historyIdx = 2;
+  const back2 = getTabBackList(tab, 15);
+  assert.deepEqual(back2.map((x) => x.url), ["lns://site2", "lns://site1"]);
+  const fwd2 = getTabForwardList(tab, 15);
+  assert.equal(fwd2.length, 15);
+  assert.equal(fwd2[0].url, "lns://site4");
+  assert.equal(fwd2[0].index, 3);
+  assert.equal(fwd2[14].url, "lns://site18");
+
+  // Internal History page does not show verified/unverified badge and formats title cleanly
+  const histTab = createTab(2, { kind: "internal", internalPage: "history", title: "History", url: "" });
+  assert.equal(formatTabTitle(histTab), "History");
+  assert.deepEqual(formatBadgeState(histTab, true), { visible: false, verified: false, label: "" });
+
+  const internalPush = pushTabHistory(createTab(3, {}), INTERNAL_HOME_URL, "Favorites", "");
+  const t3 = Object.assign(createTab(3, {}), internalPush);
+  const t3b = Object.assign({}, t3, pushTabHistory(t3, INTERNAL_HISTORY_URL, "History", ""));
+  const b3 = getTabBackList(t3b, 15);
+  assert.equal(b3.length, 1);
+  assert.equal(b3[0].title, "Favorites");
+  assert.equal(b3[0].isInternal, true);
+});
+
+test("UI Round: Avatar extraction/lookup strictly validates data:image/* <= 12 KiB and only serves file:// URLs", () => {
+  const validPngB64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+  assert.equal(isCandidateAvatarDataUrl(validPngB64), true);
+  assert.equal(isCandidateAvatarDataUrl("data:image/jpeg;base64,/9j/4AAQ"), true);
+  assert.equal(isCandidateAvatarDataUrl("data:image/gif;base64,R0lGODlh"), true);
+  assert.equal(isCandidateAvatarDataUrl("data:image/webp;base64,UklGRhAA"), true);
+
+  // Reject wrong type, network URLs, cid://, SVG, and oversize > 12 KiB
+  assert.equal(isCandidateAvatarDataUrl("data:image/svg+xml;base64,PHN2Zz4="), false);
+  assert.equal(isCandidateAvatarDataUrl("https://evil.example/avatar.png"), false);
+  assert.equal(isCandidateAvatarDataUrl("cid://z4W2jAvatar00000000000000000000"), false);
+  assert.equal(isCandidateAvatarDataUrl("data:image/png;base64," + "A".repeat(MAX_AVATAR_DATA_URL_BYTES + 4)), false);
+
+  const infoOk = extractSiteInfo({ name: "nameswallet", texts: { avatar: validPngB64 } });
+  assert.equal(infoOk.avatar, validPngB64);
+  const infoBad = extractSiteInfo({ name: "evil", texts: { avatar: "https://evil.example/a.png" } });
+  assert.equal(infoBad.avatar, "");
+
+  // getAvatarUrlForName only returns file:// URLs, never data: or https:
+  const avMap = createSafeMap();
+  safeMapSet(avMap, "nameswallet", "file:///cache/abc123.png");
+  safeMapSet(avMap, "spoofdata", validPngB64);
+  safeMapSet(avMap, "spoofnet", "https://evil.example/a.png");
+  assert.equal(getAvatarUrlForName(avMap, "lns://nameswallet/browser/"), "file:///cache/abc123.png");
+  assert.equal(getAvatarUrlForName(avMap, "nameswallet"), "file:///cache/abc123.png");
+  assert.equal(getAvatarUrlForName(avMap, "nevervisited"), "");
+  assert.equal(getAvatarUrlForName(avMap, "spoofdata"), "");
+  assert.equal(getAvatarUrlForName(avMap, "spoofnet"), "");
+});
+
+test("UI Round: Main.qml chrome structure matches browser spec (no old cards, no Go button, ⋯ menu, History page)", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  // Old cards & tagline removed
+  assert.ok(!mainQml.includes("Recently Opened Sites"), "Old Recently Opened Sites section must be removed");
+  assert.ok(!mainQml.includes("Quick Open"), "Old Quick Open section must be removed");
+  assert.ok(!mainQml.includes('"Bookmarks ("'), "Old Bookmarks (n) card must be removed");
+  assert.ok(!mainQml.includes('"History ("'), "Old History (n) card must be removed");
+  assert.ok(!mainQml.includes('text: "Go"'), "Old Go toolbar button must be removed");
+  // New UI elements present
+  assert.ok(mainQml.includes('text: "Favorites"'), "Home page must have Favorites heading");
+  assert.ok(mainQml.includes('text: "History"'), "Dedicated History page must exist");
+  assert.ok(mainQml.includes('text: "Clear history"'), "History page must have Clear history with confirm");
+  assert.ok(mainQml.includes('sequences: ["Ctrl+Y"]'), "⌘Y / Ctrl+Y shortcut must open History");
+  assert.ok(mainQml.includes("cache_avatar_data_url"), "Main.qml must cache avatars through Rust core");
+  assert.ok(mainQml.includes("pressAndHoldInterval"), "Back/Forward buttons must support press-and-hold");
+});
+
+// ── Storage Reliability Round Regression Suite ────────────────────────────
+
+test("Storage Round: stale version shown with bar and 'older version' badge, swaps on verified update, never swaps unverified", () => {
+  const oldCid = "z4W2jOldRootCid000000000000000000000000000000000";
+  const newCid = "z4W2jNewRootCid000000000000000000000000000000000";
+  const oldSha = "1".repeat(64);
+  const newSha = "2".repeat(64);
+  const nowMs = Date.UTC(2026, 10, 26, 15, 30, 0);
+  const savedTs = Math.floor(Date.UTC(2026, 10, 26, 14, 15, 0) / 1000);
+
+  // 1. Remember last verified root per name (rejecting unpinned records)
+  let sites = createSafeMap();
+  sites = recordLastVerifiedSite(sites, {
+    name: "nameswallet",
+    root_cid: oldCid,
+    root_sha256: oldSha.toUpperCase(),
+    mode: "links",
+    site_type: "links",
+    verified_at: savedTs,
+  });
+  sites = recordLastVerifiedSite(sites, {
+    name: "unpinned",
+    root_cid: oldCid,
+    root_sha256: "",
+    mode: "links",
+    verified_at: savedTs,
+  });
+  assert.equal(getLastVerifiedSiteForName(sites, "unpinned"), null);
+  const saved = getLastVerifiedSiteForName(sites, "nameswallet");
+  assert.ok(saved);
+  assert.equal(saved.root_cid, oldCid);
+  assert.equal(saved.root_sha256, oldSha);
+  assert.equal(normalizeVerifiedSiteRecord({ name: "-bad", root_cid: oldCid, root_sha256: oldSha }), null);
+  assert.equal(hasDifferentVerifiedRoot(saved, oldSha), false);
+  assert.equal(hasDifferentVerifiedRoot(saved, newSha), true);
+
+  // 2. Render cached stale version for sub-page (nameswallet/browser) with plain bar & "older version" badge
+  const oldDoc = { version: 1, title: "Names Browser (Old)", root: { kind: "box", children: [] } };
+  const baseTab = beginTabNavigationState(
+    createTab(1, {}),
+    parseUrl("lns://nameswallet/browser"),
+    2,
+    { history: ["lns://nameswallet/browser"], historyIdx: 0 },
+  );
+  const staleTab = staleVersionTabState(
+    baseTab,
+    {
+      savedAt: savedTs,
+      savedRootCid: oldCid,
+      savedRootSha256: oldSha,
+      targetRootCid: newCid,
+      targetRootSha256: newSha,
+      status: "loading",
+    },
+    {
+      staticDoc: oldDoc,
+      title: "Names Browser (Old)",
+      rootCid: oldCid,
+      rootSha256: oldSha,
+      mode: "links",
+    },
+  );
+  assert.equal(staleTab.loading, false);
+  assert.equal(staleTab.verified, false);
+  assert.equal(staleTab.staticDoc, oldDoc);
+  assert.ok(staleTab.staleVersion);
+
+  // Badge MUST show "older version", NEVER "VERIFIED" (collapsed or expanded)
+  const badgeCollapsed = formatBadgeState(staleTab, false);
+  const badgeExpanded = formatBadgeState(staleTab, true);
+  assert.deepEqual(badgeCollapsed, { visible: true, verified: false, stale: true, label: "older version" });
+  assert.deepEqual(badgeExpanded, { visible: true, verified: false, stale: true, label: "older version" });
+  assert.equal(badgeExpanded.label.toUpperCase().includes("VERIFIED"), false);
+
+  // Plain bar wording matches spec
+  assert.equal(formatVersionTime(savedTs, nowMs, true), "14:15");
+  const loadingBar = formatStaleVersionBanner(staleTab.staleVersion, nowMs, true);
+  assert.equal(
+    loadingBar,
+    "Showing the version from 14:15 — this name now points to a newer version that is still loading.",
+  );
+
+  // 3. New root that FAILS verification is NEVER shown and the old verified version stays
+  const evilDoc = { version: 1, title: "Tampered", root: { kind: "box", children: [] } };
+  const afterBadVerify = swapVerifiedUpdateTabState(staleTab, {
+    verified: false,
+    rootCid: newCid,
+    rootSha256: newSha,
+    staticDoc: evilDoc,
+    error: "SHA-256 mismatch",
+  });
+  assert.equal(afterBadVerify.staticDoc, oldDoc, "old verified doc must stay displayed on failed verification");
+  assert.notEqual(afterBadVerify.staticDoc, evilDoc);
+  assert.equal(afterBadVerify.verified, false);
+  assert.equal(afterBadVerify.staleVersion.status, "verification_failed");
+  assert.equal(formatBadgeState(afterBadVerify, true).label, "older version");
+  assert.match(formatStaleVersionBanner(afterBadVerify.staleVersion, nowMs, true), /failed verification/i);
+
+  // Missing valid 64-hex SHA-256 also refuses swap even if verified flag were true
+  const afterMissingSha = swapVerifiedUpdateTabState(staleTab, {
+    verified: true,
+    rootCid: newCid,
+    rootSha256: "",
+    staticDoc: evilDoc,
+  });
+  assert.equal(afterMissingSha.staticDoc, oldDoc);
+  assert.equal(afterMissingSha.verified, false);
+
+  // Exhausted retries keep the old version displayed
+  const afterNetworkExhausted = keepStaleOnUpdateFailureTabState(staleTab, "failed", "timed out");
+  assert.equal(afterNetworkExhausted.staticDoc, oldDoc);
+  assert.equal(afterNetworkExhausted.verified, false);
+  assert.equal(formatBadgeState(afterNetworkExhausted, true).label, "older version");
+
+  // 4. When the new root arrives AND verifies, swap it in, drop the bar, and restore verified badge
+  const newDoc = { version: 1, title: "Names Browser (New)", root: { kind: "box", children: [] } };
+  const swapped = swapVerifiedUpdateTabState(staleTab, {
+    verified: true,
+    rootCid: newCid,
+    rootSha256: newSha,
+    staticDoc: newDoc,
+    title: "Names Browser (New)",
+    mode: "links",
+  });
+  assert.equal(swapped.staticDoc, newDoc);
+  assert.equal(swapped.staleVersion, null);
+  assert.equal(swapped.verified, true);
+  assert.equal(swapped.rootSha256, newSha);
+  assert.deepEqual(formatBadgeState(swapped, false), { visible: true, verified: true, label: "✓" });
+  assert.deepEqual(formatBadgeState(swapped, true), { visible: true, verified: true, label: "✓ VERIFIED" });
+});
+
+test("Storage Round: built-in seed peer used only when setting is empty; user list replaces it", () => {
+  assert.equal(DEFAULT_STORAGE_SEED_PEERS.length, 1);
+  assert.equal(
+    DEFAULT_STORAGE_SEED_PEERS[0],
+    "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173",
+  );
+
+  // Empty or comments-only setting -> uses default seed peer
+  for (const emptyInput of ["", "   \n\n  ", "# just a comment\n"]) {
+    const res = resolveEffectiveStoragePeers(emptyInput);
+    assert.equal(res.ok, true);
+    assert.equal(res.usingDefault, true);
+    assert.equal(res.peers.length, 1);
+    assert.equal(res.peers[0].peerId, "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio");
+    assert.deepEqual(res.peers[0].addrs, ["/dns4/seed.lnsweb.online/tcp/8173"]);
+  }
+
+  // Custom peer list completely replaces the default seed peer
+  const customLine = "16Uiu2HAmCustomPeer000000000000000000000000000000000 /ip4/10.0.0.2/tcp/8070";
+  const custom = resolveEffectiveStoragePeers(customLine);
+  assert.equal(custom.ok, true);
+  assert.equal(custom.usingDefault, false);
+  assert.equal(custom.peers.length, 1);
+  assert.equal(custom.peers[0].peerId, "16Uiu2HAmCustomPeer000000000000000000000000000000000");
+
+  // Invalid user input reports errors instead of silently falling back
+  const invalid = resolveEffectiveStoragePeers("bad-peer-line");
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.usingDefault, false);
+});
+
+test("Storage Round: 60s first root wait, exponential retry backoff, non-retryable security errors, and plain exhausted error", () => {
+  assert.equal(STORAGE_FIRST_ROOT_TIMEOUT_MS, 60000);
+  assert.equal(STORAGE_RETRY_TIMEOUT_MS, 30000);
+  assert.equal(STORAGE_ASSET_TIMEOUT_MS, 25000);
+  assert.ok(STORAGE_MAX_RETRIES >= 4);
+
+  // First root fetch waits up to 60s; retries wait 30s; assets wait 25s
+  assert.equal(getStorageDownloadTimeoutMs("links_dir", 0), 60000);
+  assert.equal(getStorageDownloadTimeoutMs("page", 0), 60000);
+  assert.equal(getStorageDownloadTimeoutMs("links_dir", 1), 30000);
+  assert.equal(getStorageDownloadTimeoutMs("page", 2), 30000);
+  assert.equal(getStorageDownloadTimeoutMs("asset", 0), 25000);
+  assert.equal(getStorageDownloadTimeoutMs("asset_dir", 0), 25000);
+
+  // Backoff schedule doubles and caps at 30s
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6].map((n) => getStorageRetryDelayMs(n)),
+    [2000, 4000, 8000, 16000, 30000, 30000],
+  );
+  assert.match(formatStorageRetryNotice(1, 6, 2000), /retrying \(1\/6\)/i);
+
+  // Verification/security errors are never retried; transient timeouts/not-found are retried
+  assert.equal(isNonRetryableStorageError("SHA-256 mismatch: expected aaaa, got bbbb"), true);
+  assert.equal(isNonRetryableStorageError("Unverified file skipped — missing hash"), true);
+  assert.equal(isNonRetryableStorageError("invalid lns-links/1 list"), true);
+  assert.equal(isNonRetryableStorageError("Download exceeds limit of 524288 bytes"), true);
+  assert.equal(isNonRetryableStorageError("timed out waiting for Logos Storage peers"), false);
+  assert.equal(isNonRetryableStorageError("downloadChunks timed out after 60000ms"), false);
+
+  // Exhausted error message explains peers connected and attempts in plain words
+  const msgConnected = formatExhaustedStorageError({
+    cid: "z4W2jRoot000000000000000000000000000000000000000",
+    path: "/browser",
+    attempts: 7,
+    peersConnected: 1,
+    peersTotal: 1,
+    usingDefaultSeed: true,
+    lastError: "timed out waiting for Logos Storage peers",
+  });
+  assert.match(msgConnected, /\/browser/);
+  assert.match(msgConnected, /7 attempts/);
+  assert.match(msgConnected, /Connected to 1 of 1 storage peer \(built-in seed peer\)/);
+  assert.match(msgConnected, /timed out/);
+
+  const msgNone = formatExhaustedStorageError({
+    cid: "z4W2jRoot000000000000000000000000000000000000000",
+    path: "/",
+    attempts: 7,
+    peersConnected: 0,
+    peersTotal: 1,
+    usingDefaultSeed: true,
+    lastError: "not found on network",
+  });
+  assert.match(msgNone, /0 of 1 connected/);
+});
+
+test("Storage Round: 'Names is busy — retrying' bar is hidden once the page renders, and Main.qml wires all safeguards", () => {
+  const busyNotice = "Names is busy — retrying (2/20)...";
+  const storageRetryNotice = "Storage is still looking for this site — retrying (1/6) in 2s...";
+  const normalNotice = "Copied to clipboard.";
+
+  assert.equal(isTransientBusyNotice(busyNotice), true);
+  assert.equal(isTransientBusyNotice(storageRetryNotice), true);
+  assert.equal(isTransientBusyNotice(normalNotice), false);
+
+  const loadingTab = createTab(1, { url: "lns://helloworld", loading: true, staticDoc: null });
+  const renderedTab = createTab(1, {
+    url: "lns://helloworld",
+    loading: false,
+    verified: true,
+    onChainVerified: true,
+    mode: "onchain-page",
+    staticDoc: { version: 1, root: { kind: "box", children: [] } },
+  });
+
+  // Busy bar shows while loading, hides immediately once page is drawn
+  assert.equal(shouldShowNoticeBanner(busyNotice, loadingTab), true);
+  assert.equal(shouldShowNoticeBanner(busyNotice, renderedTab), false);
+  assert.equal(shouldShowNoticeBanner(storageRetryNotice, renderedTab), false);
+  // Non-busy user notices still show over a rendered page
+  assert.equal(shouldShowNoticeBanner(normalNotice, renderedTab), true);
+
+  // Main.qml integrates all Storage Round hooks
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("Logic.resolveEffectiveStoragePeers"), "Main.qml must resolve built-in seed peer");
+  assert.ok(mainQml.includes("Built-in default seed peer is in use"), "Settings must say when default seed peer is in use");
+  assert.ok(mainQml.includes("Logic.formatStaleVersionBanner"), "Main.qml must display the stale version bar");
+  assert.ok(mainQml.includes("Logic.shouldShowNoticeBanner"), "Main.qml must hide busy bar once page renders");
+  assert.ok(mainQml.includes("Logic.getStorageDownloadTimeoutMs"), "Main.qml must use 60s first root wait");
+  assert.ok(mainQml.includes("Logic.formatExhaustedStorageError"), "Main.qml must show plain attempts/peers summary after retries");
 });

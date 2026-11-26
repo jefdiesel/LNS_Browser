@@ -1,0 +1,2152 @@
+//! Verified on-disk content-addressed cache & bounded parallel prefetch for `lns_browser_core`.
+//!
+//! Security & integrity guarantees:
+//! - Every cache root is validated (absolute, no `..`, no control chars, never a symlink) and
+//!   created if missing.
+//! - Every entry path is strictly a single safe relative filename (`<sha256>.<ext>`) inside the
+//!   canonical cache root; `..`, absolute paths, directory separators, dotfiles, and symlinks are
+//!   refused on both read and write.
+//! - Unverified bytes are NEVER written: `put_verified` requires a valid 64-hex `expected_sha256`
+//!   that matches `sha256(bytes)`, plus valid magic bytes for images and fonts.
+//! - Every read re-hashes the bytes on disk; any mismatch deletes the corrupted file immediately
+//!   and reports `CacheReadOutcome::Corrupt` so the caller refetches from Logos Storage.
+//! - Total cache folder size is capped (default 200 MiB), evicting oldest files first.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+use crate::links::{is_links_list_text, is_valid_sha256};
+use crate::static_render::sniff_font_extension;
+use crate::storage::sha256_hex;
+
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB
+pub const MAX_CACHED_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per file
+pub const MAX_CONCURRENT_PREFETCH: usize = 6;
+pub const MAX_IMAGE_DIM: u32 = 4096;
+pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024; // 16 MP per image
+pub const MAX_PAGE_IMAGE_PIXELS: u64 = 64 * 1024 * 1024; // 64 MP cumulative per page
+pub const MAX_AVATAR_BYTES: usize = 12 * 1024; // 12 KiB max on-chain avatar data: URL
+pub const MAX_AVATAR_DIM: u32 = 256; // 256x256 max avatar dimensions
+const MAX_MEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEM_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    Image,
+    Font,
+    Blob,
+}
+
+impl AssetKind {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "image" | "img" => Self::Image,
+            "font" => Self::Font,
+            _ => Self::Blob,
+        }
+    }
+
+    fn allowed_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Image => &["png", "jpg", "gif", "webp"],
+            Self::Font => &["ttf", "otf"],
+            Self::Blob => &[
+                "links", "html", "css", "json", "svg", "png", "jpg", "gif", "webp", "ttf", "otf",
+                "woff", "woff2", "bin",
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAsset {
+    pub sha256: String,
+    pub ext: String,
+    pub path: PathBuf,
+    pub file_url: String,
+    pub font_family: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheReadOutcome {
+    Hit {
+        bytes: Vec<u8>,
+        sha256: String,
+        ext: String,
+        file_url: String,
+        font_family: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    Miss,
+    Corrupt,
+}
+
+/// Deterministic unique private font family name for a verified site font (`lns-<sha256[..12]>`).
+pub fn private_font_family_for_sha(sha256: &str) -> String {
+    let prefix: String = sha256
+        .trim()
+        .chars()
+        .take(12)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    format!("lns-{prefix}")
+}
+
+/// Returns true if `name` is a generic CSS family or a reserved Basecamp/OS chrome font family
+/// that untrusted site fonts must NEVER declare or override.
+pub fn is_reserved_chrome_font_family(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "sans-serif"
+            | "serif"
+            | "monospace"
+            | "system-ui"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "cursive"
+            | "fantasy"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "menlo"
+            | "avenir"
+            | "avenir next"
+            | "sf pro"
+            | "sf pro text"
+            | "sf pro display"
+            | "sf mono"
+            | "san francisco"
+            | "helvetica"
+            | "helvetica neue"
+            | "arial"
+            | "segoe ui"
+            | "roboto"
+            | "ubuntu"
+            | "noto sans"
+            | "noto serif"
+            | "noto mono"
+            | "dejavu sans"
+            | "dejavu serif"
+            | "dejavu sans mono"
+            | "liberation sans"
+            | "liberation serif"
+            | "liberation mono"
+            | "courier"
+            | "courier new"
+            | "georgia"
+            | "times"
+            | "times new roman"
+            | "consolas"
+            | "monaco"
+            | "cantarell"
+            | "inter"
+    ) {
+        return true;
+    }
+    low.contains("menlo")
+        || low.contains("avenir")
+        || low.contains("sf pro")
+        || low.contains("sf mono")
+        || low.contains("segoe ui")
+        || low.contains("helvetica")
+        || low.contains("system-ui")
+        || low.contains("apple-system")
+}
+
+fn sniff_sfnt_font_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    match &bytes[..4] {
+        [0x00, 0x01, 0x00, 0x00] | b"true" => Some("ttf"),
+        b"OTTO" => Some("otf"),
+        _ => None,
+    }
+}
+
+fn sfnt_table_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b0 = data[i];
+        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+        let b3 = if i + 3 < data.len() { data[i + 3] } else { 0 };
+        sum = sum.wrapping_add(u32::from_be_bytes([b0, b1, b2, b3]));
+        i += 4;
+    }
+    sum
+}
+
+/// Parses an SFNT (`ttf`/`otf`) table directory and extracts `(name_id, decoded_string)` records
+/// from its `name` table. Rejects truncated, malformed, or non-SFNT fonts.
+pub fn extract_sfnt_name_strings(bytes: &[u8]) -> Result<Vec<(u16, String)>, String> {
+    if sniff_sfnt_font_extension(bytes).is_none() {
+        return Err("Only raw TrueType/OpenType (TTF/OTF) SFNT fonts are supported for name-table isolation".to_owned());
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if num_tables == 0 || num_tables > 64 {
+        return Err("Invalid SFNT table count".to_owned());
+    }
+    let dir_end = 12usize
+        .checked_add(num_tables * 16)
+        .ok_or_else(|| "SFNT directory overflow".to_owned())?;
+    if dir_end > bytes.len() {
+        return Err("Truncated SFNT table directory".to_owned());
+    }
+
+    let mut name_slice: Option<&[u8]> = None;
+    for idx in 0..num_tables {
+        let rec = 12 + idx * 16;
+        let tag = &bytes[rec..rec + 4];
+        let offset = u32::from_be_bytes([bytes[rec + 8], bytes[rec + 9], bytes[rec + 10], bytes[rec + 11]]) as usize;
+        let length = u32::from_be_bytes([bytes[rec + 12], bytes[rec + 13], bytes[rec + 14], bytes[rec + 15]]) as usize;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| "SFNT table offset overflow".to_owned())?;
+        if offset < dir_end || end > bytes.len() {
+            return Err("SFNT table extends outside font buffer".to_owned());
+        }
+        if tag == b"name" {
+            if name_slice.is_some() {
+                return Err("Duplicate SFNT `name` table".to_owned());
+            }
+            name_slice = Some(&bytes[offset..end]);
+        }
+    }
+
+    let Some(t) = name_slice else {
+        return Err("SFNT font is missing required `name` table".to_owned());
+    };
+    if t.len() < 6 {
+        return Err("Truncated SFNT `name` table header".to_owned());
+    }
+    let count = u16::from_be_bytes([t[2], t[3]]) as usize;
+    let string_offset = u16::from_be_bytes([t[4], t[5]]) as usize;
+    if count > 512 || string_offset > t.len() || 6 + count * 12 > string_offset {
+        return Err("Invalid SFNT `name` table record layout".to_owned());
+    }
+
+    let mut out = Vec::new();
+    for r in 0..count {
+        let pos = 6 + r * 12;
+        let platform_id = u16::from_be_bytes([t[pos], t[pos + 1]]);
+        let name_id = u16::from_be_bytes([t[pos + 6], t[pos + 7]]);
+        let rec_len = u16::from_be_bytes([t[pos + 8], t[pos + 9]]) as usize;
+        let rec_off = u16::from_be_bytes([t[pos + 10], t[pos + 11]]) as usize;
+        let Some(start) = string_offset.checked_add(rec_off) else {
+            return Err("SFNT `name` string offset overflow".to_owned());
+        };
+        let Some(end) = start.checked_add(rec_len) else {
+            return Err("SFNT `name` string length overflow".to_owned());
+        };
+        if end > t.len() {
+            return Err("SFNT `name` string extends past table end".to_owned());
+        }
+        let raw = &t[start..end];
+        let decoded = if platform_id == 0 || platform_id == 3 {
+            let mut u16s = Vec::with_capacity(raw.len() / 2);
+            let mut j = 0;
+            while j + 1 < raw.len() {
+                u16s.push(u16::from_be_bytes([raw[j], raw[j + 1]]));
+                j += 2;
+            }
+            char::decode_utf16(u16s)
+                .filter_map(Result::ok)
+                .collect::<String>()
+        } else {
+            raw.iter().map(|&b| b as char).collect::<String>()
+        };
+        out.push((name_id, decoded));
+    }
+    Ok(out)
+}
+
+/// Builds a fresh format-0 OpenType `name` table registering ONLY `private_family`.
+pub fn build_isolated_sfnt_name_table(private_family: &str) -> Vec<u8> {
+    let entries: [(u16, &str); 7] = [
+        (1, private_family),
+        (2, "Regular"),
+        (3, private_family),
+        (4, private_family),
+        (5, "Version 1.0"),
+        (6, private_family),
+        (16, private_family),
+    ];
+
+    let mut records: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::with_capacity(entries.len() * 2);
+    // Platform 1 (Macintosh Roman, English)
+    for &(name_id, val) in &entries {
+        records.push((1, 0, 0, name_id, val.as_bytes().to_vec()));
+    }
+    // Platform 3 (Windows Unicode BMP, en-US)
+    for &(name_id, val) in &entries {
+        let mut utf16 = Vec::with_capacity(val.len() * 2);
+        for cu in val.encode_utf16() {
+            utf16.extend_from_slice(&cu.to_be_bytes());
+        }
+        records.push((3, 1, 0x0409, name_id, utf16));
+    }
+    records.sort_by_key(|r| (r.0, r.1, r.2, r.3));
+
+    let count = records.len() as u16;
+    let string_offset = (6 + records.len() * 12) as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&string_offset.to_be_bytes());
+
+    let mut storage = Vec::new();
+    for (plat, enc, lang, nid, data) in records {
+        let off = storage.len() as u16;
+        let len = data.len() as u16;
+        out.extend_from_slice(&plat.to_be_bytes());
+        out.extend_from_slice(&enc.to_be_bytes());
+        out.extend_from_slice(&lang.to_be_bytes());
+        out.extend_from_slice(&nid.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&off.to_be_bytes());
+        storage.extend_from_slice(&data);
+    }
+    out.extend_from_slice(&storage);
+    out
+}
+
+/// Validates an untrusted SFNT (`ttf`/`otf`) font, rejects fonts declaring any reserved Basecamp
+/// chrome or system family name (`Menlo`, `Avenir Next`, etc.), and rewrites its internal `name`
+/// table to a unique hash-scoped private family (`lns-<sha256[..12]>`).
+pub fn sanitize_and_isolate_font(
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<(Vec<u8>, &'static str, String), String> {
+    let Some(ext) = sniff_sfnt_font_extension(bytes) else {
+        return Err(
+            "Unsupported font container (only raw TTF/OTF SFNT fonts can be isolated from chrome fonts)"
+                .to_owned(),
+        );
+    };
+    let existing_names = extract_sfnt_name_strings(bytes)?;
+    for (name_id, val) in &existing_names {
+        if matches!(name_id, 1 | 3 | 4 | 6 | 16 | 18 | 21) && is_reserved_chrome_font_family(val) {
+            return Err(format!(
+                "Refused font declaring reserved system/chrome family name in `name` table (nameID {name_id})"
+            ));
+        }
+    }
+
+    let private_family = private_font_family_for_sha(expected_sha256);
+    let new_name_bytes = build_isolated_sfnt_name_table(&private_family);
+
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let dir_end = 12 + num_tables * 16;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables);
+    for idx in 0..num_tables {
+        let rec = 12 + idx * 16;
+        let tag = [bytes[rec], bytes[rec + 1], bytes[rec + 2], bytes[rec + 3]];
+        let offset = u32::from_be_bytes([bytes[rec + 8], bytes[rec + 9], bytes[rec + 10], bytes[rec + 11]]) as usize;
+        let length = u32::from_be_bytes([bytes[rec + 12], bytes[rec + 13], bytes[rec + 14], bytes[rec + 15]]) as usize;
+        if offset < dir_end || offset.saturating_add(length) > bytes.len() {
+            return Err("Invalid SFNT table range".to_owned());
+        }
+        if &tag == b"name" {
+            tables.push((tag, new_name_bytes.clone()));
+        } else {
+            let mut payload = bytes[offset..offset + length].to_vec();
+            if &tag == b"head" && payload.len() >= 12 {
+                payload[8..12].fill(0);
+            }
+            tables.push((tag, payload));
+        }
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let n = tables.len() as u16;
+    let entry_selector = (n as u32).ilog2() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = n * 16 - search_range;
+
+    let mut out = Vec::with_capacity(bytes.len() + new_name_bytes.len() + 64);
+    out.extend_from_slice(&bytes[..4]); // sfntVersion
+    out.extend_from_slice(&n.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_offset = 12 + tables.len() * 16;
+    let mut head_file_offset: Option<usize> = None;
+    for (tag, payload) in &tables {
+        let checksum = sfnt_table_checksum(payload);
+        let len = payload.len() as u32;
+        if tag == b"head" && payload.len() >= 12 {
+            head_file_offset = Some(cur_offset);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(cur_offset as u32).to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        let padded = (payload.len() + 3) & !3;
+        cur_offset += padded;
+    }
+    for (_, payload) in &tables {
+        out.extend_from_slice(payload);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    if let Some(head_off) = head_file_offset {
+        let file_sum = sfnt_table_checksum(&out);
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(file_sum);
+        out[head_off + 8..head_off + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+
+    Ok((out, ext, private_family))
+}
+
+#[cfg(test)]
+pub(crate) fn build_minimal_sfnt_ttf_for_test(family: &str) -> Vec<u8> {
+    let name_table = build_isolated_sfnt_name_table(family);
+    let mut head_table = vec![0u8; 54];
+    head_table[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]); // version 1.0
+    head_table[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+
+    let tables: [([u8; 4], &[u8]); 2] = [(*b"head", &head_table), (*b"name", &name_table)];
+    let n: u16 = 2;
+    let entry_selector: u16 = 1;
+    let search_range: u16 = 32;
+    let range_shift: u16 = 0;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    out.extend_from_slice(&n.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_offset = 12 + tables.len() * 16;
+    let head_offset = cur_offset;
+    for (tag, data) in &tables {
+        let cs = sfnt_table_checksum(data);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&cs.to_be_bytes());
+        out.extend_from_slice(&(cur_offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        cur_offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let file_sum = sfnt_table_checksum(&out);
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(file_sum);
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    out
+}
+
+/// Sniffs raster image magic bytes and returns the canonical lowercase extension.
+pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4e
+        && bytes[3] == 0x47
+    {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("jpg");
+    }
+    if bytes.len() >= 6 && &bytes[..4] == b"GIF8" {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+/// Parses raster image pixel dimensions `(width, height)` from PNG, GIF, JPEG, or WebP headers
+/// WITHOUT decompressing pixel buffers (prevents decompression bombs).
+pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
+    if bytes.len() >= 24
+        && bytes[0..8] == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        && &bytes[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // GIF87a / GIF89a: 6-byte magic + 2-byte LE width + 2-byte LE height
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some((w, h));
+    }
+    // JPEG: SOI (FF D8) followed by marker segments until SOF*
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut pos = 2usize;
+        while pos + 1 < bytes.len() {
+            while pos < bytes.len() && bytes[pos] != 0xff {
+                pos += 1;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xff {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0xd9 || marker == 0xda {
+                break;
+            }
+            if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd8) {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xc0 | 0xc1
+                    | 0xc2
+                    | 0xc3
+                    | 0xc5
+                    | 0xc6
+                    | 0xc7
+                    | 0xc9
+                    | 0xca
+                    | 0xcb
+                    | 0xcd
+                    | 0xce
+                    | 0xcf
+            );
+            if is_sof && seg_len >= 7 && pos + 7 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                return Some((w, h));
+            }
+            pos += seg_len;
+        }
+        return None;
+    }
+    // WebP: RIFF .... WEBP (VP8 / VP8L / VP8X)
+    if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32;
+            return Some((w, h));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2f {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            return Some((w, h));
+        }
+        if chunk == b"VP8X" && bytes.len() >= 30 {
+            let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
+            let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+/// Validates that a raster image's header parses cleanly and stays within `MAX_IMAGE_DIM` and
+/// `MAX_IMAGE_PIXELS` before caching or decoding.
+pub fn validate_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let Some((w, h)) = parse_image_dimensions(bytes) else {
+        return Err("Unable to parse raster image dimensions from header".to_owned());
+    };
+    if w == 0 || h == 0 {
+        return Err("Image has zero width or height".to_owned());
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "Image dimensions {w}x{h} exceed maximum allowed {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"
+        ));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "Image pixel count {pixels} exceeds maximum allowed {MAX_IMAGE_PIXELS}"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Strictly validates and decodes an on-chain LNS `avatar` `data:image/png|jpeg|gif|webp;base64,...`
+/// URL before any pixel decoding:
+/// - Rejects anything over 12 KiB (`MAX_AVATAR_BYTES`), control characters, or non-data URLs.
+/// - Rejects any media type other than `image/png`, `image/jpeg`, `image/gif`, `image/webp`.
+/// - Strictly validates standard base64 alphabet and padding before decoding.
+/// - Verifies sniffed magic bytes match the declared media type.
+/// - Parses header dimensions and rejects anything over 256x256 (`MAX_AVATAR_DIM`).
+pub fn decode_and_validate_avatar_data_url(
+    raw: &str,
+) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Avatar data URL is empty".to_owned());
+    }
+    if trimmed.len() > MAX_AVATAR_BYTES {
+        return Err(format!(
+            "Avatar data URL exceeds maximum allowed {MAX_AVATAR_BYTES} bytes"
+        ));
+    }
+    if !trimmed.is_ascii() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Avatar data URL contains invalid or control characters".to_owned());
+    }
+    let head_len = trimmed.len().min(48);
+    let lower_head = trimmed[..head_len].to_ascii_lowercase();
+    let Some(sep_pos) = lower_head.find(";base64,") else {
+        return Err(
+            "Avatar must be a base64 data:image/png|jpeg|gif|webp URL".to_owned(),
+        );
+    };
+    let expected_ext = match &lower_head[..sep_pos] {
+        "data:image/png" => "png",
+        "data:image/jpeg" => "jpg",
+        "data:image/gif" => "gif",
+        "data:image/webp" => "webp",
+        _ => {
+            return Err(
+                "Unsupported avatar media type (only image/png, image/jpeg, image/gif, image/webp allowed)"
+                    .to_owned(),
+            );
+        }
+    };
+    let b64 = &trimmed[sep_pos + 8..];
+    if b64.is_empty() || b64.len() % 4 != 0 {
+        return Err("Invalid avatar base64 payload length".to_owned());
+    }
+    let b64_bytes = b64.as_bytes();
+    let mut seen_pad = false;
+    let mut pad_count = 0usize;
+    for (idx, &b) in b64_bytes.iter().enumerate() {
+        if b == b'=' {
+            if idx < b64_bytes.len().saturating_sub(2) {
+                return Err("Invalid avatar base64 padding position".to_owned());
+            }
+            seen_pad = true;
+            pad_count += 1;
+            continue;
+        }
+        if seen_pad {
+            return Err("Invalid avatar base64 trailing data after padding".to_owned());
+        }
+        let valid_char = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+        if !valid_char {
+            return Err("Invalid character in avatar base64 payload".to_owned());
+        }
+    }
+    if pad_count > 2 {
+        return Err("Invalid avatar base64 padding".to_owned());
+    }
+    let bytes = crate::static_render::base64_decode(b64)
+        .map_err(|e| format!("Invalid avatar base64: {e}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+        return Err(format!(
+            "Decoded avatar payload is empty or exceeds {MAX_AVATAR_BYTES} bytes"
+        ));
+    }
+    let Some(actual_ext) = sniff_image_extension(&bytes) else {
+        return Err(
+            "Avatar payload is not a valid PNG, JPEG, GIF, or WebP image".to_owned(),
+        );
+    };
+    if actual_ext != expected_ext {
+        return Err(format!(
+            "Avatar media type mismatch: declared {expected_ext}, sniffed {actual_ext}"
+        ));
+    }
+    let (w, h) = validate_image_dimensions(&bytes)?;
+    if w > MAX_AVATAR_DIM || h > MAX_AVATAR_DIM {
+        return Err(format!(
+            "Avatar dimensions {w}x{h} exceed maximum allowed {MAX_AVATAR_DIM}x{MAX_AVATAR_DIM}"
+        ));
+    }
+    Ok((bytes, actual_ext, w, h))
+}
+
+/// Returns true if `bytes` look like a standalone UTF-8 SVG document.
+pub fn is_svg_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 256 * 1024 {
+        return false;
+    }
+    let head_len = bytes.len().min(1024);
+    let head = String::from_utf8_lossy(&bytes[..head_len]);
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<svg") {
+        return true;
+    }
+    if (lower.starts_with("<?xml") || lower.starts_with("<!--")) && lower.contains("<svg") {
+        return true;
+    }
+    false
+}
+
+/// Sniffs a general verified blob's extension from its bytes.
+pub fn sniff_blob_extension(bytes: &[u8]) -> &'static str {
+    if let Some(ext) = sniff_image_extension(bytes) {
+        return ext;
+    }
+    if let Some(ext) = sniff_font_extension(bytes) {
+        return ext;
+    }
+    if is_svg_bytes(bytes) {
+        return "svg";
+    }
+    let head_len = bytes.len().min(512);
+    if let Ok(head) = std::str::from_utf8(&bytes[..head_len]) {
+        if is_links_list_text(head) {
+            return "links";
+        }
+        let low = head.trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
+        if low.starts_with("<!doctype html")
+            || low.starts_with("<html")
+            || low.starts_with("<head")
+            || low.starts_with("<body")
+        {
+            return "html";
+        }
+        if low.starts_with('{') {
+            return "json";
+        }
+    }
+    "bin"
+}
+
+/// Converts a canonical local file path into an RFC 8089 `file://` URL with percent-encoded
+/// spaces and reserved characters so Qt Quick `QUrl` loads paths like `Application Support`.
+pub fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for b in normalized.as_bytes() {
+        let ch = *b;
+        let safe = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'/' | b'-' | b'.' | b'_' | b'~' | b':' | b'+' | b'@' | b'!' | b'$' | b'&'
+                    | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'='
+            );
+        if safe {
+            encoded.push(ch as char);
+        } else {
+            encoded.push_str(&format!("%{ch:02X}"));
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Validates and creates (if missing) a cache root directory.
+/// Rejects relative paths, `..`, control characters, and symlinked targets.
+pub fn validate_and_create_cache_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Cache directory path is empty or contains control characters".to_owned());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Cache directory must be an absolute path".to_owned());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Cache directory must not contain '..' traversal".to_owned());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Cache directory must not be a symlink".to_owned());
+        }
+        if !meta.file_type().is_dir() {
+            return Err("Cache directory path exists and is not a directory".to_owned());
+        }
+    }
+    fs::create_dir_all(path).map_err(|e| format!("Cannot create cache directory: {e}"))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect cache directory: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("Cache directory is a symlink or not a directory".to_owned());
+    }
+    fs::canonicalize(path).map_err(|e| format!("Cannot canonicalize cache directory: {e}"))
+}
+
+/// Returns true only when `path` ends with the plugin's own cache directory shape
+/// (`.../lns_browser/cache`, `.../lns-browser/asset-cache`, etc.).
+pub fn is_plugin_cache_dir_shape(path: &Path) -> bool {
+    let leaf = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(leaf, "cache" | "asset-cache")
+        && matches!(parent, "lns_browser" | "lns-browser" | "lns_browser_core")
+}
+
+fn normalize_under_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("Cache directory path must not be a symlink".to_owned());
+                }
+                let mut canon = fs::canonicalize(cur)
+                    .map_err(|e| format!("Cannot canonicalize path ancestor: {e}"))?;
+                for comp in tail.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Ok(canon);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Err("Cache directory ancestor does not exist".to_owned());
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Err("Cache directory ancestor does not exist".to_owned());
+                };
+                cur = parent;
+            }
+            Err(e) => return Err(format!("Cannot inspect cache directory path: {e}")),
+        }
+    }
+}
+
+/// Confines `cache_set_dir` strictly to the plugin's own cache directory under one of `allowed_roots`.
+pub fn validate_and_create_confined_cache_dir(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Cache directory path is empty or contains control characters".to_owned());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Cache directory must be an absolute path".to_owned());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Cache directory must not contain '..' traversal".to_owned());
+    }
+    if !is_plugin_cache_dir_shape(path) {
+        return Err(
+            "Cache directory must be the plugin's own cache folder (e.g. .../lns_browser/cache)"
+                .to_owned(),
+        );
+    }
+    if allowed_roots.is_empty() {
+        return Err("No allowed cache root prefixes are available".to_owned());
+    }
+    let projected = normalize_under_existing_ancestor(path)?;
+    let mut allowed = false;
+    for root in allowed_roots {
+        if let Ok(norm_root) = normalize_under_existing_ancestor(root) {
+            if projected.starts_with(&norm_root) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        return Err("Cache directory is outside the plugin's allowed cache folder".to_owned());
+    }
+    let canon = validate_and_create_cache_dir(trimmed)?;
+    let mut still_allowed = false;
+    for root in allowed_roots {
+        if let Ok(norm_root) = normalize_under_existing_ancestor(root) {
+            if canon.starts_with(&norm_root) {
+                still_allowed = true;
+                break;
+            }
+        }
+    }
+    if !still_allowed {
+        return Err("Resolved cache directory escapes allowed plugin folder".to_owned());
+    }
+    Ok(canon)
+}
+
+/// Resolves a single relative cache entry filename strictly inside `root`.
+/// Rejects `..`, `.`, absolute paths, path separators, dotfiles, control chars, and symlinks.
+pub fn resolve_cache_entry_path(root: &Path, relative_name: &str) -> Result<PathBuf, String> {
+    let trimmed = relative_name.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Cache entry name is empty or contains invalid characters".to_owned());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err("Cache entry name must be a single filename without path separators".to_owned());
+    }
+    if trimmed.starts_with('.') {
+        return Err("Cache entry name must not start with '.'".to_owned());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err("Cache entry path must not be absolute".to_owned());
+    }
+    let comps: Vec<Component<'_>> = rel.components().collect();
+    if comps.len() != 1 || !matches!(comps[0], Component::Normal(_)) {
+        return Err("Cache entry path must be a single normal component".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Cache entry name contains forbidden characters".to_owned());
+    }
+
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("Cache root directory unavailable: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err("Cache root directory is a symlink or not a directory".to_owned());
+    }
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Cannot canonicalize cache root directory: {e}"))?;
+    let candidate = canon_root.join(trimmed);
+
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refused to follow symlink inside cache directory".to_owned());
+            }
+            if !meta.file_type().is_file() {
+                return Err("Cache entry target is not a regular file".to_owned());
+            }
+            let canon_target = fs::canonicalize(&candidate)
+                .map_err(|e| format!("Cannot canonicalize cache entry: {e}"))?;
+            if canon_target.parent() != Some(canon_root.as_path()) {
+                return Err("Cache entry escapes cache directory".to_owned());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect cache entry: {e}")),
+    }
+
+    Ok(candidate)
+}
+
+pub struct VerifiedDiskCache {
+    root: Option<PathBuf>,
+    max_bytes: u64,
+    seq: AtomicU64,
+    mem_cache: HashMap<String, (Vec<u8>, String, PathBuf)>, // sha256 -> (bytes, ext, path)
+    mem_bytes: usize,
+}
+
+impl VerifiedDiskCache {
+    pub fn new(root_dir: &Path) -> Result<Self, String> {
+        Self::with_max_bytes(root_dir, DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    pub fn with_max_bytes(root_dir: &Path, max_bytes: u64) -> Result<Self, String> {
+        let canon = validate_and_create_cache_dir(&root_dir.to_string_lossy())?;
+        Ok(Self {
+            root: Some(canon),
+            max_bytes: max_bytes.max(1),
+            seq: AtomicU64::new(1),
+            mem_cache: HashMap::new(),
+            mem_bytes: 0,
+        })
+    }
+
+    pub fn unconfigured() -> Self {
+        Self {
+            root: None,
+            max_bytes: DEFAULT_MAX_CACHE_BYTES,
+            seq: AtomicU64::new(1),
+            mem_cache: HashMap::new(),
+            mem_bytes: 0,
+        }
+    }
+
+    pub fn set_dir_confined(
+        &mut self,
+        raw_dir: &str,
+        allowed_roots: &[PathBuf],
+    ) -> Result<PathBuf, String> {
+        let canon = validate_and_create_confined_cache_dir(raw_dir, allowed_roots)?;
+        self.root = Some(canon.clone());
+        self.mem_cache.clear();
+        self.mem_bytes = 0;
+        Ok(canon)
+    }
+
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    fn require_root(&self) -> Result<&Path, String> {
+        self.root
+            .as_deref()
+            .ok_or_else(|| "Cache directory is not configured".to_owned())
+    }
+
+    /// Allocates a private non-existing staging file path inside the plugin cache directory
+    /// for hashing downloads BEFORE anything is written to `~/Downloads`.
+    pub fn allocate_download_staging_path(&self) -> Result<PathBuf, String> {
+        let root = self.require_root()?;
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let name = format!("dl-stage-{}-{n}.part", std::process::id());
+        resolve_cache_entry_path(root, &name)
+    }
+
+    /// Verifies that `staging_path` is a regular non-symlink `.part` file strictly inside the
+    /// plugin cache root directory.
+    pub fn validate_staging_path(&self, staging_path: &Path) -> Result<PathBuf, String> {
+        let root = self.require_root()?;
+        let fname = staging_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Invalid download staging filename".to_owned())?;
+        if !fname.starts_with("dl-stage-") || !fname.ends_with(".part") {
+            return Err("Download staging path is not a private staging file".to_owned());
+        }
+        let resolved = resolve_cache_entry_path(root, fname)?;
+        let meta = fs::symlink_metadata(&resolved)
+            .map_err(|e| format!("Staged download file does not exist: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("Staged download target is not a regular file".to_owned());
+        }
+        Ok(resolved)
+    }
+
+    fn atomic_write_inside_root(
+        &self,
+        root: &Path,
+        target: &Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("tmp-{}-{n}.part", std::process::id());
+        let tmp_path = resolve_cache_entry_path(root, &tmp_name)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Cannot create cache temp file: {e}"))?;
+        if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Cannot write cache temp file: {e}"));
+        }
+        drop(file);
+        // Re-check target is not a symlink right before rename
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err("Refused to overwrite symlink inside cache directory".to_owned());
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Cannot finalize cache file: {e}"));
+        }
+        Ok(())
+    }
+
+    fn read_regular_capped(path: &Path) -> Result<Vec<u8>, String> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Cannot inspect cached file: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("Cached file is a symlink or not a regular file".to_owned());
+        }
+        if meta.len() > MAX_CACHED_FILE_BYTES as u64 {
+            return Err("Cached file exceeds size cap".to_owned());
+        }
+        let mut file =
+            fs::File::open(path).map_err(|e| format!("Cannot open cached file: {e}"))?;
+        let mut out = Vec::with_capacity(meta.len() as usize);
+        file.take((MAX_CACHED_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Cannot read cached file: {e}"))?;
+        if out.len() > MAX_CACHED_FILE_BYTES {
+            return Err("Cached file exceeds size cap".to_owned());
+        }
+        Ok(out)
+    }
+
+    fn insert_mem(&mut self, sha: &str, ext: &str, path: PathBuf, bytes: Vec<u8>) {
+        if bytes.len() > MAX_MEM_CACHE_BYTES / 4 {
+            return;
+        }
+        if let Some((old, _, _)) = self.mem_cache.remove(sha) {
+            self.mem_bytes = self.mem_bytes.saturating_sub(old.len());
+        }
+        while self.mem_cache.len() >= MAX_MEM_CACHE_ENTRIES
+            || self.mem_bytes + bytes.len() > MAX_MEM_CACHE_BYTES
+        {
+            let Some(k) = self.mem_cache.keys().next().cloned() else {
+                break;
+            };
+            if let Some((evicted, _, _)) = self.mem_cache.remove(&k) {
+                self.mem_bytes = self.mem_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.mem_bytes += bytes.len();
+        self.mem_cache
+            .insert(sha.to_owned(), (bytes, ext.to_owned(), path));
+    }
+
+    fn remove_from_mem(&mut self, sha: &str) {
+        if let Some((old, _, _)) = self.mem_cache.remove(sha) {
+            self.mem_bytes = self.mem_bytes.saturating_sub(old.len());
+        }
+    }
+
+    /// Writes verified bytes to `<cache_dir>/<sha256>.<ext>` ONLY after checking that
+    /// `expected_sha256` is a valid 64-hex hash matching `sha256(bytes)`, that the sniffed
+    /// file type matches `kind`, and (for images) that header pixel dimensions are safe.
+    /// Cache entries are keyed strictly by content hash (never by CID).
+    pub fn put_verified(
+        &mut self,
+        bytes: &[u8],
+        expected_sha256: &str,
+        kind: AssetKind,
+        _cid: Option<&str>,
+    ) -> Result<CachedAsset, String> {
+        let root = self.require_root()?.to_path_buf();
+        if bytes.is_empty() || bytes.len() > MAX_CACHED_FILE_BYTES {
+            return Err("Payload is empty or exceeds maximum cached file size".to_owned());
+        }
+        let exp = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp) {
+            return Err("Unverified bytes refused: valid 64-hex expected_sha256 is required".to_owned());
+        }
+        let actual = sha256_hex(bytes);
+        if actual != exp {
+            return Err(format!(
+                "SHA-256 mismatch: expected {exp}, got {actual} (refused to write unverified bytes)"
+            ));
+        }
+
+        let mut font_isolated: Option<(Vec<u8>, String)> = None;
+        let mut img_dims: Option<(u32, u32)> = None;
+
+        let ext = match kind {
+            AssetKind::Image => {
+                let ext = sniff_image_extension(bytes)
+                    .ok_or_else(|| "Unrecognized raster image format (expected PNG, JPEG, GIF, or WebP)".to_owned())?;
+                let dims = validate_image_dimensions(bytes)?;
+                img_dims = Some(dims);
+                ext
+            }
+            AssetKind::Font => {
+                let (isolated_bytes, ext, private_family) =
+                    sanitize_and_isolate_font(bytes, &actual)?;
+                font_isolated = Some((isolated_bytes, private_family));
+                ext
+            }
+            AssetKind::Blob => sniff_blob_extension(bytes),
+        };
+
+        let filename = format!("{actual}.{ext}");
+        let target = resolve_cache_entry_path(&root, &filename)?;
+
+        let mut already_valid = false;
+        if target.exists() {
+            match Self::read_regular_capped(&target) {
+                Ok(existing) if sha256_hex(&existing) == actual => {
+                    already_valid = true;
+                }
+                _ => {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        if !already_valid {
+            self.atomic_write_inside_root(&root, &target, bytes)?;
+        }
+
+        let (served_path, font_family) = if let Some((isolated_bytes, private_family)) = font_isolated
+        {
+            let iso_name = format!("isolated-{actual}.{ext}");
+            let iso_target = resolve_cache_entry_path(&root, &iso_name)?;
+            let iso_ok = iso_target.exists()
+                && Self::read_regular_capped(&iso_target)
+                    .map(|existing| existing == isolated_bytes)
+                    .unwrap_or(false);
+            if !iso_ok {
+                let _ = fs::remove_file(&iso_target);
+                self.atomic_write_inside_root(&root, &iso_target, &isolated_bytes)?;
+            }
+            (iso_target, Some(private_family))
+        } else {
+            (target.clone(), None)
+        };
+
+        let keep_secondary = if served_path != target {
+            Some(served_path.as_path())
+        } else {
+            None
+        };
+        self.enforce_size_cap(&root, &target, keep_secondary);
+        self.insert_mem(&actual, ext, target.clone(), bytes.to_vec());
+
+        let file_url = path_to_file_url(&served_path);
+        Ok(CachedAsset {
+            sha256: actual,
+            ext: ext.to_owned(),
+            path: target,
+            file_url,
+            font_family,
+            width: img_dims.map(|d| d.0),
+            height: img_dims.map(|d| d.1),
+        })
+    }
+
+    /// Decodes, validates (<= 12 KiB, png/jpeg/gif/webp, header dims <= 256x256), and caches
+    /// an on-chain LNS `avatar` data URL into the verified SHA-256 disk cache.
+    pub fn put_verified_avatar_data_url(&mut self, data_url: &str) -> Result<CachedAsset, String> {
+        let (bytes, _ext, w, h) = decode_and_validate_avatar_data_url(data_url)?;
+        let sha = sha256_hex(&bytes);
+        let mut cached = self.put_verified(&bytes, &sha, AssetKind::Image, None)?;
+        cached.width = Some(w);
+        cached.height = Some(h);
+        Ok(cached)
+    }
+
+    /// Looks up a cached file strictly by 64-hex `expected_sha256` (NEVER by CID alone),
+    /// re-verifies the SHA-256 of the bytes on every read, and deletes & reports `Corrupt` on mismatch.
+    pub fn get_verified(
+        &mut self,
+        expected_sha256: &str,
+        _cid: Option<&str>,
+        kind: AssetKind,
+    ) -> CacheReadOutcome {
+        let Some(root) = self.root.clone() else {
+            return CacheReadOutcome::Miss;
+        };
+
+        let target_sha = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&target_sha) {
+            return CacheReadOutcome::Miss;
+        }
+
+        // 1. Check in-memory cache first, verifying disk file still exists & hash matches
+        if let Some((mem_bytes, mem_ext, mem_path)) = self.mem_cache.get(&target_sha).cloned() {
+            if kind.allowed_extensions().contains(&mem_ext.as_str()) {
+                let fname = format!("{target_sha}.{mem_ext}");
+                if let Ok(resolved) = resolve_cache_entry_path(&root, &fname) {
+                    if resolved == mem_path && resolved.exists() {
+                        // Re-check disk file bytes so external tampering is always caught
+                        match Self::read_regular_capped(&resolved) {
+                            Ok(disk_bytes) => {
+                                let actual = sha256_hex(&disk_bytes);
+                                if actual != target_sha || disk_bytes != mem_bytes {
+                                    let _ = fs::remove_file(&resolved);
+                                    self.remove_from_mem(&target_sha);
+                                    return CacheReadOutcome::Corrupt;
+                                }
+                                if kind == AssetKind::Image {
+                                    let Ok((w, h)) = validate_image_dimensions(&disk_bytes) else {
+                                        let _ = fs::remove_file(&resolved);
+                                        self.remove_from_mem(&target_sha);
+                                        return CacheReadOutcome::Corrupt;
+                                    };
+                                    return CacheReadOutcome::Hit {
+                                        bytes: disk_bytes,
+                                        sha256: actual,
+                                        ext: mem_ext,
+                                        file_url: path_to_file_url(&resolved),
+                                        font_family: None,
+                                        width: Some(w),
+                                        height: Some(h),
+                                    };
+                                }
+                                if kind == AssetKind::Font {
+                                    let Ok((iso_bytes, iso_ext, priv_fam)) =
+                                        sanitize_and_isolate_font(&disk_bytes, &actual)
+                                    else {
+                                        let _ = fs::remove_file(&resolved);
+                                        self.remove_from_mem(&target_sha);
+                                        return CacheReadOutcome::Corrupt;
+                                    };
+                                    let iso_name = format!("isolated-{actual}.{iso_ext}");
+                                    let Ok(iso_path) = resolve_cache_entry_path(&root, &iso_name) else {
+                                        return CacheReadOutcome::Corrupt;
+                                    };
+                                    let iso_ok = iso_path.exists()
+                                        && Self::read_regular_capped(&iso_path)
+                                            .map(|b| b == iso_bytes)
+                                            .unwrap_or(false);
+                                    if !iso_ok {
+                                        let _ = fs::remove_file(&iso_path);
+                                        if self
+                                            .atomic_write_inside_root(&root, &iso_path, &iso_bytes)
+                                            .is_err()
+                                        {
+                                            return CacheReadOutcome::Corrupt;
+                                        }
+                                    }
+                                    return CacheReadOutcome::Hit {
+                                        bytes: disk_bytes,
+                                        sha256: actual,
+                                        ext: mem_ext,
+                                        file_url: path_to_file_url(&iso_path),
+                                        font_family: Some(priv_fam),
+                                        width: None,
+                                        height: None,
+                                    };
+                                }
+                                return CacheReadOutcome::Hit {
+                                    bytes: disk_bytes,
+                                    sha256: actual,
+                                    ext: mem_ext,
+                                    file_url: path_to_file_url(&resolved),
+                                    font_family: None,
+                                    width: None,
+                                    height: None,
+                                };
+                            }
+                            Err(_) => {
+                                self.remove_from_mem(&target_sha);
+                                return CacheReadOutcome::Corrupt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Scan disk cache for `<target_sha>.<ext>` across allowed extensions for `kind`
+        for &ext in kind.allowed_extensions() {
+            let fname = format!("{target_sha}.{ext}");
+            let candidate = root.join(&fname);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // Never follow symlinks inside the cache folder
+                        return CacheReadOutcome::Corrupt;
+                    }
+                    let Ok(resolved) = resolve_cache_entry_path(&root, &fname) else {
+                        return CacheReadOutcome::Corrupt;
+                    };
+                    let Ok(bytes) = Self::read_regular_capped(&resolved) else {
+                        let _ = fs::remove_file(&resolved);
+                        self.remove_from_mem(&target_sha);
+                        return CacheReadOutcome::Corrupt;
+                    };
+                    let actual = sha256_hex(&bytes);
+                    if actual != target_sha {
+                        let _ = fs::remove_file(&resolved);
+                        self.remove_from_mem(&target_sha);
+                        return CacheReadOutcome::Corrupt;
+                    }
+                    match kind {
+                        AssetKind::Image => {
+                            if sniff_image_extension(&bytes) != Some(ext) {
+                                let _ = fs::remove_file(&resolved);
+                                self.remove_from_mem(&target_sha);
+                                return CacheReadOutcome::Corrupt;
+                            }
+                            let Ok((w, h)) = validate_image_dimensions(&bytes) else {
+                                let _ = fs::remove_file(&resolved);
+                                self.remove_from_mem(&target_sha);
+                                return CacheReadOutcome::Corrupt;
+                            };
+                            let file_url = path_to_file_url(&resolved);
+                            self.insert_mem(&actual, ext, resolved, bytes.clone());
+                            return CacheReadOutcome::Hit {
+                                bytes,
+                                sha256: actual,
+                                ext: ext.to_owned(),
+                                file_url,
+                                font_family: None,
+                                width: Some(w),
+                                height: Some(h),
+                            };
+                        }
+                        AssetKind::Font => {
+                            let Ok((iso_bytes, iso_ext, priv_fam)) =
+                                sanitize_and_isolate_font(&bytes, &actual)
+                            else {
+                                let _ = fs::remove_file(&resolved);
+                                self.remove_from_mem(&target_sha);
+                                return CacheReadOutcome::Corrupt;
+                            };
+                            if iso_ext != ext {
+                                let _ = fs::remove_file(&resolved);
+                                self.remove_from_mem(&target_sha);
+                                return CacheReadOutcome::Corrupt;
+                            }
+                            let iso_name = format!("isolated-{actual}.{ext}");
+                            let Ok(iso_path) = resolve_cache_entry_path(&root, &iso_name) else {
+                                return CacheReadOutcome::Corrupt;
+                            };
+                            let iso_ok = iso_path.exists()
+                                && Self::read_regular_capped(&iso_path)
+                                    .map(|b| b == iso_bytes)
+                                    .unwrap_or(false);
+                            if !iso_ok {
+                                let _ = fs::remove_file(&iso_path);
+                                if self
+                                    .atomic_write_inside_root(&root, &iso_path, &iso_bytes)
+                                    .is_err()
+                                {
+                                    return CacheReadOutcome::Corrupt;
+                                }
+                            }
+                            let file_url = path_to_file_url(&iso_path);
+                            self.insert_mem(&actual, ext, resolved, bytes.clone());
+                            return CacheReadOutcome::Hit {
+                                bytes,
+                                sha256: actual,
+                                ext: ext.to_owned(),
+                                file_url,
+                                font_family: Some(priv_fam),
+                                width: None,
+                                height: None,
+                            };
+                        }
+                        AssetKind::Blob => {
+                            let file_url = path_to_file_url(&resolved);
+                            self.insert_mem(&actual, ext, resolved, bytes.clone());
+                            return CacheReadOutcome::Hit {
+                                bytes,
+                                sha256: actual,
+                                ext: ext.to_owned(),
+                                file_url,
+                                font_family: None,
+                                width: None,
+                                height: None,
+                            };
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            }
+        }
+
+        CacheReadOutcome::Miss
+    }
+
+    /// Serves a verified hit from cache, or discards a corrupted entry and refetches via `fetch_fn`.
+    /// Returns `(bytes, asset, was_cache_hit)`.
+    pub fn get_or_fetch_verified<F>(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        kind: AssetKind,
+        mut fetch_fn: F,
+    ) -> Result<(Vec<u8>, CachedAsset, bool), String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        match self.get_verified(expected_sha256, Some(cid), kind) {
+            CacheReadOutcome::Hit {
+                bytes,
+                sha256,
+                ext,
+                file_url,
+                font_family,
+                width,
+                height,
+            } => {
+                let root = self.require_root()?;
+                let path = resolve_cache_entry_path(root, &format!("{sha256}.{ext}"))?;
+                Ok((
+                    bytes,
+                    CachedAsset {
+                        sha256,
+                        ext,
+                        path,
+                        file_url,
+                        font_family,
+                        width,
+                        height,
+                    },
+                    true,
+                ))
+            }
+            CacheReadOutcome::Miss | CacheReadOutcome::Corrupt => {
+                let bytes = fetch_fn(cid)?;
+                let asset = self.put_verified(&bytes, expected_sha256, kind, Some(cid))?;
+                Ok((bytes, asset, false))
+            }
+        }
+    }
+
+    fn enforce_size_cap(&mut self, root: &Path, keep_path: &Path, keep_secondary: Option<&Path>) {
+        let Ok(rd) = fs::read_dir(root) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, u64, u128)> = Vec::new();
+        let mut total: u64 = 0;
+
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".part") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let sz = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            total = total.saturating_add(sz);
+            files.push((path, sz, mtime_ns));
+        }
+
+        if total <= self.max_bytes {
+            return;
+        }
+
+        // Oldest modified time first; tie-break by filename for deterministic eviction
+        files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        for (path, sz, _) in files {
+            if total <= self.max_bytes {
+                break;
+            }
+            if path == keep_path || keep_secondary.is_some_and(|s| s == path.as_path()) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(sz);
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some((old, _, _)) = self.mem_cache.remove(stem) {
+                        self.mem_bytes = self.mem_bytes.saturating_sub(old.len());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs `worker` across `items` using at most `max_concurrent` parallel threads, preserving input order.
+pub fn run_bounded_parallel<T, R, F>(items: Vec<T>, max_concurrent: usize, worker: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let bound = max_concurrent.clamp(1, 16).min(total);
+    if bound == 1 {
+        return items.into_iter().map(worker).collect();
+    }
+
+    let queue: Mutex<VecDeque<(usize, T)>> = Mutex::new(items.into_iter().enumerate().collect());
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..total).map(|_| None).collect());
+    let queue_ref = &queue;
+    let results_ref = &results;
+    let worker_ref = &worker;
+
+    std::thread::scope(|scope| {
+        for _ in 0..bound {
+            scope.spawn(move || loop {
+                let next = {
+                    let mut q = queue_ref.lock().unwrap();
+                    q.pop_front()
+                };
+                let Some((idx, item)) = next else {
+                    break;
+                };
+                let out = worker_ref(item);
+                let mut res = results_ref.lock().unwrap();
+                res[idx] = Some(out);
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|opt| opt.expect("every parallel task completed"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let unique = format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const SAMPLE_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xff, 0xff,
+        0xff, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+        0x02, 0x44, 0x01, 0x00, 0x3b,
+    ];
+
+    const SAMPLE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+        0x00, 0x00, 0x00, 0x0d, // IHDR length
+        0x49, 0x48, 0x44, 0x52, // "IHDR"
+        0x00, 0x00, 0x00, 0x01, // width = 1
+        0x00, 0x00, 0x00, 0x01, // height = 1
+    ];
+
+    #[test]
+    fn cache_path_stays_inside_folder_rejects_traversal_absolute_and_symlinks() {
+        let base = make_temp_dir("lns-cache-sec");
+        let cache_dir = base.join("cache");
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"secret outside data").unwrap();
+        let canon_cache = validate_and_create_cache_dir(&cache_dir.to_string_lossy()).unwrap();
+
+        // Reject traversal, absolute paths, separators, dotfiles, control chars
+        assert!(validate_and_create_cache_dir(&format!("{}/../escape", cache_dir.display())).is_err());
+        assert!(validate_and_create_cache_dir("relative/cache").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, "../outside.txt").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, "..").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, ".").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, "/etc/passwd").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, "sub/file.png").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, ".hidden").is_err());
+        assert!(resolve_cache_entry_path(&canon_cache, "bad\x00name.png").is_err());
+
+        // Accept normal filename inside cache dir
+        let ok_path = resolve_cache_entry_path(&canon_cache, "abc123.png").unwrap();
+        assert_eq!(ok_path.parent(), Some(canon_cache.as_path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink inside cache pointing outside is rejected on resolve & get_verified
+            let link_in_cache = canon_cache.join(format!("{}.gif", sha256_hex(SAMPLE_GIF)));
+            symlink(&outside, &link_in_cache).unwrap();
+            assert!(resolve_cache_entry_path(&canon_cache, &format!("{}.gif", sha256_hex(SAMPLE_GIF))).is_err());
+
+            let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+            assert_eq!(
+                cache.get_verified(&sha256_hex(SAMPLE_GIF), None, AssetKind::Image),
+                CacheReadOutcome::Corrupt
+            );
+
+            // Symlink as cache root itself is rejected
+            let sym_root = base.join("symlink-cache");
+            symlink(&cache_dir, &sym_root).unwrap();
+            assert!(validate_and_create_cache_dir(&sym_root.to_string_lossy()).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unverified_bytes_are_never_written_to_disk() {
+        let base = make_temp_dir("lns-cache-unverified");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // Empty hash, malformed hash, wrong hash, and wrong magic must all fail without writing
+        assert!(cache.put_verified(SAMPLE_GIF, "", AssetKind::Image, None).is_err());
+        assert!(cache.put_verified(SAMPLE_GIF, "not-a-sha256", AssetKind::Image, None).is_err());
+        assert!(cache.put_verified(SAMPLE_GIF, &"0".repeat(64), AssetKind::Image, None).is_err());
+        let html_bytes = b"<script>alert(1)</script>";
+        assert!(cache
+            .put_verified(html_bytes, &sha256_hex(html_bytes), AssetKind::Image, None)
+            .is_err());
+        assert!(cache
+            .put_verified(html_bytes, &sha256_hex(html_bytes), AssetKind::Font, None)
+            .is_err());
+
+        // Confirm ZERO files exist in cache_dir
+        let count = fs::read_dir(&cache_dir).unwrap().count();
+        assert_eq!(count, 0, "unverified bytes must never write any file to cache dir");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_cache_hit_with_wrong_hash_is_discarded_and_refetched() {
+        let base = make_temp_dir("lns-cache-corrupt");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        let cid = "z4W2jGifLogo000000000000000000000000000000000000";
+        let good_sha = sha256_hex(SAMPLE_GIF);
+        let stored = cache
+            .put_verified(SAMPLE_GIF, &good_sha, AssetKind::Image, Some(cid))
+            .unwrap();
+        assert!(stored.file_url.starts_with("file://"));
+        assert!(stored.file_url.ends_with(".gif"));
+        assert!(stored.path.exists());
+
+        // First read hits cache without fetching
+        let mut fetches = 0usize;
+        let (bytes1, _, hit1) = cache
+            .get_or_fetch_verified(cid, &good_sha, AssetKind::Image, |_| {
+                fetches += 1;
+                Ok(SAMPLE_GIF.to_vec())
+            })
+            .unwrap();
+        assert!(hit1);
+        assert_eq!(fetches, 0);
+        assert_eq!(bytes1, SAMPLE_GIF);
+
+        // Tamper with the cached file on disk!
+        fs::write(&stored.path, b"GIF89a-TAMPERED-BYTES").unwrap();
+
+        // Direct get_verified detects mismatch and deletes the corrupted file
+        let outcome = cache.get_verified(&good_sha, Some(cid), AssetKind::Image);
+        assert_eq!(outcome, CacheReadOutcome::Corrupt);
+        assert!(!stored.path.exists(), "corrupted cache file must be deleted");
+
+        // Re-corrupt and verify get_or_fetch_verified discards & refetches cleanly
+        fs::write(&stored.path, b"GIF89a-TAMPERED-AGAIN").unwrap();
+        let (bytes2, repaired, hit2) = cache
+            .get_or_fetch_verified(cid, &good_sha, AssetKind::Image, |_| {
+                fetches += 1;
+                Ok(SAMPLE_GIF.to_vec())
+            })
+            .unwrap();
+        assert!(!hit2);
+        assert_eq!(fetches, 1);
+        assert_eq!(bytes2, SAMPLE_GIF);
+        assert_eq!(fs::read(&repaired.path).unwrap(), SAMPLE_GIF);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_files_first_when_over_size_cap_and_encodes_spaces() {
+        let base = make_temp_dir("lns cache spaces");
+        let cache_dir = base.join("plugin cache");
+        // Cap small enough to hold 2 entries of 24-35 bytes (total 59), but not 3
+        let mut cache = VerifiedDiskCache::with_max_bytes(&cache_dir, 70).unwrap();
+
+        let sha1 = sha256_hex(SAMPLE_GIF); // 35 bytes
+        let a1 = cache
+            .put_verified(SAMPLE_GIF, &sha1, AssetKind::Image, None)
+            .unwrap();
+        assert!(a1.file_url.contains("plugin%20cache"));
+        assert!(!a1.file_url.contains(' '));
+
+        std::thread::sleep(Duration::from_millis(20));
+        let sha2 = sha256_hex(SAMPLE_PNG); // 24 bytes -> total 59 <= 70
+        let a2 = cache
+            .put_verified(SAMPLE_PNG, &sha2, AssetKind::Image, None)
+            .unwrap();
+        assert!(a1.path.exists());
+        assert!(a2.path.exists());
+
+        std::thread::sleep(Duration::from_millis(20));
+        let mut png2 = SAMPLE_PNG.to_vec();
+        png2.extend_from_slice(&[1u8; 10]); // 34 bytes -> total 93 > 70 -> evicts oldest (a1) -> 58 <= 70
+        let sha3 = sha256_hex(&png2);
+        let a3 = cache
+            .put_verified(&png2, &sha3, AssetKind::Image, None)
+            .unwrap();
+        assert!(!a1.path.exists(), "oldest cached file must be evicted first");
+        assert!(a2.path.exists());
+        assert!(a3.path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_prefetch_bound_holds_and_preserves_order() {
+        let items: Vec<usize> = (0..18).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let active_ref = &active;
+        let peak_ref = &peak;
+
+        let results = run_bounded_parallel(items, 4, |n| {
+            let cur = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = peak_ref.load(Ordering::SeqCst);
+            while cur > prev {
+                match peak_ref.compare_exchange(prev, cur, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            active_ref.fetch_sub(1, Ordering::SeqCst);
+            n * 3
+        });
+
+        assert_eq!(results.len(), 18);
+        for (i, val) in results.iter().enumerate() {
+            assert_eq!(*val, i * 3);
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= 4,
+            "parallel prefetch exceeded concurrency bound: peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "expected actual concurrent execution"
+        );
+    }
+
+    #[test]
+    fn security_finding9_rejects_raster_image_decompression_bombs_before_cache_or_decode() {
+        let base = make_temp_dir("lns-cache-imgbomb");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // 32768x32768 PNG bomb (4 GiB uncompressed RGBA)
+        let mut bomb_png = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+        ];
+        bomb_png.extend_from_slice(&32768u32.to_be_bytes());
+        bomb_png.extend_from_slice(&32768u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&bomb_png), Some((32768, 32768)));
+        assert!(validate_image_dimensions(&bomb_png).is_err());
+        assert!(cache
+            .put_verified(&bomb_png, &sha256_hex(&bomb_png), AssetKind::Image, None)
+            .is_err());
+
+        // 5000x5000 GIF bomb
+        let bomb_gif = [
+            b'G', b'I', b'F', b'8', b'9', b'a',
+            0x88, 0x13, // 5000 LE
+            0x88, 0x13, // 5000 LE
+        ];
+        assert_eq!(parse_image_dimensions(&bomb_gif), Some((5000, 5000)));
+        assert!(validate_image_dimensions(&bomb_gif).is_err());
+
+        // 8192x8192 JPEG SOF0 bomb
+        let bomb_jpg = [
+            0xff, 0xd8, // SOI
+            0xff, 0xc0, // SOF0
+            0x00, 0x0b, // length = 11
+            0x08,       // precision
+            0x20, 0x00, // height = 8192
+            0x20, 0x00, // width = 8192
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(parse_image_dimensions(&bomb_jpg), Some((8192, 8192)));
+        assert!(validate_image_dimensions(&bomb_jpg).is_err());
+
+        // 5000x5000 WebP VP8X bomb
+        let mut bomb_webp = Vec::new();
+        bomb_webp.extend_from_slice(b"RIFF");
+        bomb_webp.extend_from_slice(&22u32.to_le_bytes());
+        bomb_webp.extend_from_slice(b"WEBP");
+        bomb_webp.extend_from_slice(b"VP8X");
+        bomb_webp.extend_from_slice(&10u32.to_le_bytes());
+        bomb_webp.extend_from_slice(&[0, 0, 0, 0]);
+        let w_m1: u32 = 4999;
+        let h_m1: u32 = 4999;
+        bomb_webp.extend_from_slice(&w_m1.to_le_bytes()[..3]);
+        bomb_webp.extend_from_slice(&h_m1.to_le_bytes()[..3]);
+        assert_eq!(parse_image_dimensions(&bomb_webp), Some((5000, 5000)));
+        assert!(validate_image_dimensions(&bomb_webp).is_err());
+
+        // Valid 1x1 PNG and GIF pass
+        assert_eq!(validate_image_dimensions(SAMPLE_PNG).unwrap(), (1, 1));
+        assert_eq!(validate_image_dimensions(SAMPLE_GIF).unwrap(), (1, 1));
+
+        // Zero bomb files written to disk
+        assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_finding10_cache_is_keyed_strictly_by_sha256_never_by_cid_alone() {
+        let base = make_temp_dir("lns-cache-hashonly");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        let cid = "z4W2jSharedCid0000000000000000000000000000000000";
+        let sha_gif = sha256_hex(SAMPLE_GIF);
+        let sha_png = sha256_hex(SAMPLE_PNG);
+
+        cache
+            .put_verified(SAMPLE_GIF, &sha_gif, AssetKind::Image, Some(cid))
+            .unwrap();
+        // Lookup by CID without sha256 MUST MISS (no cid-index.json!)
+        assert_eq!(
+            cache.get_verified("", Some(cid), AssetKind::Image),
+            CacheReadOutcome::Miss
+        );
+        assert!(!cache_dir.join("cid-index.json").exists());
+
+        // Another site pinning the SAME CID to a different hash does not collide or get poisoned
+        cache
+            .put_verified(SAMPLE_PNG, &sha_png, AssetKind::Image, Some(cid))
+            .unwrap();
+        assert!(matches!(
+            cache.get_verified(&sha_gif, Some(cid), AssetKind::Image),
+            CacheReadOutcome::Hit { ref bytes, .. } if bytes == SAMPLE_GIF
+        ));
+        assert!(matches!(
+            cache.get_verified(&sha_png, Some(cid), AssetKind::Image),
+            CacheReadOutcome::Hit { ref bytes, .. } if bytes == SAMPLE_PNG
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_finding15_cache_set_dir_confines_to_plugin_cache_folder() {
+        let base = make_temp_dir("lns-cache-confine");
+        let allowed_root = base.join("plugins");
+        fs::create_dir_all(&allowed_root).unwrap();
+        let outside_dir = base.join("Documents");
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let mut cache = VerifiedDiskCache::unconfigured();
+        let allowed = vec![allowed_root.clone()];
+
+        // Reject arbitrary dirs outside allowed root, Documents, wrong plugin name, traversal
+        assert!(cache
+            .set_dir_confined(&outside_dir.to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(&base.join("lns_browser").join("cache").to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(&allowed_root.join("other_plugin").join("cache").to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(&allowed_root.join("lns_browser").join("data").to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(
+                &format!("{}/lns_browser/../lns_browser/cache", allowed_root.display()),
+                &allowed
+            )
+            .is_err());
+
+        // Accept plugin's own lns_browser/cache inside allowed root
+        let good = allowed_root.join("lns_browser").join("cache");
+        let canon = cache
+            .set_dir_confined(&good.to_string_lossy(), &allowed)
+            .expect("valid plugin cache folder");
+        assert!(canon.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_round2_font_name_table_isolation_blocks_chrome_hijack_and_rewrites_private_family() {
+        let base = make_temp_dir("lns-cache-fontiso");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // 1. Hostile TTF declaring "Menlo" or "Avenir Next" in its internal `name` table is REJECTED
+        for hostile_name in ["Menlo", "Avenir Next", "Avenir Next Demi Bold", "SF Pro", "sans-serif"] {
+            let hostile_ttf = build_minimal_sfnt_ttf_for_test(hostile_name);
+            let sha = sha256_hex(&hostile_ttf);
+            let res = cache.put_verified(&hostile_ttf, &sha, AssetKind::Font, None);
+            assert!(
+                res.is_err(),
+                "font declaring chrome family `{hostile_name}` must be rejected"
+            );
+        }
+        // Compressed WOFF/WOFF2 fonts that cannot be safely rewritten are also rejected
+        let fake_woff = b"wOFF\x00\x01\x00\x00\x00\x00\x00\x20";
+        assert!(cache
+            .put_verified(fake_woff, &sha256_hex(fake_woff), AssetKind::Font, None)
+            .is_err());
+        assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+
+        // 2. Legitimate custom site font is accepted and rewritten to `lns-<sha256[..12]>`
+        let good_ttf = build_minimal_sfnt_ttf_for_test("MySiteDisplay");
+        let good_sha = sha256_hex(&good_ttf);
+        let expected_priv = format!("lns-{}", &good_sha[..12]);
+        let cached = cache
+            .put_verified(&good_ttf, &good_sha, AssetKind::Font, None)
+            .expect("legit custom font cached");
+        assert_eq!(cached.font_family.as_deref(), Some(expected_priv.as_str()));
+        assert!(cached.file_url.contains(&format!("isolated-{good_sha}.ttf")));
+
+        // Verify the isolated file served to Qt FontLoader contains ONLY `lns-<sha[..12]>` in its `name` table
+        let iso_path = cache_dir.join(format!("isolated-{good_sha}.ttf"));
+        let iso_bytes = fs::read(&iso_path).unwrap();
+        let iso_names = extract_sfnt_name_strings(&iso_bytes).unwrap();
+        assert!(!iso_names.is_empty());
+        for (nid, val) in &iso_names {
+            if matches!(nid, 1 | 3 | 4 | 6 | 16) {
+                assert_eq!(val, &expected_priv, "isolated nameID {nid} must equal private family");
+            }
+            assert!(!val.to_ascii_lowercase().contains("menlo"));
+            assert!(!val.to_ascii_lowercase().contains("avenir"));
+            assert!(!val.contains("MySiteDisplay"));
+        }
+
+        // 3. Re-reading from cache via get_verified preserves private_family & isolated file_url
+        match cache.get_verified(&good_sha, None, AssetKind::Font) {
+            CacheReadOutcome::Hit {
+                file_url,
+                font_family,
+                ..
+            } => {
+                assert_eq!(font_family.as_deref(), Some(expected_priv.as_str()));
+                assert!(file_url.contains(&format!("isolated-{good_sha}.ttf")));
+            }
+            other => panic!("expected verified font cache hit, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn avatar_data_url_caches_valid_small_png_and_rejects_oversize_wrong_type_bad_base64_and_huge_dims() {
+        let base = make_temp_dir("lns-cache-avatar");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // 1. Valid small PNG becomes a verified cache file:// URL
+        let png_url = format!("data:image/png;base64,{}", crate::sanitize::base64_encode(SAMPLE_PNG));
+        let cached_png = cache
+            .put_verified_avatar_data_url(&png_url)
+            .expect("valid 1x1 PNG avatar should cache");
+        assert!(cached_png.file_url.starts_with("file://"));
+        assert!(cached_png.file_url.ends_with(&format!("{}.png", sha256_hex(SAMPLE_PNG))));
+        assert_eq!(cached_png.width, Some(1));
+        assert_eq!(cached_png.height, Some(1));
+        assert!(cached_png.path.exists());
+
+        // Valid 256x256 PNG (exact boundary) succeeds
+        let mut max_png = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+        ];
+        max_png.extend_from_slice(&256u32.to_be_bytes());
+        max_png.extend_from_slice(&256u32.to_be_bytes());
+        let max_png_url = format!("data:image/png;base64,{}", crate::sanitize::base64_encode(&max_png));
+        let cached_256 = cache
+            .put_verified_avatar_data_url(&max_png_url)
+            .expect("256x256 PNG boundary should succeed");
+        assert_eq!(cached_256.width, Some(256));
+        assert_eq!(cached_256.height, Some(256));
+
+        // Valid small GIF and JPEG succeed
+        let gif_url = format!("data:image/gif;base64,{}", crate::sanitize::base64_encode(SAMPLE_GIF));
+        assert!(cache.put_verified_avatar_data_url(&gif_url).unwrap().file_url.ends_with(".gif"));
+        let ok_jpg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+            0x00, 0x40, // height = 64
+            0x00, 0x40, // width = 64
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        let jpg_url = format!("data:image/jpeg;base64,{}", crate::sanitize::base64_encode(&ok_jpg));
+        let cached_jpg = cache.put_verified_avatar_data_url(&jpg_url).unwrap();
+        assert!(cached_jpg.file_url.ends_with(".jpg"));
+        assert_eq!(cached_jpg.width, Some(64));
+
+        let files_before_rejections = fs::read_dir(&cache_dir).unwrap().count();
+
+        // 2. Oversize (> 12 KiB) is refused
+        let mut big_png = SAMPLE_PNG.to_vec();
+        big_png.resize(10 * 1024, 0); // > 13.6 KiB base64 data URL
+        let big_url = format!("data:image/png;base64,{}", crate::sanitize::base64_encode(&big_png));
+        assert!(big_url.len() > MAX_AVATAR_BYTES);
+        assert!(cache.put_verified_avatar_data_url(&big_url).is_err());
+
+        // 3. Wrong types (SVG, HTML, BMP, network URLs, CID, mismatched MIME vs magic) are refused
+        let svg_url = format!(
+            "data:image/svg+xml;base64,{}",
+            crate::sanitize::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        );
+        assert!(cache.put_verified_avatar_data_url(&svg_url).is_err());
+        assert!(cache.put_verified_avatar_data_url("data:text/html;base64,PGI+aGk8L2I+").is_err());
+        assert!(cache.put_verified_avatar_data_url("https://example.com/avatar.png").is_err());
+        assert!(cache.put_verified_avatar_data_url("cid://z4W2jAvatar0000000000000000000000").is_err());
+        let mismatched_url = format!("data:image/jpeg;base64,{}", crate::sanitize::base64_encode(SAMPLE_PNG));
+        assert!(cache.put_verified_avatar_data_url(&mismatched_url).is_err());
+
+        // 4. Bad base64 is refused
+        for bad in [
+            "data:image/png;base64,",
+            "data:image/png;base64,!!!not-base64!!!",
+            "data:image/png;base64,SGVsbG",
+            "data:image/png;base64,AA==AA==",
+            "data:image/png;base64,A=AA",
+            "data:image/png;base64,SGVs bG8=",
+            "data:image/png;base64,éééé",
+        ] {
+            assert!(
+                cache.put_verified_avatar_data_url(bad).is_err(),
+                "expected bad base64 rejection for {bad}"
+            );
+        }
+
+        // 5. Huge dimensions (> 256x256) are refused before decoding
+        for &(w, h) in &[(257u32, 64u32), (64, 257), (512, 512), (32768, 32768)] {
+            let mut huge_png = vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+                0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            ];
+            huge_png.extend_from_slice(&w.to_be_bytes());
+            huge_png.extend_from_slice(&h.to_be_bytes());
+            let huge_url = format!("data:image/png;base64,{}", crate::sanitize::base64_encode(&huge_png));
+            assert!(
+                cache.put_verified_avatar_data_url(&huge_url).is_err(),
+                "expected dimension rejection for {w}x{h}"
+            );
+        }
+
+        // None of the rejected inputs wrote anything to disk
+        assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), files_before_rejections);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

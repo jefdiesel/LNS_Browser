@@ -5,8 +5,10 @@
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const CID_RE = /^[A-Za-z0-9]{8,128}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
-const HTTPS_RE = /^https:\/\/[^\s/@]+\.[^\s/]+/i;
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
+const BIDI_OR_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+const BIDI_OR_CTRL_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const PRIVATE_SITE_FONT_RE = /^lns-[0-9a-f]{12}$/i;
 const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 export const LINKS_HEADER = "# lns-links/1";
@@ -15,6 +17,62 @@ export const MAX_ONCHAIN_LINKS_BYTES = 10 * 1024;
 export const MAX_LINKS_DEPTH = 32;
 export const MAX_LINKS_LIST_BYTES = 2 * 1024 * 1024;
 export const MAX_LINKS_ENTRIES = 10000;
+export const MAX_URL_BYTES = 2048;
+export const DEFAULT_MAX_CONCURRENT_PREFETCH = 6;
+export const MAX_SVG_OPS = 256;
+export const MAX_SVG_USE_EXPANSIONS = 64;
+export const MAX_SVG_TOTAL_PATH_BYTES = 64 * 1024;
+export const MAX_SVG_CANVAS_DIM = 2048;
+export const MAX_SVG_VIEWBOX_RATIO = 100;
+export const MAX_SVG_POLYGON_TOKENS = 4096;
+export const MAX_SVG_DEFS = 128;
+export const MAX_PAGE_SVG_OPS = 1024;
+export const MAX_PAGE_SVG_PATH_BYTES = 128 * 1024;
+export const MAX_IMAGE_DIM = 4096;
+export const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
+export const MAX_DECODED_IMAGE_DIM = 2048;
+export const MAX_PAGE_IMAGE_PIXELS = 64 * 1024 * 1024;
+export const MAX_DOWNLOADS_BAR_ITEMS = 16;
+export const MAX_DOWNLOAD_LABEL_LEN = 48;
+export const MAX_FALLBACK_BLOCKS = 256;
+export const MAX_FALLBACK_IMAGES = 64;
+export const MAX_TREE_WALK_NODES = 8192;
+export const MAX_TREE_WALK_DEPTH = 128;
+export const MAX_MEM_CACHE_ENTRIES = 128;
+export const MAX_AVATAR_DATA_URL_BYTES = 12 * 1024;
+export const MAX_NAV_DROPDOWN_ITEMS = 15;
+export const INTERNAL_HISTORY_URL = "internal:history";
+export const INTERNAL_HOME_URL = "internal:home";
+
+export const DEFAULT_FAVORITES = [
+  { url: "lns://nameswallet", title: "Names Wallet", name: "nameswallet" },
+  { url: "lns://helloworld", title: "Hello World", name: "helloworld" },
+];
+
+export const DEFAULT_STORAGE_SEED_PEERS = [
+  "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173",
+];
+
+export const STORAGE_FIRST_ROOT_TIMEOUT_MS = 60000;
+export const STORAGE_RETRY_TIMEOUT_MS = 30000;
+export const STORAGE_ASSET_TIMEOUT_MS = 25000;
+export const STORAGE_MAX_RETRIES = 6;
+export const STORAGE_RETRY_BASE_MS = 2000;
+export const STORAGE_RETRY_MAX_MS = 30000;
+
+export function hasBidiOrControlChars(raw) {
+  return BIDI_OR_CTRL_RE.test(String(raw === undefined || raw === null ? "" : raw));
+}
+
+export function sanitizeFilenameDisplay(raw) {
+  return String(raw === undefined || raw === null ? "" : raw)
+    .replace(BIDI_OR_CTRL_GLOBAL_RE, "")
+    .trim();
+}
+
+export function isValidSha256(raw) {
+  return typeof raw === "string" && SHA256_RE.test(raw.trim());
+}
 
 export function isArrayLike(x) {
   if (Array.isArray(x)) return true;
@@ -161,6 +219,140 @@ export function parseStoragePeers(rawText) {
   return { ok: errors.length === 0, peers: peers, errors: errors };
 }
 
+/**
+ * Resolves the effective Logos Storage peer list.
+ * When the user's setting is empty (or comments/whitespace only), falls back to
+ * `DEFAULT_STORAGE_SEED_PEERS`. Any non-empty user list completely replaces the default.
+ */
+export function resolveEffectiveStoragePeers(rawText) {
+  const parsed = parseStoragePeers(rawText);
+  if (!parsed.ok) {
+    return { ok: false, peers: [], errors: parsed.errors, usingDefault: false };
+  }
+  if (parsed.peers.length > 0) {
+    return { ok: true, peers: parsed.peers, errors: [], usingDefault: false };
+  }
+  const defParsed = parseStoragePeers(DEFAULT_STORAGE_SEED_PEERS.join("\n"));
+  return {
+    ok: defParsed.ok,
+    peers: defParsed.peers,
+    errors: defParsed.errors,
+    usingDefault: true,
+  };
+}
+
+export function getStorageDownloadTimeoutMs(purpose, attempt) {
+  const p = String(purpose || "page");
+  if (p === "asset" || p === "asset_dir") {
+    return STORAGE_ASSET_TIMEOUT_MS;
+  }
+  const a = Number(attempt) || 0;
+  return a <= 0 ? STORAGE_FIRST_ROOT_TIMEOUT_MS : STORAGE_RETRY_TIMEOUT_MS;
+}
+
+export function getStorageRetryDelayMs(retryNumber) {
+  const n = Math.max(1, Math.floor(Number(retryNumber) || 1));
+  const delay = STORAGE_RETRY_BASE_MS * Math.pow(2, n - 1);
+  return Math.min(STORAGE_RETRY_MAX_MS, delay);
+}
+
+export function isNonRetryableStorageError(detail) {
+  const lower = String(detail || "").trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.indexOf("sha-256 mismatch") !== -1 ||
+    lower.indexOf("integrity mismatch") !== -1 ||
+    lower.indexOf("unverified file skipped") !== -1 ||
+    lower.indexOf("invalid lns-links/1") !== -1 ||
+    lower.indexOf("invalid utf-8") !== -1 ||
+    lower.indexOf("exceeds limit") !== -1 ||
+    lower.indexOf("conflicting concurrent download") !== -1 ||
+    lower.indexOf("call refused") !== -1 ||
+    lower.indexOf("expected integer") !== -1 ||
+    lower.indexOf("invalid_args") !== -1 ||
+    lower.indexOf("invalid arg") !== -1 ||
+    lower.indexOf("unknown method") !== -1 ||
+    lower.indexOf("unauthorized") !== -1 ||
+    lower.indexOf("refused:") !== -1 ||
+    lower.indexOf("folder nesting exceeds") !== -1
+  );
+}
+
+export function formatStorageRetryNotice(attempt, maxRetries, delayMs) {
+  const a = Math.max(1, Math.floor(Number(attempt) || 1));
+  const max = Math.max(1, Math.floor(Number(maxRetries) || STORAGE_MAX_RETRIES));
+  const sec = Math.max(1, Math.round((Number(delayMs) || 0) / 1000));
+  return "Storage is still looking for this site — retrying (" + a + "/" + max + ") in " + sec + "s...";
+}
+
+export function formatExhaustedStorageError(opts) {
+  const o = opts || {};
+  const cleanPath = String(o.path || "/");
+  const attempts = Math.max(1, Math.floor(Number(o.attempts) || 1));
+  const peersConnected = Math.max(0, Math.floor(Number(o.peersConnected) || 0));
+  const peersTotal = Math.max(0, Math.floor(Number(o.peersTotal) || 0));
+  const usingDefault = Boolean(o.usingDefaultSeed);
+  const lastErr = String(o.lastError || "").trim();
+
+  const parts = [];
+  parts.push(
+    "Could not load " +
+      cleanPath +
+      " from Logos Storage after " +
+      attempts +
+      (attempts === 1 ? " attempt" : " attempts") +
+      "."
+  );
+  if (peersTotal > 0) {
+    const seedNote = usingDefault ? " (built-in seed peer)" : "";
+    if (peersConnected > 0) {
+      parts.push(
+        "Connected to " +
+          peersConnected +
+          " of " +
+          peersTotal +
+          " storage " +
+          (peersTotal === 1 ? "peer" : "peers") +
+          seedNote +
+          "."
+      );
+    } else {
+      parts.push(
+        "Could not reach any storage peers (0 of " +
+          peersTotal +
+          " connected" +
+          (usingDefault ? ", built-in seed peer" : "") +
+          ")."
+      );
+    }
+  } else {
+    parts.push("No storage peers were connected.");
+  }
+  if (lastErr) {
+    parts.push("Last error: " + lastErr);
+  }
+  return parts.join(" ");
+}
+
+export function isTransientBusyNotice(rawNotice) {
+  const s = String(rawNotice || "").trim().toLowerCase();
+  if (!s) return false;
+  return (
+    s.indexOf("names is busy") === 0 ||
+    s.indexOf("storage is still looking") === 0 ||
+    s.indexOf("retrying (") !== -1
+  );
+}
+
+export function shouldShowNoticeBanner(rawNotice, activeTab) {
+  const s = String(rawNotice || "").trim();
+  if (!s) return false;
+  if (isTransientBusyNotice(s) && activeTab && activeTab.staticDoc && !activeTab.loading) {
+    return false;
+  }
+  return true;
+}
+
 export function isBusyReply(reply, errText) {
   let cur = reply;
   for (let depth = 0; depth < 3 && typeof cur === "string"; depth++) {
@@ -239,11 +431,52 @@ export function isValidName(name) {
 
 export function isExternalHttpsUrl(raw) {
   const s = String(raw || "").trim();
-  if (!HTTPS_RE.test(s) || s.length > 1024) return false;
+  if (s.length < 12 || s.length > 1024) return false;
+  if (!/^[\x21-\x7e]+$/.test(s)) return false;
+  if (!/^https:\/\//i.test(s)) return false;
   const rest = s.slice(8);
-  const slash = rest.indexOf("/");
-  const authority = slash === -1 ? rest : rest.slice(0, slash);
-  return authority.indexOf("@") === -1;
+  const sep = rest.search(/[/?#]/);
+  const authority = sep === -1 ? rest : rest.slice(0, sep);
+  const tail = sep === -1 ? "" : rest.slice(sep);
+  if (!authority || authority.indexOf("@") !== -1) return false;
+
+  const colonIdx = authority.indexOf(":");
+  let host = authority;
+  if (colonIdx !== -1) {
+    if (authority.indexOf(":", colonIdx + 1) !== -1) return false;
+    host = authority.slice(0, colonIdx);
+    const portStr = authority.slice(colonIdx + 1);
+    if (!/^[0-9]{1,5}$/.test(portStr)) return false;
+    const portNum = Number(portStr);
+    if (!isFinite(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  if (!host || host.length > 253 || host.charAt(0) === "." || host.charAt(host.length - 1) === "." || host.indexOf(".") === -1) {
+    return false;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  for (let i = 0; i < labels.length; i++) {
+    const lbl = labels[i];
+    if (!lbl || lbl.length > 63) return false;
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(lbl)) return false;
+  }
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || !/^[A-Za-z]/.test(tld)) return false;
+
+  // Strict RFC 3986 path/query/fragment allowlist (rejects quotes, backticks, pipes, angle brackets, backslashes, parens, encoded NUL/CR/LF)
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail.charAt(i);
+    if (ch === "%") {
+      if (i + 2 >= tail.length) return false;
+      const hex = tail.slice(i + 1, i + 3).toLowerCase();
+      if (!/^[0-9a-f]{2}$/.test(hex)) return false;
+      if (hex === "00" || hex === "0a" || hex === "0d") return false;
+      i += 2;
+      continue;
+    }
+    if (!/^[A-Za-z0-9\-._~/?#:@!$&+,;=]$/.test(ch)) return false;
+  }
+  return true;
 }
 
 export function formatStorageFetchError(cid, path, detail) {
@@ -315,6 +548,9 @@ export function resolveRelativeSitePath(href, currentPath) {
 export function parseUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return { ok: false, error: "Enter an LNS URL (e.g. lns://jef) or CID (cid://...)" };
+  if (s.length > MAX_URL_BYTES || utf8ToBytes(s).length > MAX_URL_BYTES) {
+    return { ok: false, error: "URL exceeds maximum length of " + MAX_URL_BYTES + " bytes" };
+  }
   if (CTRL_RE.test(s)) return { ok: false, error: "URL contains invalid control characters" };
 
   if (/^cid:\/\//i.test(s)) {
@@ -364,6 +600,14 @@ export function parseUrl(raw) {
   return res;
 }
 
+export function isCandidateAvatarDataUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || s.length > MAX_AVATAR_DATA_URL_BYTES) return false;
+  if (CTRL_RE.test(s)) return false;
+  return /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(s);
+}
+
 export function extractSiteInfo(record) {
   const texts = (record && record.texts) || {};
   const rawCid =
@@ -376,6 +620,11 @@ export function extractSiteInfo(record) {
       ? texts["cid.sha256"].toLowerCase()
       : "";
   const siteType = typeof texts["cid.type"] === "string" ? texts["cid.type"] : "";
+  const rawAvatar =
+    typeof texts.avatar === "string"
+      ? texts.avatar.trim()
+      : (record && typeof record.avatar === "string" ? record.avatar.trim() : "");
+  const avatar = isCandidateAvatarDataUrl(rawAvatar) ? rawAvatar : "";
   return {
     name: (record && record.name) || "",
     display: texts.display || (record && record.name) || "",
@@ -383,6 +632,7 @@ export function extractSiteInfo(record) {
     cid: cid,
     sha256: sha256,
     siteType: siteType,
+    avatar: avatar,
     hasSite: cid.length > 0,
     texts: texts,
   };
@@ -629,14 +879,20 @@ export function tryParseManifestJson(text) {
 export function isValidSegmentName(name) {
   if (typeof name !== "string" || name.length === 0) return false;
   if (name === "." || name === "..") return false;
-  if (CTRL_RE.test(name)) return false;
-  if (/[\/\\?#\s]/.test(name)) return false;
+  if (BIDI_OR_CTRL_RE.test(name)) return false;
+  // Security (Finding 1): Reject HTML metacharacters `< > " '` alongside path/URL separators.
+  if (/[\/\\?#\s<>"']/.test(name)) return false;
   if (utf8ToBytes(name).length > 255) return false;
   return true;
 }
 
 export function validateSaveFilename(rawName) {
-  const name = String(rawName === undefined || rawName === null ? "" : rawName).trim();
+  const raw = String(rawName === undefined || rawName === null ? "" : rawName);
+  // Checked before trim(): trim() strips U+FEFF and would let a disguised name through.
+  if (BIDI_OR_CTRL_RE.test(raw)) {
+    return { ok: false, error: "Download filename contains control or BiDi override characters" };
+  }
+  const name = raw.trim();
   if (!name) return { ok: false, error: "Download filename must not be empty" };
   if (name === "." || name === "..") {
     return { ok: false, error: "Unsafe download filename: " + name };
@@ -644,8 +900,8 @@ export function validateSaveFilename(rawName) {
   if (name.charAt(0) === ".") {
     return { ok: false, error: "Hidden dotfile download names are not allowed: " + name };
   }
-  if (CTRL_RE.test(name)) {
-    return { ok: false, error: "Download filename contains control characters" };
+  if (BIDI_OR_CTRL_RE.test(name)) {
+    return { ok: false, error: "Download filename contains control or BiDi override characters" };
   }
   if (/[\/\\:*?"<>|]/.test(name)) {
     return { ok: false, error: "Download filename contains forbidden characters" };
@@ -661,8 +917,8 @@ export function buildSaveTargetPath(downloadsDir, rawName) {
   if (!cleanDir) {
     return { ok: false, error: "Downloads folder is unavailable (no /tmp fallback allowed)." };
   }
-  if (CTRL_RE.test(cleanDir)) {
-    return { ok: false, error: "Downloads folder path contains control characters." };
+  if (BIDI_OR_CTRL_RE.test(cleanDir)) {
+    return { ok: false, error: "Downloads folder path contains control or BiDi characters." };
   }
   const checked = validateSaveFilename(rawName);
   if (!checked.ok) return checked;
@@ -704,48 +960,325 @@ export function safeMapSet(map, key, value) {
   }
 }
 
-export function getCachedLinksEntry(cache, cid, expectedSha256) {
-  const entry = safeMapGet(cache, cid);
+export function boundedCacheSet(map, key, value, maxEntries) {
+  if (!map || typeof map !== "object" || !key) return;
+  const cap = maxEntries || MAX_MEM_CACHE_ENTRIES;
+  if (!Object.prototype.hasOwnProperty.call(map, key)) {
+    const keys = Object.keys(map);
+    while (keys.length >= cap) {
+      const oldest = keys.shift();
+      delete map[oldest];
+    }
+  }
+  map[key] = value;
+}
+
+// Security (Finding 10): Caches are strictly keyed by verified 64-hex SHA-256 content hash,
+// NEVER by CID alone, so one site cannot poison or collide with another site's entries.
+export function getCachedLinksEntry(cache, _cid, expectedSha256) {
+  const exp = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : "";
+  if (!SHA256_RE.test(exp)) {
+    return { hit: false, mismatch: false, list: null, sha256: "" };
+  }
+  const entry = safeMapGet(cache, exp);
   if (!entry || typeof entry !== "object") {
     return { hit: false, mismatch: false, list: null, sha256: "" };
   }
   const list = entry.list && entry.list.ok ? entry.list : (entry.ok ? entry : null);
   const cachedSha = typeof entry.sha256 === "string" ? entry.sha256.toLowerCase() : "";
-  if (!list) {
+  if (!list || cachedSha !== exp) {
+    if (cache && typeof cache === "object") {
+      delete cache[exp];
+    }
     return { hit: false, mismatch: false, list: null, sha256: "" };
-  }
-  const exp = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : "";
-  if (exp) {
-    if (!cachedSha) {
-      return { hit: false, mismatch: false, list: null, sha256: "" };
-    }
-    if (cachedSha !== exp) {
-      return {
-        hit: false,
-        mismatch: true,
-        list: null,
-        sha256: cachedSha,
-        error: "SHA-256 mismatch for cached folder CID " + shortHash(cid) + ": expected " + shortHash(exp) + ", got " + shortHash(cachedSha),
-      };
-    }
   }
   return { hit: true, mismatch: false, list: list, sha256: cachedSha };
 }
 
-export function getCachedImageEntry(cache, cid, expectedSha256) {
-  const entry = safeMapGet(cache, cid);
-  if (!entry) return { hit: false, mismatch: false, uri: "", sha256: "" };
-  const uri = typeof entry === "string" ? entry : (typeof entry.uri === "string" ? entry.uri : "");
-  const cachedSha = typeof entry === "object" && typeof entry.sha256 === "string" ? entry.sha256.toLowerCase() : "";
-  if (!uri) return { hit: false, mismatch: false, uri: "", sha256: "" };
+export function getCachedImageEntry(cache, _cid, expectedSha256) {
   const exp = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : "";
-  if (exp) {
-    if (!cachedSha) return { hit: false, mismatch: false, uri: "", sha256: "" };
-    if (cachedSha !== exp) {
-      return { hit: false, mismatch: true, uri: "", sha256: cachedSha, error: "SHA-256 mismatch for cached image CID " + shortHash(cid) };
+  if (!SHA256_RE.test(exp)) {
+    return { hit: false, mismatch: false, uri: "", file_url: "", svg: null, sha256: "" };
+  }
+  const entry = safeMapGet(cache, exp);
+  if (!entry || typeof entry !== "object") {
+    return { hit: false, mismatch: false, uri: "", file_url: "", svg: null, sha256: "" };
+  }
+  const uri = typeof entry.uri === "string" ? entry.uri : "";
+  const fileUrl = typeof entry.file_url === "string" ? entry.file_url : "";
+  const svg = entry.svg && entry.svg.kind === "svg" ? entry.svg : null;
+  const cachedSha = typeof entry.sha256 === "string" ? entry.sha256.toLowerCase() : "";
+  if ((!uri && !fileUrl && !svg) || cachedSha !== exp) {
+    if (cache && typeof cache === "object") {
+      delete cache[exp];
+    }
+    return { hit: false, mismatch: false, uri: "", file_url: "", svg: null, sha256: "" };
+  }
+  return { hit: true, mismatch: false, uri: uri, file_url: fileUrl, svg: svg, sha256: cachedSha };
+}
+
+// Security (Finding 6): Never coalesce concurrent downloads unless tab, navigation, CID,
+// purpose, assetKind, AND valid 64-hex expectedSha256 all match exactly.
+export function canCoalesceDownload(existing, incoming) {
+  if (!existing || !incoming) return false;
+  if (existing.tabId !== incoming.tabId || existing.navSeq !== incoming.navSeq) return false;
+  if (!existing.cid || existing.cid !== incoming.cid) return false;
+  if (existing.purpose !== incoming.purpose) return false;
+  if ((existing.assetKind || "") !== (incoming.assetKind || "")) return false;
+  const expA = String(existing.expectedSha256 || "").trim().toLowerCase();
+  const expB = String(incoming.expectedSha256 || "").trim().toLowerCase();
+  if (!SHA256_RE.test(expA) || expA !== expB) return false;
+  return true;
+}
+
+// Security (Round 2 New 8): Key active downloads by unique download ID (NEVER by CID),
+// so a conflicting same-CID fetch can never silently overwrite an active slot.
+export function createDownloadRegistry() {
+  return { nextId: 1, byId: createSafeMap() };
+}
+
+export function registerActiveDownload(reg, dl) {
+  if (!reg || !reg.byId || !dl) return "";
+  const id = "dl-" + (reg.nextId++);
+  dl.downloadId = id;
+  safeMapSet(reg.byId, id, dl);
+  return id;
+}
+
+export function findCoalesceableDownload(reg, incoming) {
+  if (!reg || !reg.byId || !incoming) return null;
+  for (const k in reg.byId) {
+    if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
+    const cur = reg.byId[k];
+    if (cur && canCoalesceDownload(cur, incoming)) return cur;
+  }
+  return null;
+}
+
+export function hasConflictingActiveDownload(reg, incoming) {
+  if (!reg || !reg.byId || !incoming || !incoming.cid) return false;
+  for (const k in reg.byId) {
+    if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
+    const cur = reg.byId[k];
+    if (cur && cur.cid === incoming.cid && !canCoalesceDownload(cur, incoming)) {
+      return true;
     }
   }
-  return { hit: true, mismatch: false, uri: uri, sha256: cachedSha };
+  return false;
+}
+
+export function findActiveDownloadBySession(reg, sessionId) {
+  const sid = String(sessionId || "").trim();
+  if (!sid || !reg || !reg.byId) return null;
+  for (const k in reg.byId) {
+    if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
+    const cur = reg.byId[k];
+    if (cur && (cur.sessionId === sid || cur.cid === sid)) return cur;
+  }
+  return null;
+}
+
+export function removeActiveDownload(reg, downloadId) {
+  if (!reg || !reg.byId || !downloadId) return null;
+  if (!Object.prototype.hasOwnProperty.call(reg.byId, downloadId)) return null;
+  const cur = reg.byId[downloadId];
+  delete reg.byId[downloadId];
+  return cur;
+}
+
+export function listActiveDownloads(reg) {
+  const out = [];
+  if (!reg || !reg.byId) return out;
+  for (const k in reg.byId) {
+    if (Object.prototype.hasOwnProperty.call(reg.byId, k) && reg.byId[k]) {
+      out.push(reg.byId[k]);
+    }
+  }
+  return out;
+}
+
+export function hasActiveDownloadsInRegistry(reg) {
+  if (!reg || !reg.byId) return false;
+  for (const k in reg.byId) {
+    if (Object.prototype.hasOwnProperty.call(reg.byId, k)) return true;
+  }
+  return false;
+}
+
+// Security (Round 2 New 1): Track concurrent staged saves by unique saveId so starting
+// a second download never drops or leaks the first download's staging file or verification.
+export function createSaveRegistry() {
+  return { nextId: 1, byId: createSafeMap() };
+}
+
+export function registerActiveSave(reg, save) {
+  if (!reg || !reg.byId || !save) return null;
+  const id = save.saveId ? String(save.saveId) : ("save-" + (reg.nextId++));
+  const entry = Object.assign({}, save, {
+    saveId: id,
+    startedAt: save.startedAt || Date.now(),
+  });
+  safeMapSet(reg.byId, id, entry);
+  return entry;
+}
+
+export function takeMatchingActiveSave(reg, sessionId) {
+  const sid = String(sessionId || "").trim();
+  if (!sid || !reg || !reg.byId) return null;
+  let bestKey = "";
+  let bestAt = Infinity;
+  for (const k in reg.byId) {
+    if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
+    const sv = reg.byId[k];
+    if (!sv) continue;
+    if (sv.sessionId === sid || sv.cid === sid) {
+      const t = Number(sv.startedAt || 0);
+      if (t < bestAt) {
+        bestAt = t;
+        bestKey = k;
+      }
+    }
+  }
+  if (!bestKey) return null;
+  const found = reg.byId[bestKey];
+  delete reg.byId[bestKey];
+  return found;
+}
+
+export function removeActiveSave(reg, saveId) {
+  if (!reg || !reg.byId || !saveId) return null;
+  if (!Object.prototype.hasOwnProperty.call(reg.byId, saveId)) return null;
+  const sv = reg.byId[saveId];
+  delete reg.byId[saveId];
+  return sv;
+}
+
+export function sweepExpiredSaves(reg, nowMs, timeoutMs) {
+  const expired = [];
+  if (!reg || !reg.byId) return expired;
+  const now = Number(nowMs || Date.now());
+  const limit = Number(timeoutMs || 30000);
+  for (const k in reg.byId) {
+    if (!Object.prototype.hasOwnProperty.call(reg.byId, k)) continue;
+    const sv = reg.byId[k];
+    if (sv && now - (sv.startedAt || 0) >= limit) {
+      expired.push(sv);
+      delete reg.byId[k];
+    }
+  }
+  return expired;
+}
+
+export function listActiveSaves(reg) {
+  const out = [];
+  if (!reg || !reg.byId) return out;
+  for (const k in reg.byId) {
+    if (Object.prototype.hasOwnProperty.call(reg.byId, k) && reg.byId[k]) {
+      out.push(reg.byId[k]);
+    }
+  }
+  return out;
+}
+
+export function hasActiveSaves(reg) {
+  if (!reg || !reg.byId) return false;
+  for (const k in reg.byId) {
+    if (Object.prototype.hasOwnProperty.call(reg.byId, k)) return true;
+  }
+  return false;
+}
+
+// Security (Round 2 New 5): Only show verified downloads (valid CID + pinned 64-hex SHA-256
+// + safe filename) in the chrome bar, bounded to MAX_DOWNLOADS_BAR_ITEMS and short labels.
+export function filterVerifiedBarDownloads(downloads, pageData, rootList, manifest, linksCache) {
+  const list = toArray(downloads);
+  const out = [];
+  const seen = createSafeMap();
+  for (let i = 0; i < list.length && out.length < MAX_DOWNLOADS_BAR_ITEMS; i++) {
+    const item = list[i];
+    if (!item || typeof item !== "object") continue;
+    let cid = String(item.cid || "").trim();
+    const relPath = String(item.path || "").trim();
+    let sha = String(item.sha256 || findPinnedSha256(cid, relPath, pageData) || "").trim().toLowerCase();
+    if ((!cid || !SHA256_RE.test(sha)) && relPath && rootList) {
+      const resolved = resolveLinksSync(
+        rootList,
+        relPath,
+        function (dirCid, dirSha) {
+          const hit = getCachedLinksEntry(linksCache, dirCid, dirSha || "");
+          return hit.hit ? { ok: true, list: hit.list, sha256: hit.sha256 } : { ok: false, error: "not cached" };
+        },
+        linksCache
+      );
+      if (resolved.ok && resolved.foldersVerified && resolved.entry) {
+        if (!cid) cid = resolved.entry.cid;
+        if (!SHA256_RE.test(sha) && resolved.entry.sha256) {
+          sha = String(resolved.entry.sha256).trim().toLowerCase();
+        }
+      }
+    } else if ((!cid || !SHA256_RE.test(sha)) && relPath && manifest && manifest.files) {
+      const mEnt = Object.prototype.hasOwnProperty.call(manifest.files, relPath) ? manifest.files[relPath] : null;
+      if (mEnt && mEnt.cid) {
+        if (!cid) cid = String(mEnt.cid).trim();
+        if (!SHA256_RE.test(sha) && mEnt.sha256) {
+          sha = String(mEnt.sha256).trim().toLowerCase();
+        }
+      }
+    }
+    if (!CID_RE.test(cid) || !SHA256_RE.test(sha)) continue;
+    const rawName = String(item.filename || item.label || "").trim();
+    const checked = validateSaveFilename(rawName);
+    if (!checked.ok) continue;
+    const dedupeKey = cid + "|" + sha + "|" + checked.filename;
+    if (safeMapGet(seen, dedupeKey)) continue;
+    safeMapSet(seen, dedupeKey, true);
+    const cleanDisplay = sanitizeFilenameDisplay(checked.filename);
+    const displayLabel = cleanDisplay.length > MAX_DOWNLOAD_LABEL_LEN
+      ? cleanDisplay.slice(0, MAX_DOWNLOAD_LABEL_LEN - 3) + "..."
+      : cleanDisplay;
+    out.push({
+      href: String(item.href || ""),
+      cid: cid,
+      sha256: sha,
+      path: relPath,
+      filename: checked.filename,
+      label: displayLabel,
+      displayLabel: displayLabel,
+    });
+  }
+  return out;
+}
+
+// Security (Finding 13): Every download requires an explicit confirmation step displaying
+// the real validated filename, CID, and pinned SHA-256 before writing to disk.
+export function prepareDownloadConfirmation(item, downloadsDir, resolvedCid, resolvedSha) {
+  const cid = String(resolvedCid || (item && item.cid) || "").trim();
+  const sha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
+  const relPath = String((item && item.path) || "").trim();
+  const untrimmedName = String((item && (item.filename || item.label)) || "");
+  if (BIDI_OR_CTRL_RE.test(untrimmedName)) {
+    return { ok: false, error: "Download filename contains control or BiDi override characters" };
+  }
+  const rawName = untrimmedName.trim();
+  if (!CID_RE.test(cid)) {
+    return { ok: false, error: "Cannot download: missing or invalid CID." };
+  }
+  if (!SHA256_RE.test(sha)) {
+    return { ok: false, error: "Unverified file skipped: download has no pinned 64-hex SHA-256 hash." };
+  }
+  const target = buildSaveTargetPath(downloadsDir, rawName);
+  if (!target.ok) {
+    return { ok: false, error: target.error };
+  }
+  return {
+    ok: true,
+    requiresConfirmation: true,
+    cid: cid,
+    sha256: sha,
+    filename: target.filename,
+    path: target.path,
+    relPath: relPath,
+  };
 }
 
 export function isStaleDownload(dl, currentNavSeq) {
@@ -1080,21 +1613,22 @@ export function resolveLinksSync(rootList, rawPath, loadFolderFn, cache) {
     if (depth > MAX_LINKS_DEPTH) {
       return { ok: false, status: "error", error: "Folder nesting exceeds limit (" + MAX_LINKS_DEPTH + ")" };
     }
-    if (!step.sha256) {
+    const expSha = step.sha256 ? String(step.sha256).trim().toLowerCase() : "";
+    const hasPinnedSha = SHA256_RE.test(expSha);
+    if (!hasPinnedSha) {
       foldersVerified = false;
     }
-    const cached = getCachedLinksEntry(cidCache, step.cid, step.sha256);
-    if (cached.mismatch) {
-      return { ok: false, status: "error", cid: step.cid, error: cached.error };
-    }
+    const cached = hasPinnedSha
+      ? getCachedLinksEntry(cidCache, step.cid, expSha)
+      : { hit: false, mismatch: false, list: null, sha256: "" };
     let nextList = cached.hit ? cached.list : null;
     if (!nextList) {
       if (typeof loadFolderFn !== "function") {
         return { ok: false, status: "error", cid: step.cid, error: "No folder loader provided for CID " + step.cid };
       }
-      const loaded = loadFolderFn(step.cid, step.sha256);
+      const loaded = loadFolderFn(step.cid, expSha);
       const loadedList = loaded && loaded.list && loaded.list.ok ? loaded.list : (loaded && loaded.ok ? loaded : null);
-      const loadedSha = loaded && typeof loaded.sha256 === "string" ? loaded.sha256.toLowerCase() : "";
+      const loadedSha = loaded && typeof loaded.sha256 === "string" ? loaded.sha256.trim().toLowerCase() : "";
       if (!loadedList) {
         return {
           ok: false,
@@ -1103,7 +1637,7 @@ export function resolveLinksSync(rootList, rawPath, loadFolderFn, cache) {
           error: (loaded && loaded.error) || ("Failed to load subfolder CID " + step.cid),
         };
       }
-      if (step.sha256 && loadedSha && loadedSha !== step.sha256.toLowerCase()) {
+      if (hasPinnedSha && loadedSha && loadedSha !== expSha) {
         return {
           ok: false,
           status: "error",
@@ -1112,7 +1646,10 @@ export function resolveLinksSync(rootList, rawPath, loadFolderFn, cache) {
         };
       }
       nextList = loadedList;
-      safeMapSet(cidCache, step.cid, { list: nextList, sha256: loadedSha || (step.sha256 ? step.sha256.toLowerCase() : "") });
+      // Security (Finding 10): Only cache folders with a verified pinned SHA-256, keyed strictly by SHA-256.
+      if (hasPinnedSha && (!loadedSha || loadedSha === expSha)) {
+        boundedCacheSet(cidCache, expSha, { list: nextList, sha256: expSha }, MAX_MEM_CACHE_ENTRIES);
+      }
     }
     current = nextList;
     idx = step.nextIndex;
@@ -1146,13 +1683,229 @@ export function sniffImageMimeBytes(bytes) {
   return "";
 }
 
+// Security (Finding 9): Parse raster image dimensions from headers WITHOUT decompressing pixels.
+export function parseImageDimensions(bytes) {
+  const b = bytes || [];
+  // PNG: 8-byte signature + length + "IHDR" + 4-byte BE width + 4-byte BE height
+  if (
+    b.length >= 24 &&
+    b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
+    b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a &&
+    b[12] === 0x49 && b[13] === 0x48 && b[14] === 0x44 && b[15] === 0x52
+  ) {
+    const w = ((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]) >>> 0;
+    const h = ((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]) >>> 0;
+    return { width: w, height: h };
+  }
+  // GIF87a / GIF89a
+  if (
+    b.length >= 10 &&
+    b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 &&
+    (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61
+  ) {
+    return { width: b[6] | (b[7] << 8), height: b[8] | (b[9] << 8) };
+  }
+  // JPEG: walk markers to SOF0-SOF15 (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 1 < b.length) {
+      if (b[i] !== 0xff) break;
+      while (i < b.length && b[i] === 0xff) i += 1;
+      if (i >= b.length) break;
+      const marker = b[i++];
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (i + 1 >= b.length) break;
+      const segLen = (b[i] << 8) | b[i + 1];
+      if (segLen < 2 || i + segLen > b.length) break;
+      const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSof) {
+        if (segLen < 7) return null;
+        const h = (b[i + 3] << 8) | b[i + 4];
+        const w = (b[i + 5] << 8) | b[i + 6];
+        return { width: w, height: h };
+      }
+      i += segLen;
+    }
+    return null;
+  }
+  // WebP: RIFF....WEBP + VP8X / VP8L / VP8
+  if (
+    b.length >= 30 &&
+    b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+    b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+  ) {
+    if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x58) {
+      const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+      const h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+      return { width: w, height: h };
+    }
+    if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x4c && b[20] === 0x2f) {
+      const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+      return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+    }
+    if (
+      b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x20 &&
+      b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a
+    ) {
+      return { width: (b[26] | (b[27] << 8)) & 0x3fff, height: (b[28] | (b[29] << 8)) & 0x3fff };
+    }
+  }
+  return null;
+}
+
+export function validateImageDimensions(bytes) {
+  const dims = parseImageDimensions(bytes);
+  if (!dims) {
+    return { ok: false, error: "Unrecognized or truncated raster image header" };
+  }
+  if (
+    dims.width < 1 ||
+    dims.height < 1 ||
+    dims.width > MAX_IMAGE_DIM ||
+    dims.height > MAX_IMAGE_DIM ||
+    dims.width * dims.height > MAX_IMAGE_PIXELS
+  ) {
+    return {
+      ok: false,
+      error: "Image dimensions " + dims.width + "x" + dims.height + " exceed safety cap (4096x4096 / 16 MP)",
+    };
+  }
+  return { ok: true, width: dims.width, height: dims.height };
+}
+
+export function clampCanvasDim(val, maxDim) {
+  const cap = maxDim || MAX_SVG_CANVAS_DIM;
+  const n = Number(val);
+  if (!isFinite(n) || n <= 0) return 1;
+  return Math.max(1, Math.min(cap, Math.round(n)));
+}
+
+// Security (Round 2 New 4): Acyclic decode cap for Qt Quick Image.sourceSize so decoded
+// RGBA buffers stay proportional to rendered layout size and never exceed MAX_DECODED_IMAGE_DIM.
+export function computeImageSourceSizeCap(resolvedBoxW, style, zoom) {
+  const z = Number(zoom) > 0 ? Number(zoom) : 1.0;
+  const st = style || {};
+  const boxW = Math.max(1, Number(resolvedBoxW) || 320);
+  const stW = Number(st.width) > 0 ? Number(st.width) * z : 0;
+  const stH = Number(st.height) > 0 ? Number(st.height) * z : 0;
+  const targetW = stW > 0 ? Math.min(boxW, stW) : boxW;
+  const maxW = Math.max(1, Math.min(MAX_DECODED_IMAGE_DIM, Math.ceil(targetW * 2)));
+  const maxH = stH > 0
+    ? Math.max(1, Math.min(MAX_DECODED_IMAGE_DIM, Math.ceil(stH * 2)))
+    : MAX_DECODED_IMAGE_DIM;
+  return { width: maxW, height: maxH };
+}
+
+export function createPageAssetBudget(initialSvgOps, initialSvgPathBytes) {
+  return {
+    imagePixels: 0,
+    maxImagePixels: MAX_PAGE_IMAGE_PIXELS,
+    svgOps: Math.max(0, Number(initialSvgOps) || 0),
+    maxSvgOps: MAX_PAGE_SVG_OPS,
+    svgPathBytes: Math.max(0, Number(initialSvgPathBytes) || 0),
+    maxSvgPathBytes: MAX_PAGE_SVG_PATH_BYTES,
+  };
+}
+
+export function consumeImagePixelBudget(budget, width, height) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  if (!budget || !isFinite(w) || !isFinite(h) || w < 1 || h < 1 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+    return false;
+  }
+  const pixels = w * h;
+  const maxTotal = budget.maxImagePixels || MAX_PAGE_IMAGE_PIXELS;
+  if (pixels > MAX_IMAGE_PIXELS || budget.imagePixels + pixels > maxTotal) {
+    return false;
+  }
+  budget.imagePixels += pixels;
+  return true;
+}
+
+export function measureSvgPatchWork(svgPatch) {
+  const ops = toArray(svgPatch && svgPatch.ops);
+  let pathBytes = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const o = ops[i];
+    if (!o) continue;
+    if (typeof o.d === "string") pathBytes += o.d.length;
+    if (typeof o.points === "string") pathBytes += o.points.length;
+  }
+  return { ops: ops.length, pathBytes: pathBytes };
+}
+
+export function countStaticTreeSvgWork(rootNode) {
+  let ops = 0;
+  let pathBytes = 0;
+  if (!rootNode || typeof rootNode !== "object") return { ops: 0, pathBytes: 0 };
+  const stack = [{ node: rootNode, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+    if (n.kind === "svg") {
+      const w = measureSvgPatchWork(n);
+      ops += w.ops;
+      pathBytes += w.pathBytes;
+    }
+    const kids = toArray(n.children);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i]) stack.push({ node: kids[i], depth: cur.depth + 1 });
+    }
+    if (n.summary) stack.push({ node: n.summary, depth: cur.depth + 1 });
+  }
+  return { ops: ops, pathBytes: pathBytes };
+}
+
+export function consumeSvgWorkBudget(budget, svgPatch) {
+  if (!budget || !svgPatch) return false;
+  const w = measureSvgPatchWork(svgPatch);
+  if (w.ops <= 0) return false;
+  const maxOps = budget.maxSvgOps || MAX_PAGE_SVG_OPS;
+  const maxBytes = budget.maxSvgPathBytes || MAX_PAGE_SVG_PATH_BYTES;
+  if (budget.svgOps + w.ops > maxOps || budget.svgPathBytes + w.pathBytes > maxBytes) {
+    return false;
+  }
+  budget.svgOps += w.ops;
+  budget.svgPathBytes += w.pathBytes;
+  return true;
+}
+
+function isValidSvgViewBox(vbW, vbH) {
+  if (!isFinite(vbW) || !isFinite(vbH) || vbW <= 0 || vbH <= 0) return false;
+  const ratio = Math.max(vbW / vbH, vbH / vbW);
+  return isFinite(ratio) && ratio <= MAX_SVG_VIEWBOX_RATIO;
+}
+
 function safeHexColor(val) {
   const tok = String(val || "").trim().split(/\s+/)[0].toLowerCase();
   if (/^#[0-9a-f]{6}$/.test(tok)) return tok;
   if (/^#[0-9a-f]{3}$/.test(tok)) {
     return "#" + tok[1] + tok[1] + tok[2] + tok[2] + tok[3] + tok[3];
   }
-  const map = { white: "#ffffff", black: "#000000", blue: "#0055ff", red: "#dc2626", green: "#16a34a" };
+  const map = {
+    white: "#ffffff",
+    black: "#000000",
+    blue: "#0055ff",
+    red: "#dc2626",
+    green: "#16a34a",
+    yellow: "#eab308",
+    orange: "#ea580c",
+    purple: "#9333ea",
+    gray: "#6b7280",
+    grey: "#6b7280",
+    navy: "#1e3a8a",
+    teal: "#0d9488",
+    cyan: "#06b6d4",
+    aqua: "#06b6d4",
+    magenta: "#d946ef",
+    fuchsia: "#d946ef",
+    silver: "#cbd5e1",
+    maroon: "#7f1d1d",
+  };
   return Object.prototype.hasOwnProperty.call(map, tok) ? map[tok] : "";
 }
 
@@ -1243,10 +1996,10 @@ export function sanitizeHtmlFallback(rawHtml, siteBase, currentPath) {
     body = body.replace(/<h1(?:[\s/][^>]*)?class\s*=\s*["'][^"']*\bsr\b[^"']*["'][^>]*>[\s\S]*?<\/h1[^>]*>/gi, "");
   }
 
-  // Collect <a href="..." download="..."> links for native Save buttons
+  // Collect <a href="..." download="..."> links for native Save buttons (bounded)
   const dlRe = /<a(?:[\s/]([^>]*))?>([\s\S]*?)<\/a[^>]*>/gi;
   let dm;
-  while ((dm = dlRe.exec(body)) !== null) {
+  while ((dm = dlRe.exec(body)) !== null && downloads.length < MAX_DOWNLOADS_BAR_ITEMS) {
     const aAttrs = dm[1] || "";
     const dlAttrM = aAttrs.match(/(?:^|[\s/])download(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/i);
     const hm = aAttrs.match(/(?:^|[\s/])href\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
@@ -1257,11 +2010,12 @@ export function sanitizeHtmlFallback(rawHtml, siteBase, currentPath) {
     const explicitDownload = Boolean(dlAttrM);
     const isBinary = relResolved ? isBinaryDownloadPath(relResolved) : false;
     if (!explicitDownload && !isBinary) continue;
-    const label = decodeHtmlEntities(dm[2].replace(/<[^>]*>/g, "").trim());
-    let filename = dlAttrM ? decodeHtmlEntities((dlAttrM[1] || dlAttrM[2] || "").trim()) : "";
+    const rawLabel = sanitizeFilenameDisplay(decodeHtmlEntities(dm[2].replace(/<[^>]*>/g, "").trim()));
+    const label = rawLabel.slice(0, 64);
+    let filename = dlAttrM ? sanitizeFilenameDisplay(decodeHtmlEntities((dlAttrM[1] || dlAttrM[2] || "").trim())) : "";
     if (!filename && relResolved) {
       const parts = relResolved.split(/[?#]/)[0].split("/");
-      filename = parts[parts.length - 1] || "";
+      filename = sanitizeFilenameDisplay(parts[parts.length - 1] || "");
     }
     if (!filename && isCid) filename = isCid[1].slice(0, 12) + ".bin";
     if (isCid) {
@@ -1387,18 +2141,26 @@ export function sanitizeHtmlFallback(rawHtml, siteBase, currentPath) {
   const mediaRe = /<svg(?:[\s/][^>]*)?>[\s\S]*?<\/svg[^>]*>|<img(?:[\s/][^>]*)?>/gi;
   let lastIdx = 0;
   let m;
-  while ((m = mediaRe.exec(body)) !== null) {
+  let pageSvgOps = 0;
+  let pageSvgPathBytes = 0;
+  let imgCount = 0;
+  while ((m = mediaRe.exec(body)) !== null && blocks.length < MAX_FALLBACK_BLOCKS) {
     const before = cleanFragment(body.slice(lastIdx, m.index)).trim();
-    if (before) blocks.push({ kind: "html", html: before });
+    if (before && blocks.length < MAX_FALLBACK_BLOCKS) blocks.push({ kind: "html", html: before });
     const rawTag = m[0];
     if (/^<img\b/i.test(rawTag)) {
-      const imgBlock = parseImgTagToBlock(rawTag);
-      if (imgBlock) blocks.push(imgBlock);
+      if (imgCount < MAX_FALLBACK_IMAGES && blocks.length < MAX_FALLBACK_BLOCKS) {
+        const imgBlock = parseImgTagToBlock(rawTag);
+        if (imgBlock) {
+          blocks.push(imgBlock);
+          imgCount += 1;
+        }
+      }
       lastIdx = m.index + rawTag.length;
       continue;
     }
     const rawSvg = rawTag;
-    const lowSvg = rawSvg.toLowerCase();
+    const lowSvg = stripBenignSvgXmlns(rawSvg.toLowerCase());
     const safeSvg =
       rawSvg.length <= 65536 &&
       lowSvg.indexOf("<script") === -1 &&
@@ -1407,38 +2169,50 @@ export function sanitizeHtmlFallback(rawHtml, siteBase, currentPath) {
       lowSvg.indexOf("http://") === -1 &&
       lowSvg.indexOf("https://") === -1 &&
       !/\son[a-z]+\s*=/i.test(lowSvg);
-    if (safeSvg) {
+    if (safeSvg && pageSvgOps < MAX_PAGE_SVG_OPS && pageSvgPathBytes < MAX_PAGE_SVG_PATH_BYTES && blocks.length < MAX_FALLBACK_BLOCKS) {
       const vb = rawSvg.match(/viewBox\s*=\s*["']\s*([\d.-]+)[\s,]+([\d.-]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
       const vbX = vb ? Number(vb[1]) : 0;
       const vbY = vb ? Number(vb[2]) : 0;
       const vbW = vb && Number(vb[3]) > 0 ? Number(vb[3]) : 600;
       const vbH = vb && Number(vb[4]) > 0 ? Number(vb[4]) : 120;
-      const w = vbW < 120 ? Math.min(760, Math.ceil(vbW * 10)) : Math.min(760, Math.ceil(vbW));
-      const h = vbW > 0 ? Math.max(24, Math.round((w * vbH) / vbW)) : 120;
-      const fillMatch = rawSvg.slice(0, rawSvg.indexOf(">")).match(/\bfill\s*=\s*["']([^"']+)["']/i);
-      const defaultFill = (fillMatch && safeHexColor(fillMatch[1])) || svgFill || linkColor || fgColor || "#0055ff";
-      const altMatch = rawSvg.slice(0, rawSvg.indexOf(">")).match(/aria-label\s*=\s*["']([^"']+)["']/i);
-      const alt = altMatch ? decodeHtmlEntities(altMatch[1]) : "";
-      const ops = extractSvgCanvasOps(rawSvg, defaultFill, classFills);
-      if (ops.length > 0) {
-        blocks.push({
-          kind: "svg",
-          alt: alt,
-          vb_x: vbX,
-          vb_y: vbY,
-          vb_w: vbW,
-          vb_h: vbH,
-          width: w,
-          height: h,
-          ops: ops,
-        });
-      } else if (alt) {
-        blocks.push({ kind: "html", html: "<h2>" + escapeHtml(alt) + "</h2>" });
+      if (isValidSvgViewBox(vbW, vbH)) {
+        const w = clampCanvasDim(vbW < 120 ? Math.min(760, Math.ceil(vbW * 10)) : Math.min(760, Math.ceil(vbW)), MAX_SVG_CANVAS_DIM);
+        const h = clampCanvasDim(Math.max(24, Math.round((w * vbH) / vbW)), MAX_SVG_CANVAS_DIM);
+        const fillMatch = rawSvg.slice(0, rawSvg.indexOf(">")).match(/\bfill\s*=\s*["']([^"']+)["']/i);
+        const defaultFill = (fillMatch && safeHexColor(fillMatch[1])) || svgFill || linkColor || fgColor || "#0055ff";
+        const altMatch = rawSvg.slice(0, rawSvg.indexOf(">")).match(/aria-label\s*=\s*["']([^"']+)["']/i);
+        const alt = altMatch ? decodeHtmlEntities(altMatch[1]) : "";
+        const rawOps = extractSvgCanvasOps(rawSvg, defaultFill, classFills);
+        const ops = [];
+        for (let oi = 0; oi < rawOps.length; oi++) {
+          if (pageSvgOps >= MAX_PAGE_SVG_OPS) break;
+          const o = rawOps[oi];
+          const bLen = (o.d ? o.d.length : 0) + (o.points ? o.points.length : 0);
+          if (pageSvgPathBytes + bLen > MAX_PAGE_SVG_PATH_BYTES) break;
+          pageSvgOps += 1;
+          pageSvgPathBytes += bLen;
+          ops.push(o);
+        }
+        if (ops.length > 0) {
+          blocks.push({
+            kind: "svg",
+            alt: alt,
+            vb_x: vbX,
+            vb_y: vbY,
+            vb_w: vbW,
+            vb_h: vbH,
+            width: w,
+            height: h,
+            ops: ops,
+          });
+        } else if (alt) {
+          blocks.push({ kind: "html", html: "<h2>" + escapeHtml(alt) + "</h2>" });
+        }
       }
     }
     lastIdx = m.index + rawSvg.length;
   }
-  const tail = cleanFragment(body.slice(lastIdx)).trim();
+  const tail = blocks.length < MAX_FALLBACK_BLOCKS ? cleanFragment(body.slice(lastIdx)).trim() : "";
   if (tail) blocks.push({ kind: "html", html: tail });
 
   const htmlAll = blocks.filter(function (b) { return b.kind === "html"; }).map(function (b) { return b.html; }).join("");
@@ -1453,88 +2227,435 @@ export function sanitizeHtmlFallback(rawHtml, siteBase, currentPath) {
   };
 }
 
+function stripBenignSvgXmlns(lowerSvg) {
+  return String(lowerSvg || "")
+    .replace(/xmlns\s*=\s*"http:\/\/www\.w3\.org\/2000\/svg"/g, "")
+    .replace(/xmlns\s*=\s*'http:\/\/www\.w3\.org\/2000\/svg'/g, "")
+    .replace(/xmlns:xlink\s*=\s*"http:\/\/www\.w3\.org\/1999\/xlink"/g, "")
+    .replace(/xmlns:xlink\s*=\s*'http:\/\/www\.w3\.org\/1999\/xlink'/g, "");
+}
+
+export function isSvgPath(rawPath) {
+  const clean = String(rawPath || "").split(/[?#]/)[0].trim().toLowerCase();
+  return clean.length >= 4 && clean.slice(-4) === ".svg";
+}
+
+export function isSvgBytes(bytes) {
+  const b = bytes || [];
+  if (b.length === 0 || b.length > 262144) return false;
+  const sliceLen = Math.min(b.length, 1024);
+  const head = bytesToUtf8(b.slice(0, sliceLen)).replace(/^\uFEFF/, "").trim().toLowerCase();
+  if (head.indexOf("<svg") === 0) return true;
+  if ((head.indexOf("<?xml") === 0 || head.indexOf("<!--") === 0) && head.indexOf("<svg") !== -1) {
+    return true;
+  }
+  return false;
+}
+
+export function parseStandaloneSvgToNodePatch(rawSvg, defaultFill) {
+  const src = String(rawSvg || "").replace(/^\uFEFF/, "").trim();
+  if (!src || src.length > 65536) return null;
+  const lowCheck = stripBenignSvgXmlns(src.toLowerCase());
+  if (
+    lowCheck.indexOf("<script") !== -1 ||
+    lowCheck.indexOf("<foreignobject") !== -1 ||
+    lowCheck.indexOf("<!doctype") !== -1 ||
+    lowCheck.indexOf("<!entity") !== -1 ||
+    lowCheck.indexOf("javascript:") !== -1 ||
+    lowCheck.indexOf("http://") !== -1 ||
+    lowCheck.indexOf("https://") !== -1 ||
+    lowCheck.indexOf("data:") !== -1 ||
+    lowCheck.indexOf("file:") !== -1 ||
+    /\son[a-z]+\s*=/i.test(lowCheck)
+  ) {
+    return null;
+  }
+  const svgStart = src.toLowerCase().indexOf("<svg");
+  if (svgStart === -1) return null;
+  const sub = src.slice(svgStart);
+  const gt = sub.indexOf(">");
+  if (gt === -1) return null;
+  const openTag = sub.slice(0, gt + 1);
+  const vb = openTag.match(/viewBox\s*=\s*["']\s*([\d.-]+)[\s,]+([\d.-]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
+  const wAttr = Number(String(getSvgAttr(openTag, "width") || "").replace(/px$/i, ""));
+  const hAttr = Number(String(getSvgAttr(openTag, "height") || "").replace(/px$/i, ""));
+  const vbX = vb ? Number(vb[1]) : 0;
+  const vbY = vb ? Number(vb[2]) : 0;
+  const vbW = vb && Number(vb[3]) > 0 ? Number(vb[3]) : (wAttr > 0 ? wAttr : 100);
+  const vbH = vb && Number(vb[4]) > 0 ? Number(vb[4]) : (hAttr > 0 ? hAttr : 100);
+  if (!isValidSvgViewBox(vbW, vbH)) return null;
+  const natW = clampCanvasDim(wAttr > 0 && wAttr <= MAX_SVG_CANVAS_DIM ? Math.round(wAttr) : Math.min(760, Math.ceil(vbW)), MAX_SVG_CANVAS_DIM);
+  const natH = clampCanvasDim(hAttr > 0 && hAttr <= MAX_SVG_CANVAS_DIM ? Math.round(hAttr) : Math.max(1, Math.round((natW * vbH) / (vbW || 1))), MAX_SVG_CANVAS_DIM);
+  const fillAttr = getSvgAttr(openTag, "fill");
+  const effFill = (fillAttr && safeHexColor(fillAttr)) || defaultFill || "#1b1a17";
+  const ops = extractSvgCanvasOps(sub, effFill, null);
+  if (ops.length === 0) return null;
+  return {
+    kind: "svg",
+    alt: decodeHtmlEntities(getSvgAttr(openTag, "aria-label") || ""),
+    natural_width: natW,
+    natural_height: natH,
+    vb_x: vbX,
+    vb_y: vbY,
+    vb_w: vbW,
+    vb_h: vbH,
+    ops: ops,
+  };
+}
+
 function getSvgAttr(attrs, name) {
   const re = new RegExp("(?:^|[\\s/])" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", "i");
   const m = String(attrs || "").match(re);
   return m ? (m[1] !== undefined ? m[1] : m[2]) : "";
 }
 
-function resolveSvgElemFill(attrs, defaultFill, classFills) {
-  const rawFill = getSvgAttr(attrs, "fill");
-  if (rawFill) {
-    const low = rawFill.trim().toLowerCase();
-    if (low === "none" || low === "transparent") return "";
-    if (low === "currentcolor") return defaultFill;
-    const c = safeHexColor(rawFill);
-    if (c) return c;
+function parseSvgStyleDecls(attrs) {
+  const map = Object.create(null);
+  const raw = getSvgAttr(attrs, "style");
+  if (!raw) return map;
+  const parts = raw.split(";");
+  for (let i = 0; i < parts.length; i++) {
+    const colon = parts[i].indexOf(":");
+    if (colon === -1) continue;
+    const k = parts[i].slice(0, colon).trim().toLowerCase();
+    const v = parts[i].slice(colon + 1).trim();
+    if (k && v) map[k] = v;
   }
+  return map;
+}
+
+function parseSvgPaintValue(rawVal, currentColor) {
+  if (!rawVal) return null;
+  const low = String(rawVal).trim().toLowerCase();
+  if (low === "none" || low === "transparent") return { mode: "none", color: "" };
+  if (low === "currentcolor") return { mode: "color", color: currentColor || "#000000" };
+  const c = safeHexColor(rawVal);
+  return c ? { mode: "color", color: c } : null;
+}
+
+function parseSvgTranslate(transformStr) {
+  const m = String(transformStr || "").match(/translate\(\s*([^)]+)\)/i);
+  if (!m) return { tx: 0, ty: 0 };
+  const nums = m[1].trim().split(/[\s,]+/).map(Number);
+  return {
+    tx: isFinite(nums[0]) ? nums[0] : 0,
+    ty: nums.length > 1 && isFinite(nums[1]) ? nums[1] : 0,
+  };
+}
+
+function sanitizeSvgLinecap(val) {
+  const low = String(val || "").trim().toLowerCase();
+  return (low === "butt" || low === "round" || low === "square") ? low : null;
+}
+
+function sanitizeSvgLinejoin(val) {
+  const low = String(val || "").trim().toLowerCase();
+  return (low === "miter" || low === "round" || low === "bevel") ? low : null;
+}
+
+function parseSvgStrokeWidth(raw) {
+  if (!raw) return null;
+  const n = Number(String(raw).trim().replace(/px$/i, ""));
+  return isFinite(n) && n > 0 ? Math.max(0.1, Math.min(64, n)) : null;
+}
+
+function resolveSvgElemStyle(attrs, styleMap, currentColor, classFills) {
+  let fillSpec = null;
   const clsAttr = getSvgAttr(attrs, "class");
   if (clsAttr && classFills) {
     const parts = clsAttr.trim().split(/\s+/);
     for (let i = 0; i < parts.length; i++) {
       const key = parts[i].toLowerCase();
       const c = Object.prototype.hasOwnProperty.call(classFills, key) ? classFills[key] : "";
-      if (c) return c;
+      if (c) fillSpec = { mode: "color", color: c };
     }
   }
-  return defaultFill;
+  const attrFill = parseSvgPaintValue(getSvgAttr(attrs, "fill"), currentColor);
+  if (attrFill) fillSpec = attrFill;
+  const styleFill = parseSvgPaintValue(styleMap["fill"], currentColor);
+  if (styleFill) fillSpec = styleFill;
+
+  let strokeSpec = null;
+  const attrStroke = parseSvgPaintValue(getSvgAttr(attrs, "stroke"), currentColor);
+  if (attrStroke) strokeSpec = attrStroke;
+  const styleStroke = parseSvgPaintValue(styleMap["stroke"], currentColor);
+  if (styleStroke) strokeSpec = styleStroke;
+
+  const strokeWidth = parseSvgStrokeWidth(styleMap["stroke-width"] || getSvgAttr(attrs, "stroke-width"));
+  const strokeLinecap = sanitizeSvgLinecap(styleMap["stroke-linecap"] || getSvgAttr(attrs, "stroke-linecap"));
+  const strokeLinejoin = sanitizeSvgLinejoin(styleMap["stroke-linejoin"] || getSvgAttr(attrs, "stroke-linejoin"));
+
+  const opRaw = styleMap["opacity"] || styleMap["fill-opacity"] || styleMap["stroke-opacity"] ||
+    getSvgAttr(attrs, "opacity") || getSvgAttr(attrs, "fill-opacity") || getSvgAttr(attrs, "stroke-opacity");
+  const opacity = opRaw !== "" && opRaw !== undefined && !isNaN(Number(opRaw))
+    ? Math.max(0, Math.min(1, Number(opRaw)))
+    : 1;
+
+  return {
+    fillSpec: fillSpec,
+    strokeSpec: strokeSpec,
+    strokeWidth: strokeWidth,
+    strokeLinecap: strokeLinecap,
+    strokeLinejoin: strokeLinejoin,
+    opacity: opacity,
+  };
+}
+
+function deriveSvgGroupState(parent, attrs, defaultFill, classFills) {
+  const styleMap = parseSvgStyleDecls(attrs);
+  const resolved = resolveSvgElemStyle(attrs, styleMap, defaultFill, classFills);
+  let fill = parent.fill;
+  let fillNone = parent.fillNone;
+  if (resolved.fillSpec) {
+    if (resolved.fillSpec.mode === "none") {
+      fill = "";
+      fillNone = true;
+    } else {
+      fill = resolved.fillSpec.color;
+      fillNone = false;
+    }
+  }
+  let stroke = parent.stroke;
+  if (resolved.strokeSpec) {
+    stroke = resolved.strokeSpec.mode === "none" ? "" : resolved.strokeSpec.color;
+  }
+  const tr = parseSvgTranslate(getSvgAttr(attrs, "transform"));
+  return {
+    fill: fill,
+    fillNone: fillNone,
+    stroke: stroke,
+    strokeWidth: resolved.strokeWidth !== null ? resolved.strokeWidth : parent.strokeWidth,
+    strokeLinecap: resolved.strokeLinecap || parent.strokeLinecap,
+    strokeLinejoin: resolved.strokeLinejoin || parent.strokeLinejoin,
+    opacity: Math.max(0, Math.min(1, parent.opacity * resolved.opacity)),
+    tx: parent.tx + tr.tx,
+    ty: parent.ty + tr.ty,
+  };
 }
 
 export function extractSvgCanvasOps(rawSvg, defaultFill, classFills) {
   const defs = Object.create(null);
   const ops = [];
+  let rootState = {
+    fill: defaultFill || "#000000",
+    fillNone: false,
+    stroke: "",
+    strokeWidth: null,
+    strokeLinecap: null,
+    strokeLinejoin: null,
+    opacity: 1,
+    tx: 0,
+    ty: 0,
+  };
+  const groups = [];
   let inDefs = false;
+  let seenRootSvg = false;
+  let defCount = 0;
+  let useCount = 0;
+  let totalPathBytes = 0;
   const tagRe = /<(\/?)([a-zA-Z0-9:_-]+)([^>]*)>/g;
   let m;
-  while ((m = tagRe.exec(String(rawSvg || ""))) !== null && ops.length < 512) {
+  while ((m = tagRe.exec(String(rawSvg || ""))) !== null && ops.length < MAX_SVG_OPS) {
     const isClose = m[1] === "/";
     const tag = m[2].toLowerCase();
-    const attrs = m[3] || "";
+    const rawAttrs = m[3] || "";
+    const isSelfClosing = !isClose && /\/\s*$/.test(rawAttrs);
+    const attrs = isSelfClosing ? rawAttrs.replace(/\/\s*$/, "") : rawAttrs;
+
+    if (tag === "svg" && !inDefs && !isClose && !seenRootSvg) {
+      seenRootSvg = true;
+      rootState = deriveSvgGroupState(rootState, attrs, defaultFill, classFills);
+      continue;
+    }
     if (tag === "defs") {
       inDefs = !isClose;
       continue;
     }
+    if (tag === "g" && !inDefs) {
+      if (isClose) {
+        groups.pop();
+      } else if (!isSelfClosing && groups.length < 32) {
+        const parent = groups.length > 0 ? groups[groups.length - 1] : rootState;
+        groups.push(deriveSvgGroupState(parent, attrs, defaultFill, classFills));
+      }
+      continue;
+    }
     if (isClose) continue;
-    const opRaw = getSvgAttr(attrs, "opacity") || getSvgAttr(attrs, "fill-opacity");
-    const opacity = opRaw !== "" && !isNaN(Number(opRaw)) ? Math.max(0, Math.min(1, Number(opRaw))) : 1;
+
+    const grp = groups.length > 0 ? groups[groups.length - 1] : rootState;
+    const effCurrentColor = grp.fill || defaultFill || "#000000";
+    const styleMap = parseSvgStyleDecls(attrs);
+    const elemStyle = resolveSvgElemStyle(attrs, styleMap, effCurrentColor, classFills);
+    const opacity = Math.max(0, Math.min(1, grp.opacity * elemStyle.opacity));
+
+    const fill = elemStyle.fillSpec
+      ? (elemStyle.fillSpec.mode === "none" ? "" : elemStyle.fillSpec.color)
+      : (grp.fillNone ? "" : (grp.fill || defaultFill || ""));
+    const stroke = elemStyle.strokeSpec
+      ? (elemStyle.strokeSpec.mode === "none" ? "" : elemStyle.strokeSpec.color)
+      : grp.stroke;
+    const strokeWidth = elemStyle.strokeWidth !== null ? elemStyle.strokeWidth : grp.strokeWidth;
+    const strokeLinecap = elemStyle.strokeLinecap || grp.strokeLinecap;
+    const strokeLinejoin = elemStyle.strokeLinejoin || grp.strokeLinejoin;
 
     if (tag === "path") {
       const d = getSvgAttr(attrs, "d");
       if (!d) continue;
       const id = getSvgAttr(attrs, "id");
-      if (id) defs[id.trim()] = d;
+      if (id && d.length <= MAX_SVG_TOTAL_PATH_BYTES) {
+        const cleanId = id.trim();
+        if (cleanId && (Object.prototype.hasOwnProperty.call(defs, cleanId) || defCount < MAX_SVG_DEFS)) {
+          if (!Object.prototype.hasOwnProperty.call(defs, cleanId)) defCount += 1;
+          defs[cleanId] = d;
+        }
+      }
       if (inDefs) continue;
-      const fill = resolveSvgElemFill(attrs, defaultFill, classFills);
-      if (!fill) continue;
-      ops.push({ op: "path", d: d, x: 0, y: 0, fill: fill, opacity: opacity });
+      if (!fill && !stroke) continue;
+      if (totalPathBytes + d.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+      totalPathBytes += d.length;
+      const tr = parseSvgTranslate(getSvgAttr(attrs, "transform"));
+      ops.push({
+        op: "path",
+        d: d,
+        x: grp.tx + tr.tx,
+        y: grp.ty + tr.ty,
+        fill: fill || "",
+        stroke: stroke || null,
+        stroke_width: strokeWidth,
+        stroke_linecap: strokeLinecap,
+        stroke_linejoin: strokeLinejoin,
+        opacity: opacity,
+      });
     } else if (tag === "use" && !inDefs) {
+      if (useCount >= MAX_SVG_USE_EXPANSIONS) continue;
       const href = (getSvgAttr(attrs, "href") || getSvgAttr(attrs, "xlink:href") || "").trim().replace(/^#/, "");
       const d = Object.prototype.hasOwnProperty.call(defs, href) ? defs[href] : "";
       if (!d) continue;
-      const fill = resolveSvgElemFill(attrs, defaultFill, classFills);
-      if (!fill) continue;
+      if (!fill && !stroke) continue;
+      if (totalPathBytes + d.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+      useCount += 1;
+      totalPathBytes += d.length;
       const x = Number(getSvgAttr(attrs, "x") || 0) || 0;
       const y = Number(getSvgAttr(attrs, "y") || 0) || 0;
-      ops.push({ op: "path", d: d, x: x, y: y, fill: fill, opacity: opacity });
+      const tr = parseSvgTranslate(getSvgAttr(attrs, "transform"));
+      ops.push({
+        op: "path",
+        d: d,
+        x: x + grp.tx + tr.tx,
+        y: y + grp.ty + tr.ty,
+        fill: fill || "",
+        stroke: stroke || null,
+        stroke_width: strokeWidth,
+        stroke_linecap: strokeLinecap,
+        stroke_linejoin: strokeLinejoin,
+        opacity: opacity,
+      });
     } else if (tag === "rect" && !inDefs) {
-      const fill = resolveSvgElemFill(attrs, defaultFill, classFills);
-      if (!fill) continue;
+      if (!fill && !stroke) continue;
       const x = Number(getSvgAttr(attrs, "x") || 0) || 0;
       const y = Number(getSvgAttr(attrs, "y") || 0) || 0;
       const w = Number(String(getSvgAttr(attrs, "width") || "").replace(/px$/i, ""));
       const h = Number(String(getSvgAttr(attrs, "height") || "").replace(/px$/i, ""));
-      if (w > 0 && h > 0) ops.push({ op: "rect", x: x, y: y, w: w, h: h, fill: fill, opacity: opacity });
+      const rx = Number(String(getSvgAttr(attrs, "rx") || getSvgAttr(attrs, "ry") || "").replace(/px$/i, "")) || null;
+      if (w > 0 && h > 0) {
+        ops.push({
+          op: "rect",
+          x: x + grp.tx,
+          y: y + grp.ty,
+          w: w,
+          h: h,
+          rx: rx,
+          fill: fill || "",
+          stroke: stroke || null,
+          stroke_width: strokeWidth,
+          stroke_linecap: strokeLinecap,
+          stroke_linejoin: strokeLinejoin,
+          opacity: opacity,
+        });
+      }
     } else if (tag === "circle" && !inDefs) {
-      const fill = resolveSvgElemFill(attrs, defaultFill, classFills);
-      if (!fill) continue;
+      if (!fill && !stroke) continue;
       const cx = Number(getSvgAttr(attrs, "cx") || 0) || 0;
       const cy = Number(getSvgAttr(attrs, "cy") || 0) || 0;
       const r = Number(getSvgAttr(attrs, "r") || 0);
-      if (r > 0) ops.push({ op: "circle", x: cx, y: cy, r: r, fill: fill, opacity: opacity });
+      if (r > 0) {
+        ops.push({
+          op: "circle",
+          x: cx + grp.tx,
+          y: cy + grp.ty,
+          r: r,
+          fill: fill || "",
+          stroke: stroke || null,
+          stroke_width: strokeWidth,
+          stroke_linecap: strokeLinecap,
+          stroke_linejoin: strokeLinejoin,
+          opacity: opacity,
+        });
+      }
     } else if (tag === "polygon" && !inDefs) {
-      const fill = resolveSvgElemFill(attrs, defaultFill, classFills);
       const pts = getSvgAttr(attrs, "points");
-      if (fill && pts) ops.push({ op: "polygon", points: pts, x: 0, y: 0, fill: fill, opacity: opacity });
+      if ((fill || stroke) && pts) {
+        if (totalPathBytes + pts.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+        totalPathBytes += pts.length;
+        ops.push({
+          op: "polygon",
+          points: pts,
+          x: grp.tx,
+          y: grp.ty,
+          fill: fill || "",
+          stroke: stroke || null,
+          stroke_width: strokeWidth,
+          stroke_linecap: strokeLinecap,
+          stroke_linejoin: strokeLinejoin,
+          opacity: opacity,
+        });
+      }
+    } else if (tag === "line" && !inDefs) {
+      if (!stroke) continue;
+      const x1 = Number(getSvgAttr(attrs, "x1") || 0) || 0;
+      const y1 = Number(getSvgAttr(attrs, "y1") || 0) || 0;
+      const x2 = Number(getSvgAttr(attrs, "x2") || 0) || 0;
+      const y2 = Number(getSvgAttr(attrs, "y2") || 0) || 0;
+      const d = "M" + x1 + " " + y1 + "L" + x2 + " " + y2;
+      if (totalPathBytes + d.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+      totalPathBytes += d.length;
+      ops.push({
+        op: "path",
+        d: d,
+        x: grp.tx,
+        y: grp.ty,
+        fill: "",
+        stroke: stroke,
+        stroke_width: strokeWidth !== null ? strokeWidth : 1,
+        stroke_linecap: strokeLinecap,
+        stroke_linejoin: strokeLinejoin,
+        opacity: opacity,
+      });
+    } else if (tag === "polyline" && !inDefs) {
+      const pts = getSvgAttr(attrs, "points");
+      if ((!fill && !stroke) || !pts) continue;
+      if (totalPathBytes + pts.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+      const nums = (String(pts).match(/-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || []).slice(0, MAX_SVG_POLYGON_TOKENS);
+      if (nums.length >= 4) {
+        let d = "M" + nums[0] + " " + nums[1];
+        for (let p = 2; p + 1 < nums.length; p += 2) {
+          d += " L" + nums[p] + " " + nums[p + 1];
+        }
+        if (totalPathBytes + d.length > MAX_SVG_TOTAL_PATH_BYTES) break;
+        totalPathBytes += d.length;
+        ops.push({
+          op: "path",
+          d: d,
+          x: grp.tx,
+          y: grp.ty,
+          fill: fill || "",
+          stroke: stroke || null,
+          stroke_width: strokeWidth,
+          stroke_linecap: strokeLinecap,
+          stroke_linejoin: strokeLinejoin,
+          opacity: opacity,
+        });
+      }
     }
   }
   return ops;
@@ -1544,33 +2665,89 @@ export function extractSvgCanvasOps(rawSvg, defaultFill, classFills) {
 // Accepts both JS Arrays and Qt QVariantList array-like objects for `block.ops`.
 export function drawSvgToCanvas(ctx, block, canvasW, canvasH) {
   if (!ctx || !block || canvasW <= 0 || canvasH <= 0) return;
+  const effW = clampCanvasDim(canvasW, MAX_SVG_CANVAS_DIM);
+  const effH = clampCanvasDim(canvasH, MAX_SVG_CANVAS_DIM);
   const ops = toArray(block.ops);
   if (ops.length === 0) return;
   const vbX = Number(block.vb_x || 0) || 0;
   const vbY = Number(block.vb_y || 0) || 0;
   const vbW = Number(block.vb_w || 0) > 0 ? Number(block.vb_w) : 100;
   const vbH = Number(block.vb_h || 0) > 0 ? Number(block.vb_h) : 100;
+  if (!isValidSvgViewBox(vbW, vbH)) return;
 
-  ctx.clearRect(0, 0, canvasW, canvasH);
+  ctx.clearRect(0, 0, effW, effH);
   ctx.save();
-  ctx.scale(canvasW / vbW, canvasH / vbH);
+  ctx.scale(effW / vbW, effH / vbH);
   if (vbX !== 0 || vbY !== 0) ctx.translate(-vbX, -vbY);
 
-  for (let i = 0; i < ops.length; i++) {
+  const opLimit = Math.min(ops.length, MAX_SVG_OPS);
+  let drawnPathBytes = 0;
+  for (let i = 0; i < opLimit; i++) {
     const item = ops[i];
-    if (!item || !item.fill) continue;
+    if (!item || (!item.fill && !item.stroke)) continue;
     ctx.save();
     ctx.globalAlpha = item.opacity !== undefined && item.opacity !== null && !isNaN(Number(item.opacity)) ? Number(item.opacity) : 1;
-    ctx.fillStyle = item.fill;
+    if (item.fill) ctx.fillStyle = item.fill;
+    if (item.stroke) {
+      ctx.strokeStyle = item.stroke;
+      ctx.lineWidth = Number(item.stroke_width || 1) || 1;
+      ctx.lineCap = item.stroke_linecap || "butt";
+      ctx.lineJoin = item.stroke_linejoin || "miter";
+    }
 
     if (item.op === "rect") {
-      ctx.fillRect(Number(item.x || 0) || 0, Number(item.y || 0) || 0, Number(item.w || 0) || 0, Number(item.h || 0) || 0);
+      const rx = Number(item.rx || 0) || 0;
+      const x = Number(item.x || 0) || 0;
+      const y = Number(item.y || 0) || 0;
+      const w = Number(item.w || 0) || 0;
+      const h = Number(item.h || 0) || 0;
+      if (rx > 0) {
+        const r = Math.min(rx, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + h - r);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+        ctx.lineTo(x + r, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        if (item.fill) ctx.fill();
+        if (item.stroke && ctx.stroke) ctx.stroke();
+      } else {
+        if (item.fill) ctx.fillRect(x, y, w, h);
+        if (item.stroke) {
+          if (ctx.strokeRect) {
+            ctx.strokeRect(x, y, w, h);
+          } else if (ctx.stroke) {
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + w, y);
+            ctx.lineTo(x + w, y + h);
+            ctx.lineTo(x, y + h);
+            ctx.closePath();
+            ctx.stroke();
+          }
+        }
+      }
     } else if (item.op === "circle") {
       ctx.beginPath();
       ctx.arc(Number(item.x || 0) || 0, Number(item.y || 0) || 0, Number(item.r || 0) || 0, 0, Math.PI * 2);
-      ctx.fill();
+      if (item.fill) ctx.fill();
+      if (item.stroke && ctx.stroke) ctx.stroke();
     } else if (item.op === "polygon" && item.points) {
-      const nums = String(item.points).match(/-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || [];
+      const ptsStr = String(item.points);
+      if (drawnPathBytes + ptsStr.length > MAX_SVG_TOTAL_PATH_BYTES) {
+        ctx.restore();
+        break;
+      }
+      drawnPathBytes += ptsStr.length;
+      const ox = Number(item.x || 0) || 0;
+      const oy = Number(item.y || 0) || 0;
+      if (ox || oy) ctx.translate(ox, oy);
+      const nums = (ptsStr.match(/-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || []).slice(0, MAX_SVG_POLYGON_TOKENS);
       if (nums.length >= 4) {
         ctx.beginPath();
         ctx.moveTo(Number(nums[0]), Number(nums[1]));
@@ -1578,14 +2755,22 @@ export function drawSvgToCanvas(ctx, block, canvasW, canvasH) {
           ctx.lineTo(Number(nums[p]), Number(nums[p + 1]));
         }
         ctx.closePath();
-        ctx.fill();
+        if (item.fill) ctx.fill();
+        if (item.stroke && ctx.stroke) ctx.stroke();
       }
     } else if (item.op === "path" && item.d) {
+      const dStr = String(item.d);
+      if (drawnPathBytes + dStr.length > MAX_SVG_TOTAL_PATH_BYTES) {
+        ctx.restore();
+        break;
+      }
+      drawnPathBytes += dStr.length;
       const ox = Number(item.x || 0) || 0;
       const oy = Number(item.y || 0) || 0;
       if (ox || oy) ctx.translate(ox, oy);
-      traceSvgPath(ctx, item.d);
-      ctx.fill();
+      traceSvgPath(ctx, dStr);
+      if (item.fill) ctx.fill();
+      if (item.stroke && ctx.stroke) ctx.stroke();
     }
     ctx.restore();
   }
@@ -1593,13 +2778,16 @@ export function drawSvgToCanvas(ctx, block, canvasW, canvasH) {
 }
 
 function traceSvgPath(ctx, d) {
-  const tokens = String(d || "").match(/[a-zA-Z]|-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || [];
+  const tokens = (String(d || "").match(/[a-zA-Z]|-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || []).slice(0, 4096);
   let i = 0;
   let cmd = "";
+  let prevCmd = "";
   let cx = 0;
   let cy = 0;
   let sx = 0;
   let sy = 0;
+  let cpx = 0;
+  let cpy = 0;
   ctx.beginPath();
 
   function isCmd(tok) {
@@ -1623,6 +2811,7 @@ function traceSvgPath(ctx, d) {
       sx = cx;
       sy = cy;
       ctx.moveTo(cx, cy);
+      prevCmd = cmd;
       cmd = cmd === "m" ? "l" : "L";
     } else if (cmd === "L" || cmd === "l") {
       const nx = nextNum();
@@ -1630,39 +2819,77 @@ function traceSvgPath(ctx, d) {
       cx = cmd === "l" ? cx + nx : nx;
       cy = cmd === "l" ? cy + ny : ny;
       ctx.lineTo(cx, cy);
+      prevCmd = cmd;
     } else if (cmd === "H" || cmd === "h") {
       const nx = nextNum();
       cx = cmd === "h" ? cx + nx : nx;
       ctx.lineTo(cx, cy);
+      prevCmd = cmd;
     } else if (cmd === "V" || cmd === "v") {
       const ny = nextNum();
       cy = cmd === "v" ? cy + ny : ny;
       ctx.lineTo(cx, cy);
+      prevCmd = cmd;
     } else if (cmd === "C" || cmd === "c") {
       const x1 = nextNum(), y1 = nextNum(), x2 = nextNum(), y2 = nextNum(), x = nextNum(), y = nextNum();
       if (cmd === "c") {
-        ctx.bezierCurveTo(cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y);
+        cpx = cx + x2; cpy = cy + y2;
+        ctx.bezierCurveTo(cx + x1, cy + y1, cpx, cpy, cx + x, cy + y);
         cx += x; cy += y;
       } else {
+        cpx = x2; cpy = y2;
         ctx.bezierCurveTo(x1, y1, x2, y2, x, y);
         cx = x; cy = y;
       }
+      prevCmd = cmd;
+    } else if (cmd === "S" || cmd === "s") {
+      const x2 = nextNum(), y2 = nextNum(), x = nextNum(), y = nextNum();
+      const x1 = (prevCmd === "C" || prevCmd === "c" || prevCmd === "S" || prevCmd === "s") ? (2 * cx - cpx) : cx;
+      const y1 = (prevCmd === "C" || prevCmd === "c" || prevCmd === "S" || prevCmd === "s") ? (2 * cy - cpy) : cy;
+      if (cmd === "s") {
+        cpx = cx + x2; cpy = cy + y2;
+        ctx.bezierCurveTo(x1, y1, cpx, cpy, cx + x, cy + y);
+        cx += x; cy += y;
+      } else {
+        cpx = x2; cpy = y2;
+        ctx.bezierCurveTo(x1, y1, x2, y2, x, y);
+        cx = x; cy = y;
+      }
+      prevCmd = cmd;
     } else if (cmd === "Q" || cmd === "q") {
       const x1 = nextNum(), y1 = nextNum(), x = nextNum(), y = nextNum();
       if (cmd === "q") {
-        ctx.quadraticCurveTo(cx + x1, cy + y1, cx + x, cy + y);
+        cpx = cx + x1; cpy = cy + y1;
+        ctx.quadraticCurveTo(cpx, cpy, cx + x, cy + y);
+        cx += x; cy += y;
+      } else {
+        cpx = x1; cpy = y1;
+        ctx.quadraticCurveTo(x1, y1, x, y);
+        cx = x; cy = y;
+      }
+      prevCmd = cmd;
+    } else if (cmd === "T" || cmd === "t") {
+      const x = nextNum(), y = nextNum();
+      const x1 = (prevCmd === "Q" || prevCmd === "q" || prevCmd === "T" || prevCmd === "t") ? (2 * cx - cpx) : cx;
+      const y1 = (prevCmd === "Q" || prevCmd === "q" || prevCmd === "T" || prevCmd === "t") ? (2 * cy - cpy) : cy;
+      cpx = x1; cpy = y1;
+      if (cmd === "t") {
+        ctx.quadraticCurveTo(x1, y1, cx + x, cy + y);
         cx += x; cy += y;
       } else {
         ctx.quadraticCurveTo(x1, y1, x, y);
         cx = x; cy = y;
       }
+      prevCmd = cmd;
     } else if (cmd === "Z" || cmd === "z") {
       ctx.closePath();
       cx = sx;
       cy = sy;
+      prevCmd = cmd;
       cmd = "";
     } else {
       // Skip unsupported command token gracefully
+      prevCmd = "";
       cmd = "";
     }
   }
@@ -1688,149 +2915,7 @@ export function shortHash(value, head, tail) {
   return s.slice(0, h) + "..." + s.slice(-t);
 }
 
-// ── Round 6: Browser Window, Tabs, Loopback Guard, Bookmarks & History ────
-
-export function parseQueryString(rawQuery) {
-  const map = Object.create(null);
-  const q = String(rawQuery || "").replace(/^\?/, "");
-  if (!q) return map;
-  const pairs = q.split("&");
-  for (let i = 0; i < pairs.length; i++) {
-    const pair = pairs[i];
-    if (!pair) continue;
-    const eq = pair.indexOf("=");
-    const rawK = eq === -1 ? pair : pair.slice(0, eq);
-    const rawV = eq === -1 ? "" : pair.slice(eq + 1);
-    let k = rawK.replace(/\+/g, " ");
-    let v = rawV.replace(/\+/g, " ");
-    try { k = decodeURIComponent(k); } catch (e) {}
-    try { v = decodeURIComponent(v); } catch (e) {}
-    if (k) map[k] = v;
-  }
-  return map;
-}
-
-export function buildLoopbackEntryUrl(origin, token, rawPath) {
-  const cleanOrigin = String(origin || "").trim().replace(/\/+$/, "");
-  const cleanTok = String(token || "").trim();
-  const norm = normalizePath(rawPath || "/");
-  const p = norm.ok ? norm.path : "/";
-  const frag = norm.ok && norm.fragment ? norm.fragment : "";
-  return cleanOrigin + "/" + cleanTok + p + frag;
-}
-
-export function sitePathFromLoopbackUrl(rawUrl, origin, token) {
-  const s = String(rawUrl || "").trim();
-  const cleanOrigin = String(origin || "").trim().replace(/\/+$/, "");
-  const cleanTok = String(token || "").trim();
-  if (!s || !cleanOrigin || !cleanTok) return { ok: false };
-  const prefix = cleanOrigin + "/" + cleanTok;
-  if (s.indexOf(prefix) !== 0) return { ok: false };
-  const after = s.slice(prefix.length);
-  if (after.length > 0 && after.charAt(0) !== "/" && after.charAt(0) !== "?" && after.charAt(0) !== "#") {
-    return { ok: false };
-  }
-  const hashIdx = after.indexOf("#");
-  const fragment = hashIdx !== -1 ? after.slice(hashIdx) : "";
-  const noFrag = hashIdx !== -1 ? after.slice(0, hashIdx) : after;
-  const qIdx = noFrag.indexOf("?");
-  const pathPart = qIdx !== -1 ? noFrag.slice(0, qIdx) : noFrag;
-  const queryPart = qIdx !== -1 ? noFrag.slice(qIdx + 1) : "";
-  return {
-    ok: true,
-    path: pathPart || "/",
-    query: queryPart,
-    fragment: fragment,
-  };
-}
-
-function hasUnsafeLoopbackPath(pathPart) {
-  const p = String(pathPart || "");
-  if (CTRL_RE.test(p) || p.indexOf("\\") !== -1) return true;
-  const low = p.toLowerCase();
-  if (low.indexOf("%00") !== -1 || low.indexOf("%2f") !== -1 || low.indexOf("%5c") !== -1) return true;
-  const segs = p.split("/");
-  for (let i = 0; i < segs.length; i++) {
-    if (segs[i] === "..") return true;
-    let dec = segs[i];
-    try { dec = decodeURIComponent(segs[i]); } catch (e) { return true; }
-    if (dec === ".." || dec.indexOf("/") !== -1 || dec.indexOf("\\") !== -1 || CTRL_RE.test(dec)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Security guard for `WebView.onLoadingChanged`:
- * Stops anything outside the active site's loopback origin+token and routes
- * `/_ext`, `/_lns`, `/_dl`, direct `lns://`, `cid://`, and `https://` cleanly.
- */
-export function classifyWebViewUrl(rawUrl, activeOrigin, activeToken, activeSiteBase) {
-  const s = String(rawUrl || "").trim();
-  if (!s || s === "about:blank") {
-    return { action: "ignore" };
-  }
-  if (CTRL_RE.test(s)) {
-    return { action: "block", reason: "URL contains control characters" };
-  }
-  if (/^(?:lns|cid):\/\//i.test(s)) {
-    const parsed = parseUrl(s);
-    if (!parsed.ok) return { action: "block", reason: parsed.error };
-    return { action: "lns", url: parsed.canonical + (parsed.fragment || "") };
-  }
-  if (/^https:\/\//i.test(s)) {
-    if (!isExternalHttpsUrl(s)) {
-      return { action: "block", reason: "Refused malformed or credentialed https:// URL" };
-    }
-    return { action: "ext", url: s };
-  }
-
-  const lb = sitePathFromLoopbackUrl(s, activeOrigin, activeToken);
-  if (!lb.ok) {
-    return { action: "block", reason: "Blocked navigation outside active site loopback origin" };
-  }
-  if (hasUnsafeLoopbackPath(lb.path)) {
-    return { action: "block", reason: "Blocked path traversal in loopback URL" };
-  }
-  if (lb.path === "/_ext") {
-    const q = parseQueryString(lb.query);
-    const u = String(q.u || "").trim();
-    if (isExternalHttpsUrl(u)) {
-      return { action: "ext", url: u };
-    }
-    return { action: "block", reason: "Blocked invalid external URL" };
-  }
-  if (lb.path === "/_lns") {
-    const q = parseQueryString(lb.query);
-    const u = String(q.u || "").trim();
-    const parsed = parseUrl(u);
-    if (parsed.ok) {
-      return { action: "lns", url: parsed.canonical + (parsed.fragment || "") };
-    }
-    return { action: "block", reason: "Blocked invalid LNS/CID link" };
-  }
-  if (lb.path === "/_dl") {
-    const q = parseQueryString(lb.query);
-    return {
-      action: "dl",
-      cid: String(q.cid || "").trim(),
-      path: String(q.path || "").trim(),
-      filename: String(q.name || "").trim(),
-    };
-  }
-  const base = String(activeSiteBase || "").replace(/\/+$/, "");
-  const displayPath = lb.path === "/index.html" ? "/" : lb.path;
-  const canonical = base
-    ? base + (displayPath === "/" ? "" : displayPath) + (lb.fragment || "")
-    : lb.path;
-  return {
-    action: "allow",
-    sitePath: lb.path,
-    fragment: lb.fragment || "",
-    canonical: canonical,
-  };
-}
+// ── Tabs, Verified State Transitions, Bookmarks & History ─────────────────
 
 export function createTab(id, opts) {
   const o = opts || {};
@@ -1842,26 +2927,285 @@ export function createTab(id, opts) {
     host: String(o.host || ""),
     kind: String(o.kind || ""),
     path: String(o.path || "/"),
-    loopbackOrigin: String(o.loopbackOrigin || ""),
-    loopbackToken: String(o.loopbackToken || ""),
-    loopbackUrl: String(o.loopbackUrl || ""),
     mode: String(o.mode || ""),
     rootCid: String(o.rootCid || ""),
     rootSha256: String(o.rootSha256 || ""),
     verified: Boolean(o.verified),
+    onChainVerified: Boolean(o.onChainVerified),
+    staleVersion: o.staleVersion || null,
+    skippedUnverifiedCount: Number(o.skippedUnverifiedCount || 0),
     loading: Boolean(o.loading),
     loadProgress: Number(o.loadProgress || 0),
-    readerMode: Boolean(o.readerMode),
     zoomPercent: clampZoomPercent(o.zoomPercent !== undefined ? o.zoomPercent : 100),
     history: toArray(o.history),
     historyIdx: typeof o.historyIdx === "number" ? o.historyIdx : -1,
+    historyMeta: toArray(o.historyMeta),
+    internalPage: String(o.internalPage || ""),
     pageData: o.pageData || null,
     siteInfo: o.siteInfo || null,
     notFoundState: o.notFoundState || null,
     storageError: o.storageError || null,
-    siteStats: o.siteStats || null,
     navSeq: Number(o.navSeq || 0),
+    rawHtml: String(o.rawHtml || ""),
+    stylesheetsMap: o.stylesheetsMap || null,
+    staticDoc: o.staticDoc || null,
+    imageDataMap: o.imageDataMap || null,
+    fontUrlMap: o.fontUrlMap || null,
+    assetBudget: o.assetBudget || createPageAssetBudget(0, 0),
   };
+}
+
+// Security (Finding 7): Always clear verified/onChainVerified and prior page state on navigation,
+// Stop, error, 404, or no-site so a stale badge can never persist for a failed or new target.
+export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
+  return Object.assign({}, tab, {
+    url: parsed.canonical,
+    siteBase: parsed.siteBase,
+    host: parsed.kind === "lns" ? parsed.name : parsed.cid,
+    kind: parsed.kind,
+    path: parsed.path,
+    navSeq: nextSeq,
+    history: histState.history,
+    historyIdx: histState.historyIdx,
+    historyMeta: histState && histState.historyMeta ? histState.historyMeta : toArray(tab && tab.historyMeta),
+    internalPage: "",
+    loading: true,
+    loadProgress: 18,
+    verified: false,
+    onChainVerified: false,
+    staleVersion: null,
+    skippedUnverifiedCount: 0,
+    mode: "",
+    rootCid: "",
+    rootSha256: "",
+    staticDoc: null,
+    pageData: null,
+    siteInfo: null,
+    notFoundState: null,
+    storageError: null,
+    rawHtml: "",
+    stylesheetsMap: createSafeMap(),
+    imageDataMap: createSafeMap(),
+    fontUrlMap: createSafeMap(),
+    assetBudget: createPageAssetBudget(0, 0),
+  });
+}
+
+export function stopTabLoadingState(tab) {
+  const hasDoc = Boolean(tab && tab.staticDoc);
+  const isStale = Boolean(hasDoc && tab && tab.staleVersion);
+  return Object.assign({}, tab, {
+    loading: false,
+    loadProgress: 0,
+    verified: hasDoc && !isStale ? Boolean(tab.verified) : false,
+    onChainVerified: hasDoc && !isStale ? Boolean(tab.onChainVerified) : false,
+  });
+}
+
+export function errorTabState(tab, cid, path, message) {
+  return Object.assign({}, tab, {
+    loading: false,
+    loadProgress: 0,
+    verified: false,
+    onChainVerified: false,
+    staleVersion: null,
+    skippedUnverifiedCount: 0,
+    staticDoc: null,
+    pageData: null,
+    notFoundState: null,
+    storageError: {
+      cid: cid || "",
+      path: path || "/",
+      message: message || "Storage fetch failed",
+    },
+  });
+}
+
+export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
+  return Object.assign({}, tab, {
+    loading: false,
+    loadProgress: 0,
+    verified: false,
+    onChainVerified: false,
+    staleVersion: null,
+    skippedUnverifiedCount: 0,
+    staticDoc: null,
+    storageError: null,
+    notFoundState: {
+      requestedPath: requestedPath || "/",
+      siteBase: siteBase || (tab ? tab.siteBase : ""),
+      singlePage: Boolean(singlePage),
+    },
+  });
+}
+
+export function noSiteTabState(tab, siteInfoObj) {
+  return Object.assign({}, tab, {
+    loading: false,
+    loadProgress: 0,
+    verified: false,
+    onChainVerified: false,
+    staleVersion: null,
+    skippedUnverifiedCount: 0,
+    staticDoc: null,
+    siteInfo: siteInfoObj || null,
+    notFoundState: null,
+    storageError: null,
+  });
+}
+
+export function normalizeVerifiedSiteRecord(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = normalizeName(raw.name || "");
+  if (!name || !isValidName(name)) return null;
+  const rootCid = String(raw.root_cid || raw.rootCid || "").trim();
+  const rootSha = String(raw.root_sha256 || raw.rootSha256 || "").trim().toLowerCase();
+  if (!CID_RE.test(rootCid) || !SHA256_RE.test(rootSha)) return null;
+  const modeRaw = String(raw.mode || "single").trim().toLowerCase();
+  const mode = (modeRaw === "links" || modeRaw === "manifest" || modeRaw === "single") ? modeRaw : "single";
+  const siteType = String(raw.site_type || raw.siteType || "").trim().toLowerCase().slice(0, 32);
+  const verifiedAt = Math.max(0, Math.floor(Number(raw.verified_at !== undefined ? raw.verified_at : raw.verifiedAt) || 0));
+  return {
+    name: name,
+    root_cid: rootCid,
+    root_sha256: rootSha,
+    mode: mode,
+    site_type: siteType,
+    verified_at: verifiedAt,
+  };
+}
+
+export function getLastVerifiedSiteForName(siteMap, rawName) {
+  if (!siteMap || typeof siteMap !== "object") return null;
+  const name = normalizeName(rawName || "");
+  if (!name || !isValidName(name)) return null;
+  return normalizeVerifiedSiteRecord(safeMapGet(siteMap, name));
+}
+
+export function recordLastVerifiedSite(siteMap, record) {
+  const clean = normalizeVerifiedSiteRecord(record);
+  const next = Object.assign(createSafeMap(), siteMap || {});
+  if (!clean) return next;
+  boundedCacheSet(next, clean.name, clean, 256);
+  return next;
+}
+
+export function hasDifferentVerifiedRoot(savedRecord, targetRootSha256) {
+  const saved = normalizeVerifiedSiteRecord(savedRecord);
+  const targetSha = String(targetRootSha256 || "").trim().toLowerCase();
+  if (!saved || !SHA256_RE.test(targetSha)) return false;
+  return saved.root_sha256 !== targetSha;
+}
+
+export function formatVersionTime(rawTs, nowMs, useUtc) {
+  const ms = normalizeTimestampMs(rawTs);
+  if (ms <= 0) return "an earlier visit";
+  const now = normalizeTimestampMs(nowMs !== undefined ? nowMs : Date.now()) || Date.now();
+  const dayLabel = formatHistoryDayLabel(ms, now, useUtc);
+  const hhmm = formatHistoryTime(ms, useUtc);
+  if (dayLabel === "Today") return hhmm || "earlier today";
+  if (dayLabel === "Yesterday") return hhmm ? ("yesterday at " + hhmm) : "yesterday";
+  if (dayLabel === "Earlier") return "an earlier visit";
+  return hhmm ? (dayLabel + " at " + hhmm) : dayLabel;
+}
+
+export function formatStaleVersionBanner(staleInfo, nowMs, useUtc) {
+  if (!staleInfo || typeof staleInfo !== "object") return "";
+  const timeStr = formatVersionTime(staleInfo.savedAt, nowMs, useUtc);
+  const status = String(staleInfo.status || "loading");
+  if (status === "verification_failed") {
+    return "Showing the version from " + timeStr + " — the newer version failed verification and was not loaded.";
+  }
+  if (status === "failed") {
+    return "Showing the version from " + timeStr + " — this name now points to a newer version that could not be fetched yet.";
+  }
+  return "Showing the version from " + timeStr + " — this name now points to a newer version that is still loading.";
+}
+
+export function staleVersionTabState(tab, staleInfo, pagePatch) {
+  const p = pagePatch || {};
+  const s = staleInfo || {};
+  return Object.assign({}, tab, p, {
+    loading: false,
+    loadProgress: 100,
+    verified: false,
+    onChainVerified: false,
+    notFoundState: null,
+    storageError: null,
+    staleVersion: {
+      savedAt: Math.max(0, Math.floor(Number(s.savedAt || s.verified_at || 0))),
+      savedRootCid: String(s.savedRootCid || s.root_cid || ""),
+      savedRootSha256: String(s.savedRootSha256 || s.root_sha256 || "").toLowerCase(),
+      targetRootCid: String(s.targetRootCid || ""),
+      targetRootSha256: String(s.targetRootSha256 || "").toLowerCase(),
+      status: String(s.status || "loading"),
+      detail: String(s.detail || ""),
+      attempt: Number(s.attempt || 0),
+      maxRetries: Number(s.maxRetries || STORAGE_MAX_RETRIES),
+    },
+  });
+}
+
+export function keepStaleOnUpdateFailureTabState(tab, status, detail) {
+  if (!tab || !tab.staleVersion) return tab;
+  return Object.assign({}, tab, {
+    loading: false,
+    verified: false,
+    onChainVerified: false,
+    storageError: null,
+    staleVersion: Object.assign({}, tab.staleVersion, {
+      status: String(status || "failed"),
+      detail: String(detail || ""),
+    }),
+  });
+}
+
+export function swapVerifiedUpdateTabState(tab, newPagePatch) {
+  const p = newPagePatch || {};
+  const validVerified = Boolean(
+    p.verified === true &&
+    p.staticDoc &&
+    isValidSha256(p.rootSha256 || (p.pageData && p.pageData.root_sha256) || "")
+  );
+  if (!validVerified) {
+    return keepStaleOnUpdateFailureTabState(
+      tab,
+      "verification_failed",
+      String(p.error || "Newer version failed SHA-256 verification")
+    );
+  }
+  return Object.assign({}, tab, p, {
+    loading: false,
+    loadProgress: 100,
+    verified: true,
+    onChainVerified: false,
+    staleVersion: null,
+    notFoundState: null,
+    storageError: null,
+  });
+}
+
+export function formatBadgeState(tab, badgeExpanded) {
+  if (!tab || !tab.url || tab.kind === "internal" || tab.internalPage) {
+    return { visible: false, verified: false, label: "" };
+  }
+  if (tab.staleVersion && tab.staticDoc && !tab.storageError && !tab.notFoundState) {
+    return { visible: true, verified: false, stale: true, label: "older version" };
+  }
+  if (tab.loading) {
+    return { visible: true, verified: false, label: "..." };
+  }
+  const canVerify = Boolean(tab.verified && tab.staticDoc && !tab.storageError && !tab.notFoundState);
+  if (!canVerify) {
+    return { visible: true, verified: false, label: "UNVERIFIED" };
+  }
+  if (!badgeExpanded) {
+    return { visible: true, verified: true, label: "✓" };
+  }
+  if (tab.onChainVerified && tab.mode === "onchain-page") {
+    return { visible: true, verified: true, label: "✓ ON CHAIN" };
+  }
+  return { visible: true, verified: true, label: "✓ VERIFIED" };
 }
 
 export function closeTabState(tabs, activeIndex, closeIndex) {
@@ -1882,15 +3226,112 @@ export function closeTabState(tabs, activeIndex, closeIndex) {
   return { tabs: list, activeIndex: nextIdx, closedTab: closedTab, shouldCloseWindow: false };
 }
 
-export function pushTabHistory(tab, canonical) {
+export function pushTabHistory(tab, canonical, title, name) {
   const hist = toArray(tab && tab.history);
+  const rawMeta = toArray(tab && tab.historyMeta);
+  const meta = [];
+  for (let i = 0; i < hist.length; i++) {
+    const existing = rawMeta[i];
+    meta.push(
+      existing && typeof existing === "object"
+        ? { url: String(existing.url || hist[i]), title: String(existing.title || ""), name: String(existing.name || "") }
+        : { url: String(hist[i]), title: "", name: "" }
+    );
+  }
   const idx = tab && typeof tab.historyIdx === "number" ? tab.historyIdx : -1;
   if (idx >= 0 && hist[idx] === canonical) {
-    return { history: hist, historyIdx: idx };
+    if (title || name) {
+      meta[idx] = {
+        url: canonical,
+        title: String(title || meta[idx].title || ""),
+        name: String(name || meta[idx].name || ""),
+      };
+    }
+    return { history: hist, historyIdx: idx, historyMeta: meta };
   }
   const next = hist.slice(0, idx + 1);
+  const nextMeta = meta.slice(0, idx + 1);
   next.push(canonical);
-  return { history: next, historyIdx: next.length - 1 };
+  nextMeta.push({
+    url: canonical,
+    title: String(title || ""),
+    name: String(name || ""),
+  });
+  while (next.length > 100) {
+    next.shift();
+    nextMeta.shift();
+  }
+  return { history: next, historyIdx: next.length - 1, historyMeta: nextMeta };
+}
+
+export function updateTabHistoryMeta(tab, title, name) {
+  if (!tab) return [];
+  const hist = toArray(tab.history);
+  const rawMeta = toArray(tab.historyMeta);
+  const idx = typeof tab.historyIdx === "number" ? tab.historyIdx : -1;
+  const out = [];
+  for (let i = 0; i < hist.length; i++) {
+    const m = rawMeta[i];
+    out.push(
+      m && typeof m === "object"
+        ? { url: String(m.url || hist[i]), title: String(m.title || ""), name: String(m.name || "") }
+        : { url: String(hist[i]), title: "", name: "" }
+    );
+  }
+  if (idx >= 0 && idx < out.length) {
+    out[idx] = {
+      url: hist[idx],
+      title: String(title || out[idx].title || ""),
+      name: String(name || out[idx].name || ""),
+    };
+  }
+  return out;
+}
+
+function buildNavDropdownEntry(url, meta, index) {
+  const s = String(url || "");
+  if (s === INTERNAL_HISTORY_URL) {
+    return { index: index, url: s, title: "History", address: "", name: "", isInternal: true };
+  }
+  if (s === INTERNAL_HOME_URL) {
+    return { index: index, url: s, title: "Favorites", address: "", name: "", isInternal: true };
+  }
+  const parsed = parseUrl(s);
+  const resolvedName = (meta && meta.name) ? String(meta.name) : (parsed.ok && parsed.kind === "lns" ? parsed.name : "");
+  const fallbackTitle = resolvedName || (parsed.ok && parsed.kind === "cid" ? shortHash(parsed.cid, 10, 6) : s);
+  const title = (meta && meta.title && String(meta.title).trim()) ? String(meta.title).trim() : fallbackTitle;
+  return {
+    index: index,
+    url: s,
+    title: title,
+    address: s,
+    name: resolvedName,
+    isInternal: false,
+  };
+}
+
+export function getTabBackList(tab, maxItems) {
+  if (!canTabGoBack(tab)) return [];
+  const hist = toArray(tab.history);
+  const meta = toArray(tab.historyMeta);
+  const limit = Math.max(1, Math.min(MAX_NAV_DROPDOWN_ITEMS, Number(maxItems) || MAX_NAV_DROPDOWN_ITEMS));
+  const out = [];
+  for (let i = tab.historyIdx - 1; i >= 0 && out.length < limit; i--) {
+    out.push(buildNavDropdownEntry(hist[i], meta[i], i));
+  }
+  return out;
+}
+
+export function getTabForwardList(tab, maxItems) {
+  if (!canTabGoForward(tab)) return [];
+  const hist = toArray(tab.history);
+  const meta = toArray(tab.historyMeta);
+  const limit = Math.max(1, Math.min(MAX_NAV_DROPDOWN_ITEMS, Number(maxItems) || MAX_NAV_DROPDOWN_ITEMS));
+  const out = [];
+  for (let i = tab.historyIdx + 1; i < hist.length && out.length < limit; i++) {
+    out.push(buildNavDropdownEntry(hist[i], meta[i], i));
+  }
+  return out;
 }
 
 export function canTabGoBack(tab) {
@@ -1974,6 +3415,303 @@ export function toggleBookmark(bookmarks, entry) {
   return { bookmarks: list.slice(0, 500), bookmarked: true };
 }
 
+export function seedDefaultFavorites(bookmarks, alreadySeeded, nowSec) {
+  const list = toArray(bookmarks).slice();
+  if (alreadySeeded) {
+    return { seeded: false, shouldMarkSeeded: false, bookmarks: list };
+  }
+  if (list.length > 0) {
+    return { seeded: false, shouldMarkSeeded: true, bookmarks: list };
+  }
+  const ts = Number(nowSec) > 0 ? Math.floor(Number(nowSec)) : Math.floor(Date.now() / 1000);
+  const defaults = [];
+  for (let i = 0; i < DEFAULT_FAVORITES.length; i++) {
+    const d = DEFAULT_FAVORITES[i];
+    defaults.push({
+      url: d.url,
+      title: d.title,
+      name: d.name,
+      added_at: ts,
+    });
+  }
+  return { seeded: true, shouldMarkSeeded: true, bookmarks: defaults };
+}
+
+export function addOrUpdateBookmark(bookmarks, entry) {
+  const list = toArray(bookmarks).slice();
+  const rawUrl = String((entry && entry.url) || "").trim();
+  const parsed = parseUrl(rawUrl);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error, bookmarks: list };
+  }
+  const canonical = parsed.canonical;
+  const resolvedName = parsed.kind === "lns" ? parsed.name : "";
+  const rawTitle = sanitizeFilenameDisplay((entry && entry.title) || "").replace(/\s+/g, " ").trim();
+  const cleanTitle = (rawTitle || resolvedName || (parsed.kind === "cid" ? shortHash(parsed.cid, 10, 6) : canonical)).slice(0, 200);
+  const ts = Number((entry && (entry.added_at || entry.addedAt)) || Math.floor(Date.now() / 1000));
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].url === canonical) {
+      list[i] = Object.assign({}, list[i], {
+        title: cleanTitle,
+        name: resolvedName || list[i].name || "",
+      });
+      return { ok: true, bookmarks: list, entry: list[i] };
+    }
+  }
+  const item = {
+    url: canonical,
+    title: cleanTitle,
+    name: resolvedName,
+    added_at: ts,
+  };
+  list.push(item);
+  return { ok: true, bookmarks: list.slice(0, 500), entry: item };
+}
+
+export function renameBookmark(bookmarks, url, newTitle) {
+  const cleanUrl = String(url || "").trim();
+  const cleanTitle = sanitizeFilenameDisplay(newTitle || "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const list = toArray(bookmarks).slice();
+  if (!cleanUrl || !cleanTitle) return list;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].url === cleanUrl) {
+      list[i] = Object.assign({}, list[i], { title: cleanTitle });
+      break;
+    }
+  }
+  return list;
+}
+
+export function removeBookmark(bookmarks, url) {
+  const cleanUrl = String(url || "").trim();
+  const list = toArray(bookmarks);
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].url !== cleanUrl) out.push(list[i]);
+  }
+  return out;
+}
+
+const SITE_ICON_PALETTE = [
+  "#2E6F95",
+  "#3B7A57",
+  "#8C5A2B",
+  "#6D4C93",
+  "#B3533C",
+  "#2C7A7B",
+  "#4A5D9E",
+  "#8A6B2F",
+  "#9B4A6A",
+  "#4E6E58",
+];
+
+export function siteNameForUrl(url, fallbackName) {
+  const fb = normalizeName(fallbackName || "");
+  if (fb && isValidName(fb)) return fb;
+  const s = String(url || "").trim();
+  if (!s || s === INTERNAL_HISTORY_URL || s === INTERNAL_HOME_URL) return "";
+  const parsed = parseUrl(s);
+  if (parsed.ok) {
+    if (parsed.kind === "lns") return parsed.name;
+    if (parsed.kind === "cid") return parsed.cid;
+  }
+  return "";
+}
+
+export function siteInitial(title, name, url) {
+  const t = String(title || "").trim();
+  let candidate = "";
+  if (t && !/^(?:lns|cid):\/\//i.test(t)) {
+    candidate = t;
+  } else {
+    candidate = String(name || "").trim() || siteNameForUrl(url, "") || t;
+  }
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate.charAt(i);
+    if (/[A-Za-z0-9]/.test(ch)) return ch.toUpperCase();
+  }
+  return candidate ? candidate.charAt(0).toUpperCase() : "?";
+}
+
+export function siteColorForName(nameOrUrl) {
+  const key = siteNameForUrl(nameOrUrl, "") || String(nameOrUrl || "").trim().toLowerCase() || "lns";
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return SITE_ICON_PALETTE[h % SITE_ICON_PALETTE.length];
+}
+
+export function getAvatarUrlForName(avatarMap, nameOrUrl) {
+  if (!avatarMap || typeof avatarMap !== "object") return "";
+  const key = siteNameForUrl(nameOrUrl, "");
+  if (!key || !isValidName(key)) return "";
+  const val = safeMapGet(avatarMap, key);
+  if (typeof val === "string" && val.indexOf("file://") === 0) {
+    return val;
+  }
+  return "";
+}
+
+export function removeHistoryEntry(historyList, url) {
+  const cleanUrl = String(url || "").trim();
+  const list = toArray(historyList);
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].url !== cleanUrl) out.push(list[i]);
+  }
+  return out;
+}
+
+export function filterHistoryEntries(historyList, query) {
+  const list = toArray(historyList);
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return list.slice();
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (!it) continue;
+    const t = String(it.title || "").toLowerCase();
+    const u = String(it.url || "").toLowerCase();
+    const n = String(it.name || "").toLowerCase();
+    if (t.indexOf(q) !== -1 || u.indexOf(q) !== -1 || n.indexOf(q) !== -1) {
+      out.push(it);
+    }
+  }
+  return out;
+}
+
+export function normalizeTimestampMs(rawTs) {
+  const n = Number(rawTs);
+  if (!isFinite(n) || n <= 0) return 0;
+  return n < 1e12 ? Math.floor(n * 1000) : Math.floor(n);
+}
+
+const HISTORY_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const HISTORY_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function pad2(n) {
+  return n < 10 ? "0" + String(n) : String(n);
+}
+
+function dateParts(ms, useUtc) {
+  const d = new Date(ms);
+  if (useUtc) {
+    return {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth(),
+      day: d.getUTCDate(),
+      dow: d.getUTCDay(),
+      hours: d.getUTCHours(),
+      minutes: d.getUTCMinutes(),
+    };
+  }
+  return {
+    year: d.getFullYear(),
+    month: d.getMonth(),
+    day: d.getDate(),
+    dow: d.getDay(),
+    hours: d.getHours(),
+    minutes: d.getMinutes(),
+  };
+}
+
+export function formatHistoryTime(rawTs, useUtc) {
+  const ms = normalizeTimestampMs(rawTs);
+  if (ms <= 0) return "";
+  const p = dateParts(ms, Boolean(useUtc));
+  return pad2(p.hours) + ":" + pad2(p.minutes);
+}
+
+export function formatHistoryDayLabel(rawTs, nowMs, useUtc) {
+  const ms = normalizeTimestampMs(rawTs);
+  if (ms <= 0) return "Earlier";
+  const now = normalizeTimestampMs(nowMs !== undefined ? nowMs : Date.now()) || Date.now();
+  const tp = dateParts(ms, Boolean(useUtc));
+  const np = dateParts(now, Boolean(useUtc));
+  const tDay = Math.floor(Date.UTC(tp.year, tp.month, tp.day) / 86400000);
+  const nDay = Math.floor(Date.UTC(np.year, np.month, np.day) / 86400000);
+  const diff = nDay - tDay;
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return HISTORY_WEEKDAYS[tp.dow] + ", " + HISTORY_MONTHS[tp.month] + " " + tp.day + ", " + tp.year;
+}
+
+export function groupHistoryByDay(historyList, nowMs, useUtc) {
+  const list = toArray(historyList);
+  const now = normalizeTimestampMs(nowMs !== undefined ? nowMs : Date.now()) || Date.now();
+  const dated = [];
+  const earlier = [];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (!it || !it.url) continue;
+    const rawTs = it.visited_at !== undefined ? it.visited_at : it.visitedAt;
+    const ms = normalizeTimestampMs(rawTs);
+    const enriched = Object.assign({}, it, {
+      title: String(it.title || it.name || it.url),
+      name: String(it.name || siteNameForUrl(it.url, "")),
+      visited_at: ms > 0 ? Math.floor(ms / 1000) : 0,
+      timeLabel: formatHistoryTime(ms, useUtc),
+      _tsMs: ms,
+      _origIdx: i,
+    });
+    if (ms > 0) {
+      dated.push(enriched);
+    } else {
+      earlier.push(enriched);
+    }
+  }
+  dated.sort(function (a, b) {
+    if (b._tsMs !== a._tsMs) return b._tsMs - a._tsMs;
+    return a._origIdx - b._origIdx;
+  });
+
+  const groups = [];
+  const byKey = createSafeMap();
+  for (let i = 0; i < dated.length; i++) {
+    const item = dated[i];
+    const tp = dateParts(item._tsMs, Boolean(useUtc));
+    const key = tp.year + "-" + pad2(tp.month + 1) + "-" + pad2(tp.day);
+    let grp = safeMapGet(byKey, key);
+    if (!grp) {
+      grp = {
+        key: key,
+        label: formatHistoryDayLabel(item._tsMs, now, useUtc),
+        items: [],
+      };
+      safeMapSet(byKey, key, grp);
+      groups.push(grp);
+    }
+    grp.items.push({
+      url: item.url,
+      title: item.title,
+      name: item.name,
+      visited_at: item.visited_at,
+      timeLabel: item.timeLabel,
+    });
+  }
+  if (earlier.length > 0) {
+    const earlierItems = [];
+    for (let i = 0; i < earlier.length; i++) {
+      const e = earlier[i];
+      earlierItems.push({
+        url: e.url,
+        title: e.title,
+        name: e.name,
+        visited_at: 0,
+        timeLabel: "",
+      });
+    }
+    groups.push({
+      key: "earlier",
+      label: "Earlier",
+      items: earlierItems,
+    });
+  }
+  return groups;
+}
+
 export function recordHistoryEntry(historyList, entry, maxEntries) {
   const limit = maxEntries || 200;
   const url = String((entry && entry.url) || "").trim();
@@ -2032,4 +3770,1459 @@ export function countTextMatches(htmlOrText, query) {
     pos = idx + q.length;
   }
   return count;
+}
+
+// ── Native Static Profile v1 Helpers (Qt Quick Renderer) ──────────────────
+
+function toHex2(n) {
+  const clamped = Math.max(0, Math.min(255, Math.round(Number(n) || 0)));
+  const h = clamped.toString(16);
+  return h.length < 2 ? "0" + h : h;
+}
+
+/**
+ * Returns true when a CSS color represents full transparency (`transparent` or alpha 0).
+ */
+export function isTransparentColor(cssColor) {
+  if (cssColor === null || cssColor === undefined) return false;
+  const s = String(cssColor).trim().toLowerCase();
+  if (!s) return false;
+  if (s === "transparent" || s === "none") return true;
+  if (/^#00[0-9a-f]{6}$/.test(s)) return true; // Qt #aarrggbb with alpha 00
+  const rgbaM = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)$/.exec(s);
+  if (rgbaM) {
+    const a = Number(rgbaM[4]);
+    return isFinite(a) && a <= 0.0005;
+  }
+  return false;
+}
+
+/**
+ * Converts CSS colors (`#rrggbb`, `#rgb`, `rgb(...)`, `rgba(...)`, `transparent`)
+ * into Qt Quick `color`-compatible strings (`#rrggbb` or `#aarrggbb`).
+ * Explicit `transparent` or alpha-0 colors ALWAYS return `"transparent"` (never a visible fallback).
+ */
+export function qtColor(cssColor, fallback) {
+  const fb = fallback !== undefined ? fallback : "transparent";
+  if (cssColor === null || cssColor === undefined) return fb;
+  const s = String(cssColor).trim();
+  if (!s) return fb;
+  const low = s.toLowerCase();
+  if (low === "transparent") return "transparent";
+  if (low === "none") return fb;
+  if (/^#[0-9a-f]{6}$/i.test(s)) return low;
+  if (/^#[0-9a-f]{3}$/i.test(s)) {
+    return ("#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3]).toLowerCase();
+  }
+  const rgbaM = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(s);
+  if (rgbaM) {
+    const r = Number(rgbaM[1]);
+    const g = Number(rgbaM[2]);
+    const b = Number(rgbaM[3]);
+    const a = rgbaM[4] !== undefined ? Math.max(0, Math.min(1, Number(rgbaM[4]))) : 1;
+    if (a <= 0.0005) return "transparent";
+    const hexRgb = toHex2(r) + toHex2(g) + toHex2(b);
+    if (a >= 0.999) return "#" + hexRgb;
+    return "#" + toHex2(a * 255) + hexRgb;
+  }
+  return s;
+}
+
+/**
+ * Computes CSS line-height in pixels (`unitless line-height * element's own font-size`).
+ * Used with Qt Quick `Text.FixedHeight` so unitless `1.5` / `1.2` / `1` matches CSS instead of
+ * multiplying the font's built-in leading.
+ */
+export function computeLineHeightPx(fontSize, lineHeight, zoom) {
+  const z = Number(zoom) > 0 ? Number(zoom) : 1.0;
+  const fs = Math.max(9, Math.round(Number(fontSize || 16) * z));
+  const lh = Number(lineHeight);
+  const mult = isFinite(lh) && lh > 0 ? Math.max(0.8, Math.min(4.0, lh)) : 1.45;
+  return Math.max(fs, Math.round(fs * mult));
+}
+
+/**
+ * Converts a local `file://` URL (such as `Qt.resolvedUrl("../cache/")`) into a normalized local
+ * filesystem path. Rejects non-`file://` schemes, `..` traversal, and control characters.
+ */
+export function fileUrlToLocalPath(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s || CTRL_RE.test(s)) return "";
+  if (!/^file:\/\//i.test(s)) return "";
+  let rest = s.slice(7);
+  if (/^localhost\//i.test(rest)) {
+    rest = rest.slice(9);
+  }
+  let decoded = rest;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch (e) {
+    return "";
+  }
+  if (!decoded || CTRL_RE.test(decoded)) return "";
+  // Windows drive URL `file:///C:/...` -> `C:/...`
+  if (/^\/[A-Za-z]:\//.test(decoded)) {
+    decoded = decoded.slice(1);
+  }
+  const segs = decoded.split(/[\/\\]/);
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i] === "..") return "";
+  }
+  const cleaned = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
+  return cleaned;
+}
+
+const GENERIC_FONT_FAMILIES = {
+  "sans-serif": true,
+  serif: true,
+  monospace: true,
+  "system-ui": true,
+  "-apple-system": true,
+  blinkmacsystemfont: true,
+  "ui-sans-serif": true,
+  "ui-serif": true,
+  "ui-monospace": true,
+  "ui-rounded": true,
+  cursive: true,
+  fantasy: true,
+  emoji: true,
+  math: true,
+  fangsong: true,
+};
+
+export function isGenericFontFamily(name) {
+  const low = String(name || "").trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(GENERIC_FONT_FAMILIES, low);
+}
+
+const RESERVED_CHROME_FONT_FAMILIES = {
+  "avenir next": true,
+  avenir: true,
+  menlo: true,
+  "sf pro": true,
+  "sf pro text": true,
+  "sf pro display": true,
+  "sf mono": true,
+  helvetica: true,
+  "helvetica neue": true,
+  arial: true,
+  georgia: true,
+  times: true,
+  "times new roman": true,
+  courier: true,
+  "courier new": true,
+  "segoe ui": true,
+  roboto: true,
+  ubuntu: true,
+  "dejavu sans": true,
+  "dejavu sans mono": true,
+  "noto sans": true,
+  inter: true,
+  "liberation sans": true,
+  "liberation mono": true,
+  cantarell: true,
+  "fira sans": true,
+  "fira code": true,
+  monaco: true,
+  consolas: true,
+  "lucida grande": true,
+};
+
+// Security (Round 2 New 3): Reject browser-chrome and system UI font family names
+// so untrusted `@font-face` files cannot hijack or collide with trusted chrome fonts.
+export function isReservedChromeFontFamily(name) {
+  const norm = String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
+  if (!norm) return true;
+  if (isGenericFontFamily(norm)) return true;
+  if (Object.prototype.hasOwnProperty.call(RESERVED_CHROME_FONT_FAMILIES, norm)) return true;
+  if (norm.indexOf(".sf") === 0 || norm.indexOf(".apple") === 0 || norm.indexOf("system") === 0 || norm.indexOf("lns-") === 0) {
+    return true;
+  }
+  return false;
+}
+
+// Security (Round 2 New 3): Isolated site fonts rewritten by `lns_browser_core` ALWAYS
+// carry a deterministic private SFNT family name `lns-<12hex>`.
+export function isPrivateSiteFontName(name) {
+  return PRIVATE_SITE_FONT_RE.test(String(name || "").trim());
+}
+
+/**
+ * Maps a CSS `font-family` stack to a Qt Quick font family name, preferring verified
+ * site `@font-face` fonts loaded via `FontLoader` while NEVER allowing generic CSS
+ * family keywords (`sans-serif`, `monospace`, `serif`, etc.) or browser-chrome font
+ * families (`Avenir Next`, `Menlo`, etc.) to be overridden.
+ */
+export function resolveQtFontFamily(cssFontFamily, loadedFontMap, defaultSans, defaultMono) {
+  const sans = defaultSans || "Avenir Next";
+  const mono = defaultMono || "Menlo";
+  const sansLow = String(sans).trim().toLowerCase();
+  const monoLow = String(mono).trim().toLowerCase();
+  const raw = String(cssFontFamily || "").trim();
+  if (!raw) return sans;
+  const parts = raw.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    let tok = parts[i].trim();
+    if ((tok.charAt(0) === '"' && tok.charAt(tok.length - 1) === '"') ||
+        (tok.charAt(0) === "'" && tok.charAt(tok.length - 1) === "'")) {
+      tok = tok.slice(1, -1).trim();
+    }
+    if (!tok) continue;
+    const low = tok.toLowerCase();
+    // Security (Finding 12 & Round 2 New 3): Check generic & chrome families BEFORE loadedFontMap
+    // so a malicious page cannot hijack `sans-serif` / `monospace` / `Avenir Next` / `Menlo`.
+    if (low === "sans-serif" || low === "system-ui" || low === "-apple-system" || low === "blinkmacsystemfont" || low === "ui-sans-serif" || low === "ui-rounded") {
+      return sans;
+    }
+    if (low === "monospace" || low === "ui-monospace") {
+      return mono;
+    }
+    if (low === "serif" || low === "ui-serif") {
+      return "Georgia";
+    }
+    if (isGenericFontFamily(low)) {
+      return sans;
+    }
+    const isReserved = isReservedChromeFontFamily(low) || low === sansLow || low === monoLow;
+    if (!isReserved && loadedFontMap && Object.prototype.hasOwnProperty.call(loadedFontMap, low) && loadedFontMap[low]) {
+      const mapped = String(loadedFontMap[low]).trim();
+      const mappedLow = mapped.toLowerCase();
+      if (mapped && !isGenericFontFamily(mappedLow) && mappedLow !== sansLow && mappedLow !== monoLow && (!isReservedChromeFontFamily(mappedLow) || isPrivateSiteFontName(mapped))) {
+        return mapped;
+      }
+    }
+    if (i === parts.length - 1) {
+      return tok;
+    }
+  }
+  return sans;
+}
+
+/**
+ * Computes the available target box width before shrink-to-fit clamping.
+ */
+export function computeTargetBoxWidth(style, availableWidth, zoom) {
+  const st = style || {};
+  const z = Number(zoom) > 0 ? Number(zoom) : 1.0;
+  const mLeft = Math.max(0, Number(st.margin_left || 0) * z);
+  const mRight = Math.max(0, Number(st.margin_right || 0) * z);
+  const maxSlotW = Math.max(0, (Number(availableWidth) || 0) - mLeft - mRight);
+  let w = maxSlotW;
+  if (st.width !== null && st.width !== undefined && Number(st.width) > 0) {
+    w = Math.min(maxSlotW, Number(st.width) * z);
+  } else if (st.width_pct !== null && st.width_pct !== undefined && Number(st.width_pct) > 0) {
+    w = maxSlotW * (Number(st.width_pct) / 100.0);
+  }
+  if (st.max_width !== null && st.max_width !== undefined && Number(st.max_width) > 0) {
+    w = Math.min(w, Number(st.max_width) * z);
+  }
+  if (st.min_width !== null && st.min_width !== undefined && Number(st.min_width) > 0) {
+    w = Math.max(w, Math.min(maxSlotW, Number(st.min_width) * z));
+  }
+  return Math.max(0, w);
+}
+
+/**
+ * Resolves final box width from target width and strictly bottom-up natural box width.
+ */
+export function computeResolvedBoxWidth(targetBoxW, naturalBoxW, shrinkToFit) {
+  const target = Math.max(0, Number(targetBoxW) || 0);
+  if (shrinkToFit) {
+    return Math.min(target, Math.max(0, Number(naturalBoxW) || 0));
+  }
+  return target;
+}
+
+/**
+ * Computes unconstrained natural width for a horizontal flex container from its children's natural widths.
+ */
+export function computeFlexNaturalWidth(items, gap) {
+  const list = toArray(items);
+  if (list.length === 0) return 0;
+  const g = Math.max(0, Number(gap) || 0);
+  let sum = 0;
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    sum += Math.max(0, Number(it && it.naturalW) || 0);
+  }
+  return sum + (list.length > 1 ? g * (list.length - 1) : 0);
+}
+
+/**
+ * Acyclic horizontal flex-row layout solver (handles flex-grow, shrink-to-fit, overflow shrink,
+ * `margin-left: auto` / `margin-right: auto`, and justify-content alignment) using strictly
+ * bottom-up `naturalW` values.
+ */
+export function computeFlexRowLayout(items, containerWidth, gap, justifyContent) {
+  const list = toArray(items);
+  const n = list.length;
+  const cw = Math.max(0, Number(containerWidth) || 0);
+  const g = Math.max(0, Number(gap) || 0);
+  const jc = String(justifyContent || "flex-start");
+  if (n === 0) {
+    return {
+      growTotal: 0,
+      slotWidths: [],
+      widths: [],
+      positions: [],
+      growFlags: [],
+      actualSum: 0,
+      spacing: g,
+      offsetX: 0,
+    };
+  }
+
+  const gapTotal = n > 1 ? g * (n - 1) : 0;
+  const usable = Math.max(0, cw - gapTotal);
+
+  let growTotal = 0;
+  let sumNatural = 0;
+  let nonGrowNaturalSum = 0;
+  let autoMarginCount = 0;
+  for (let i = 0; i < n; i++) {
+    const it = list[i] || {};
+    const nw = Math.max(0, Number(it.naturalW) || 0);
+    const gr = Math.max(0, Number(it.grow) || 0);
+    sumNatural += nw;
+    if (gr > 0) {
+      growTotal += gr;
+    } else {
+      nonGrowNaturalSum += nw;
+    }
+    if (it.marginLeftAuto) autoMarginCount += 1;
+    if (it.marginRightAuto) autoMarginCount += 1;
+  }
+
+  const slotWidths = [];
+  const widths = [];
+  const growFlags = [];
+  let actualSum = 0;
+  for (let i = 0; i < n; i++) {
+    const it = list[i] || {};
+    const nw = Math.max(0, Number(it.naturalW) || 0);
+    const gr = Math.max(0, Number(it.grow) || 0);
+    if (growTotal > 0 && gr > 0) {
+      const rem = Math.max(0, usable - Math.min(usable, nonGrowNaturalSum));
+      const sw = Math.max(24, Math.floor(rem * (gr / growTotal)));
+      slotWidths.push(sw);
+      widths.push(sw);
+      growFlags.push(true);
+      actualSum += sw;
+    } else if (growTotal > 0) {
+      const sw = nonGrowNaturalSum > usable && nonGrowNaturalSum > 0 && nw > 0
+        ? Math.max(24, Math.floor(usable * (nw / nonGrowNaturalSum)))
+        : usable;
+      const w = Math.min(sw, nw);
+      slotWidths.push(sw);
+      widths.push(w);
+      growFlags.push(false);
+      actualSum += w;
+    } else if (sumNatural > usable && sumNatural > 0 && nw > 0) {
+      const sw = Math.max(24, Math.floor(usable * (nw / sumNatural)));
+      const w = Math.min(sw, nw);
+      slotWidths.push(sw);
+      widths.push(w);
+      growFlags.push(false);
+      actualSum += w;
+    } else {
+      const w = Math.min(usable, nw);
+      slotWidths.push(usable);
+      widths.push(w);
+      growFlags.push(false);
+      actualSum += w;
+    }
+  }
+
+  let spacing = g;
+  let offsetX = 0;
+  const positions = [];
+
+  if (growTotal <= 0 && autoMarginCount > 0) {
+    // Per CSS Flexbox, auto margins on flex items consume all remaining free space on the line
+    // and take precedence over justify-content.
+    const freeForAuto = Math.max(0, cw - actualSum - gapTotal);
+    const autoShare = freeForAuto / autoMarginCount;
+    let curX = 0;
+    for (let i = 0; i < n; i++) {
+      const it = list[i] || {};
+      if (i > 0) curX += g;
+      if (it.marginLeftAuto) curX += autoShare;
+      positions.push(curX);
+      curX += widths[i];
+      if (it.marginRightAuto) curX += autoShare;
+    }
+    offsetX = positions.length > 0 ? positions[0] : 0;
+  } else {
+    if (growTotal <= 0) {
+      const freeRaw = cw - actualSum;
+      if (n > 1 && freeRaw > 0) {
+        if (jc === "space-between") {
+          spacing = Math.max(g, freeRaw / (n - 1));
+        } else if (jc === "space-evenly") {
+          spacing = Math.max(g, freeRaw / (n + 1));
+        } else if (jc === "space-around") {
+          spacing = Math.max(g, freeRaw / n);
+        }
+      }
+      const totalW = actualSum + Math.max(0, n - 1) * spacing;
+      const free = Math.max(0, cw - totalW);
+      if (jc === "center") {
+        offsetX = free / 2;
+      } else if (jc === "flex-end") {
+        offsetX = free;
+      } else if (jc === "space-evenly") {
+        offsetX = Math.max(0, freeRaw / (n + 1));
+      } else if (jc === "space-around") {
+        offsetX = Math.max(0, freeRaw / (n * 2));
+      }
+    }
+    let curX = offsetX;
+    for (let i = 0; i < n; i++) {
+      positions.push(curX);
+      curX += widths[i] + spacing;
+    }
+  }
+
+  return {
+    growTotal: growTotal,
+    slotWidths: slotWidths,
+    widths: widths,
+    positions: positions,
+    growFlags: growFlags,
+    actualSum: actualSum,
+    spacing: spacing,
+    offsetX: offsetX,
+  };
+}
+
+/**
+ * Pass 1 of horizontal flex layout (`flex-row` and `flex-wrap`): breaks items into lines when
+ * `wrap` is true and computes acyclic `slotWidths`, `xs`, and `growFlags` per child.
+ */
+export function computeFlexHorizPass(items, containerWidth, colGap, wrap, justifyContent) {
+  const list = toArray(items);
+  const n = list.length;
+  const cw = Math.max(0, Number(containerWidth) || 0);
+  const g = Math.max(0, Number(colGap) || 0);
+  if (n === 0) {
+    return { lines: [], slotWidths: [], xs: [], widths: [], growFlags: [] };
+  }
+
+  const lines = [];
+  if (!wrap) {
+    const single = [];
+    for (let i = 0; i < n; i++) single.push(i);
+    lines.push(single);
+  } else {
+    let curLine = [];
+    let curW = 0;
+    for (let i = 0; i < n; i++) {
+      const nw = Math.max(0, Number(list[i] && list[i].naturalW) || 0);
+      const itemW = cw > 0 ? Math.min(cw, nw) : nw;
+      if (curLine.length > 0 && cw > 0 && curW + g + itemW > cw + 0.5) {
+        lines.push(curLine);
+        curLine = [i];
+        curW = itemW;
+      } else {
+        if (curLine.length > 0) curW += g;
+        curLine.push(i);
+        curW += itemW;
+      }
+    }
+    if (curLine.length > 0) lines.push(curLine);
+  }
+
+  const slotWidths = new Array(n);
+  const xs = new Array(n);
+  const widths = new Array(n);
+  const growFlags = new Array(n);
+
+  for (let l = 0; l < lines.length; l++) {
+    const idxs = lines[l];
+    const lineItems = [];
+    for (let j = 0; j < idxs.length; j++) {
+      lineItems.push(list[idxs[j]]);
+    }
+    const rl = computeFlexRowLayout(lineItems, cw, g, justifyContent);
+    for (let j = 0; j < idxs.length; j++) {
+      const idx = idxs[j];
+      slotWidths[idx] = rl.slotWidths[j];
+      xs[idx] = rl.positions[j];
+      widths[idx] = rl.widths[j];
+      growFlags[idx] = rl.growFlags[j];
+    }
+  }
+
+  return {
+    lines: lines,
+    slotWidths: slotWidths,
+    xs: xs,
+    widths: widths,
+    growFlags: growFlags,
+  };
+}
+
+/**
+ * Pass 2 (bottom-up, never reads container height): computes natural line heights and baseline
+ * ascents for a horizontal flex container.
+ */
+export function computeFlexNaturalLinesHeight(lines, vertItems, rowGap, alignItems) {
+  const lineList = toArray(lines);
+  const vList = toArray(vertItems);
+  const rg = Math.max(0, Number(rowGap) || 0);
+  const ai = String(alignItems || "stretch");
+  const lineNaturalHeights = [];
+  const lineMaxAscents = [];
+  let totalNaturalHeight = 0;
+
+  for (let l = 0; l < lineList.length; l++) {
+    const idxs = toArray(lineList[l]);
+    let maxH = 0;
+    let maxAscent = 0;
+    let maxDescent = 0;
+    let hasBaseline = false;
+    for (let j = 0; j < idxs.length; j++) {
+      const it = vList[idxs[j]] || {};
+      const nh = Math.max(0, Number(it.naturalH) || 0);
+      if (nh > maxH) maxH = nh;
+      const selfA = String(it.alignSelf || "auto");
+      const effA = selfA !== "auto" ? selfA : ai;
+      if (effA === "baseline" && !it.marginTopAuto && !it.marginBottomAuto) {
+        hasBaseline = true;
+        const base = Math.max(0, Math.min(nh, Number(it.baselineOffset !== undefined ? it.baselineOffset : nh) || 0));
+        const desc = Math.max(0, nh - base);
+        if (base > maxAscent) maxAscent = base;
+        if (desc > maxDescent) maxDescent = desc;
+      }
+    }
+    const lineH = hasBaseline ? Math.max(maxH, maxAscent + maxDescent) : maxH;
+    lineNaturalHeights.push(lineH);
+    lineMaxAscents.push(maxAscent);
+    totalNaturalHeight += lineH;
+  }
+  if (lineList.length > 1) {
+    totalNaturalHeight += rg * (lineList.length - 1);
+  }
+
+  return {
+    lineNaturalHeights: lineNaturalHeights,
+    lineMaxAscents: lineMaxAscents,
+    totalNaturalHeight: totalNaturalHeight,
+  };
+}
+
+/**
+ * Pass 3 (top-down cross-axis placement): aligns flex lines inside `containerHeight` according to
+ * `alignContent` (for wrapped flex containers) and aligns items inside each line according to
+ * `alignItems`, `alignSelf`, and vertical auto margins.
+ */
+export function computeFlexVertPass(lines, vertItems, naturalLines, containerHeight, rowGap, wrap, alignItems, alignContent) {
+  const lineList = toArray(lines);
+  const vList = toArray(vertItems);
+  const n = vList.length;
+  const rg = Math.max(0, Number(rowGap) || 0);
+  const ch = Math.max(0, Number(containerHeight) || 0);
+  const ai = String(alignItems || "stretch");
+  const ac = String(alignContent || "stretch");
+
+  const ys = new Array(n);
+  const forcedHeights = new Array(n);
+  for (let i = 0; i < n; i++) {
+    ys[i] = 0;
+    forcedHeights[i] = -1;
+  }
+
+  const numLines = lineList.length;
+  if (numLines === 0) {
+    return { ys: ys, forcedHeights: forcedHeights, lineYs: [], lineCrossHeights: [] };
+  }
+
+  const natH = naturalLines ? toArray(naturalLines.lineNaturalHeights) : [];
+  const natAsc = naturalLines ? toArray(naturalLines.lineMaxAscents) : [];
+  const totalNat = naturalLines ? Math.max(0, Number(naturalLines.totalNaturalHeight) || 0) : 0;
+  const freeCross = Math.max(0, ch - totalNat);
+
+  const lineYs = [];
+  const lineCrossHeights = [];
+
+  if (!wrap) {
+    const lh = Math.max(Number(natH[0]) || 0, ch);
+    lineYs.push(0);
+    lineCrossHeights.push(lh);
+  } else {
+    let curY = 0;
+    let lineSpacing = rg;
+    let extraPerLine = 0;
+    if (ac === "stretch") {
+      extraPerLine = freeCross / numLines;
+    } else if (ac === "center") {
+      curY = freeCross / 2;
+    } else if (ac === "flex-end") {
+      curY = freeCross;
+    } else if (ac === "space-between") {
+      if (numLines > 1) lineSpacing = rg + freeCross / (numLines - 1);
+    } else if (ac === "space-around") {
+      const per = freeCross / numLines;
+      curY = per / 2;
+      lineSpacing = rg + per;
+    } else if (ac === "space-evenly") {
+      const per = freeCross / (numLines + 1);
+      curY = per;
+      lineSpacing = rg + per;
+    }
+    for (let l = 0; l < numLines; l++) {
+      const lh = (Number(natH[l]) || 0) + extraPerLine;
+      lineYs.push(curY);
+      lineCrossHeights.push(lh);
+      curY += lh + lineSpacing;
+    }
+  }
+
+  for (let l = 0; l < numLines; l++) {
+    const idxs = toArray(lineList[l]);
+    const ly = lineYs[l];
+    const lch = lineCrossHeights[l];
+    const maxAscent = Number(natAsc[l]) || 0;
+    for (let j = 0; j < idxs.length; j++) {
+      const idx = idxs[j];
+      const it = vList[idx] || {};
+      const nh = Math.max(0, Number(it.naturalH) || 0);
+      if (it.marginTopAuto && it.marginBottomAuto) {
+        ys[idx] = ly + Math.max(0, (lch - nh) / 2);
+        forcedHeights[idx] = -1;
+        continue;
+      }
+      if (it.marginTopAuto) {
+        ys[idx] = ly + Math.max(0, lch - nh);
+        forcedHeights[idx] = -1;
+        continue;
+      }
+      if (it.marginBottomAuto) {
+        ys[idx] = ly;
+        forcedHeights[idx] = -1;
+        continue;
+      }
+      const selfA = String(it.alignSelf || "auto");
+      const effA = selfA !== "auto" ? selfA : ai;
+      if (effA === "center") {
+        ys[idx] = ly + Math.max(0, (lch - nh) / 2);
+        forcedHeights[idx] = -1;
+      } else if (effA === "flex-end") {
+        ys[idx] = ly + Math.max(0, lch - nh);
+        forcedHeights[idx] = -1;
+      } else if (effA === "baseline") {
+        const base = Math.max(0, Math.min(nh, Number(it.baselineOffset !== undefined ? it.baselineOffset : nh) || 0));
+        ys[idx] = ly + Math.max(0, maxAscent - base);
+        forcedHeights[idx] = -1;
+      } else if (effA === "stretch") {
+        ys[idx] = ly;
+        forcedHeights[idx] = it.hasExplicitHeight ? -1 : lch;
+      } else {
+        ys[idx] = ly;
+        forcedHeights[idx] = -1;
+      }
+    }
+  }
+
+  return {
+    ys: ys,
+    forcedHeights: forcedHeights,
+    lineYs: lineYs,
+    lineCrossHeights: lineCrossHeights,
+  };
+}
+
+/**
+ * Pure predicate deciding whether a flex-column child should shrink-to-fit horizontally
+ * (independent of child measurements so QML bindings stay strictly acyclic).
+ */
+export function computeFlexColChildShrink(style, containerAlignItems) {
+  const st = style || {};
+  if ((st.width !== null && st.width !== undefined && Number(st.width) > 0) ||
+      (st.width_pct !== null && st.width_pct !== undefined && Number(st.width_pct) > 0)) {
+    return false;
+  }
+  if (st.margin_left_auto || st.margin_right_auto) {
+    return true;
+  }
+  const selfA = String(st.align_self || "auto");
+  const effA = selfA !== "auto" ? selfA : String(containerAlignItems || "stretch");
+  return effA !== "stretch";
+}
+
+/**
+ * Computes horizontal (cross-axis) x-offsets for children of a `flex-direction: column` container.
+ */
+export function computeFlexColHorizPass(items, containerWidth, alignItems) {
+  const list = toArray(items);
+  const n = list.length;
+  const cw = Math.max(0, Number(containerWidth) || 0);
+  const ai = String(alignItems || "stretch");
+  const xs = [];
+  for (let i = 0; i < n; i++) {
+    const it = list[i] || {};
+    const selfA = String(it.alignSelf || "auto");
+    const effA = selfA !== "auto" ? selfA : ai;
+    const hasExplicitW = !!it.hasExplicitWidth;
+    const shrink = !!it.shrink;
+    let w;
+    if (shrink) {
+      w = Math.min(cw, Math.max(0, Number(it.naturalW) || 0));
+    } else if (hasExplicitW) {
+      w = Math.min(cw, Math.max(0, Number(it.targetOuterW) || 0));
+    } else {
+      w = cw;
+    }
+    const freeX = Math.max(0, cw - w);
+    if (it.marginLeftAuto && it.marginRightAuto) {
+      xs.push(freeX / 2);
+    } else if (it.marginLeftAuto) {
+      xs.push(freeX);
+    } else if (it.marginRightAuto) {
+      xs.push(0);
+    } else if (effA === "center") {
+      xs.push(freeX / 2);
+    } else if (effA === "flex-end") {
+      xs.push(freeX);
+    } else {
+      xs.push(0);
+    }
+  }
+  return { xs: xs };
+}
+
+/**
+ * Bottom-up natural height of a `flex-direction: column` container (never reads containerHeight).
+ */
+export function computeFlexColNaturalHeight(items, rowGap) {
+  const list = toArray(items);
+  const n = list.length;
+  const rg = Math.max(0, Number(rowGap) || 0);
+  if (n === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += Math.max(0, Number(list[i] && list[i].naturalH) || 0);
+  }
+  return sum + rg * (n - 1);
+}
+
+/**
+ * Top-down main-axis layout for `flex-direction: column`: distributes free height to `flex-grow`
+ * items first (e.g. `.dcard-body { flex: 1 0 auto }`), then vertical auto margins
+ * (e.g. `.dcard .site-on { margin-top: auto }`), then `justify-content`.
+ */
+export function computeFlexColVertPass(items, containerHeight, rowGap, justifyContent) {
+  const list = toArray(items);
+  const n = list.length;
+  const ch = Math.max(0, Number(containerHeight) || 0);
+  const rg = Math.max(0, Number(rowGap) || 0);
+  const jc = String(justifyContent || "flex-start");
+  if (n === 0) {
+    return { ys: [], forcedHeights: [], heights: [] };
+  }
+
+  const gapTotal = n > 1 ? rg * (n - 1) : 0;
+  let sumNat = 0;
+  let growTotal = 0;
+  let autoCount = 0;
+  for (let i = 0; i < n; i++) {
+    const it = list[i] || {};
+    sumNat += Math.max(0, Number(it.naturalH) || 0);
+    const gr = Math.max(0, Number(it.grow) || 0);
+    if (gr > 0) growTotal += gr;
+    if (it.marginTopAuto) autoCount += 1;
+    if (it.marginBottomAuto) autoCount += 1;
+  }
+
+  const totalNat = sumNat + gapTotal;
+  const freeY = Math.max(0, ch - totalNat);
+
+  const heights = [];
+  const forcedHeights = [];
+  let remFreeY = freeY;
+
+  if (growTotal > 0 && freeY > 0) {
+    for (let i = 0; i < n; i++) {
+      const it = list[i] || {};
+      const nh = Math.max(0, Number(it.naturalH) || 0);
+      const gr = Math.max(0, Number(it.grow) || 0);
+      if (gr > 0) {
+        const h = nh + freeY * (gr / growTotal);
+        heights.push(h);
+        forcedHeights.push(h);
+      } else {
+        heights.push(nh);
+        forcedHeights.push(-1);
+      }
+    }
+    remFreeY = 0;
+  } else {
+    for (let i = 0; i < n; i++) {
+      const nh = Math.max(0, Number(list[i] && list[i].naturalH) || 0);
+      heights.push(nh);
+      forcedHeights.push(-1);
+    }
+  }
+
+  const ys = [];
+  if (autoCount > 0 && remFreeY > 0) {
+    const autoShare = remFreeY / autoCount;
+    let curY = 0;
+    for (let i = 0; i < n; i++) {
+      const it = list[i] || {};
+      if (i > 0) curY += rg;
+      if (it.marginTopAuto) curY += autoShare;
+      ys.push(curY);
+      curY += heights[i];
+      if (it.marginBottomAuto) curY += autoShare;
+    }
+  } else {
+    let spacing = rg;
+    let offsetY = 0;
+    if (remFreeY > 0) {
+      if (jc === "center") {
+        offsetY = remFreeY / 2;
+      } else if (jc === "flex-end") {
+        offsetY = remFreeY;
+      } else if (jc === "space-between" && n > 1) {
+        spacing = rg + remFreeY / (n - 1);
+      } else if (jc === "space-around") {
+        spacing = rg + remFreeY / n;
+        offsetY = remFreeY / (n * 2);
+      } else if (jc === "space-evenly") {
+        spacing = rg + remFreeY / (n + 1);
+        offsetY = remFreeY / (n + 1);
+      }
+    }
+    let curY = offsetY;
+    for (let i = 0; i < n; i++) {
+      ys.push(curY);
+      curY += heights[i] + spacing;
+    }
+  }
+
+  return {
+    ys: ys,
+    forcedHeights: forcedHeights,
+    heights: heights,
+  };
+}
+
+/**
+ * Computes column pixel widths from `grid_cols` tracks (`px`, `fr`, `auto`).
+ */
+export function computeGridTrackWidths(gridCols, containerWidth, gap) {
+  const tracks = toArray(gridCols);
+  if (tracks.length === 0) return [];
+  const g = Math.max(0, Number(gap) || 0);
+  const totalW = Math.max(0, (Number(containerWidth) || 0) - g * Math.max(0, tracks.length - 1));
+  let fixedSum = 0;
+  let frSum = 0;
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    if (t && t.kind === "px") {
+      fixedSum += Math.max(16, Number(t.value) || 0);
+    } else {
+      frSum += Math.max(0.1, Number(t && t.value) || 1);
+    }
+  }
+  const rem = Math.max(0, totalW - fixedSum);
+  const out = [];
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    if (t && t.kind === "px") {
+      out.push(Math.max(16, Math.min(totalW, Number(t.value) || 0)));
+    } else {
+      const frac = Math.max(0.1, Number(t && t.value) || 1);
+      out.push(frSum > 0 ? Math.max(24, Math.floor((rem * frac) / frSum)) : Math.max(24, Math.floor(totalW / tracks.length)));
+    }
+  }
+  return out;
+}
+
+/**
+ * Acyclic CSS Grid layout solver with per-row equal-height stretching (`align-items: stretch`
+ * default) as well as `flex-start`, `center`, `flex-end`, and per-item `align-self`.
+ */
+export function computeGridLayout(gridCols, items, containerWidth, colGap, rowGap, alignItems) {
+  const trackWidths = computeGridTrackWidths(gridCols, containerWidth, colGap);
+  const cols = Math.max(1, trackWidths.length);
+  const cg = Math.max(0, Number(colGap) || 0);
+  const rg = Math.max(0, Number(rowGap) || 0);
+  const ai = String(alignItems || "stretch");
+  const list = toArray(items);
+  const n = list.length;
+
+  const colXs = [];
+  let curX = 0;
+  for (let c = 0; c < cols; c++) {
+    colXs.push(curX);
+    curX += (trackWidths[c] || 0) + cg;
+  }
+
+  const numRows = n > 0 ? Math.ceil(n / cols) : 0;
+  const rowHeights = [];
+  const rowYs = [];
+  let curY = 0;
+  for (let r = 0; r < numRows; r++) {
+    let rh = 0;
+    for (let c = 0; c < cols; c++) {
+      const idx = r * cols + c;
+      if (idx >= n) break;
+      const nh = Math.max(0, Number(list[idx] && list[idx].naturalH) || 0);
+      if (nh > rh) rh = nh;
+    }
+    rowHeights.push(rh);
+    rowYs.push(curY);
+    curY += rh + rg;
+  }
+  const totalHeight = numRows > 0 ? rowYs[numRows - 1] + rowHeights[numRows - 1] : 0;
+
+  const xs = [];
+  const ys = [];
+  const forcedHeights = [];
+  for (let i = 0; i < n; i++) {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    const it = list[i] || {};
+    const nh = Math.max(0, Number(it.naturalH) || 0);
+    const rh = rowHeights[r] || 0;
+    const ry = rowYs[r] || 0;
+    const selfA = String(it.alignSelf || "auto");
+    const effA = selfA !== "auto" ? selfA : ai;
+    xs.push(colXs[c] || 0);
+    if (effA === "stretch" && !it.hasExplicitHeight) {
+      ys.push(ry);
+      forcedHeights.push(rh);
+    } else if (effA === "center") {
+      ys.push(ry + Math.max(0, (rh - nh) / 2));
+      forcedHeights.push(-1);
+    } else if (effA === "flex-end") {
+      ys.push(ry + Math.max(0, rh - nh));
+      forcedHeights.push(-1);
+    } else {
+      ys.push(ry);
+      forcedHeights.push(-1);
+    }
+  }
+
+  return {
+    trackWidths: trackWidths,
+    colXs: colXs,
+    rowHeights: rowHeights,
+    rowYs: rowYs,
+    totalHeight: totalHeight,
+    xs: xs,
+    ys: ys,
+    forcedHeights: forcedHeights,
+  };
+}
+
+/**
+ * Normalizes a resolved `bg_gradient` (`{ angle_deg, stops }`) for Qt Quick `Gradient`.
+ */
+export function computeGradientMeta(grad) {
+  if (!grad || typeof grad !== "object") return null;
+  const rawStops = toArray(grad.stops);
+  if (rawStops.length < 2) return null;
+  const angle = ((Number(grad.angle_deg !== undefined ? grad.angle_deg : 180) % 360) + 360) % 360;
+  const horizontal = (angle >= 45 && angle < 135) || (angle >= 225 && angle < 315);
+  const reversed = (angle >= 225 && angle < 315) || angle < 45 || angle >= 315;
+  const stops = [];
+  for (let i = 0; i < rawStops.length; i++) {
+    const s = rawStops[i];
+    if (!s || !s.color) continue;
+    const rawPos = Math.max(0, Math.min(1, Number(s.pos !== undefined ? s.pos : (i / (rawStops.length - 1)))));
+    stops.push({
+      pos: reversed ? Math.max(0, Math.min(1, 1 - rawPos)) : rawPos,
+      color: qtColor(s.color, "#000000"),
+    });
+  }
+  if (stops.length < 2) return null;
+  stops.sort(function (a, b) { return a.pos - b.pos; });
+  return { horizontal: horizontal, stops: stops };
+}
+
+// Security (Round 2 New 6): Iterative pre-order walk with explicit stack + node/depth caps
+// so deep render trees can never overflow the JS/QV4 call stack.
+export function extractStaticTreeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const parts = [];
+  const stack = [{ node: node, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+    if (n.kind === "text") {
+      const runs = toArray(n.runs);
+      for (let i = 0; i < runs.length; i++) {
+        if (runs[i] && runs[i].text) parts.push(runs[i].text);
+      }
+    } else if (n.kind === "image" && n.alt) {
+      parts.push(String(n.alt));
+    }
+    const kids = toArray(n.children);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i]) stack.push({ node: kids[i], depth: cur.depth + 1 });
+    }
+    if (n.summary) {
+      stack.push({ node: n.summary, depth: cur.depth + 1 });
+    }
+  }
+  return parts.join(" ");
+}
+
+export function countStaticTreeMatches(doc, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q || !doc || !doc.root) return 0;
+  const plain = extractStaticTreeText(doc.root).toLowerCase();
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = plain.indexOf(q, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + q.length;
+  }
+  return count;
+}
+
+export function assetRefKey(ref) {
+  if (!ref || typeof ref !== "object") return "";
+  if (ref.src_path) return String(ref.src_path);
+  if (ref.src_cid) return "cid://" + String(ref.src_cid);
+  return "";
+}
+
+// Security (Round 2 New 6): Iterative post-order tree patcher with structural sharing and
+// explicit depth/node caps so deep render trees can never overflow the JS/QV4 call stack.
+export function patchStaticTreeImages(node, imageMap) {
+  if (!node || typeof node !== "object" || !imageMap) return node;
+  const frames = [{
+    node: node,
+    nextNode: node,
+    changed: false,
+    phase: 0,
+    kids: null,
+    nextKids: null,
+    nextSummary: null,
+    childIdx: 0,
+    depth: 0,
+    parentIdx: -1,
+    slotKind: "",
+    slotChildIdx: -1,
+  }];
+  let visited = 0;
+  let rootResult = node;
+
+  while (frames.length > 0) {
+    const fIdx = frames.length - 1;
+    const f = frames[fIdx];
+    if (f.phase === 0) {
+      f.phase = 1;
+      visited += 1;
+      const cur = f.node;
+      let nextNode = cur;
+      if (cur.kind === "image" && !cur.file_url) {
+        const key = assetRefKey(cur);
+        const mapped = key ? safeMapGet(imageMap, key) : undefined;
+        if (mapped && typeof mapped === "object" && mapped.kind === "svg" && toArray(mapped.ops).length > 0) {
+          nextNode = Object.assign({}, cur, {
+            kind: "svg",
+            file_url: null,
+            data_uri: null,
+            natural_width: cur.natural_width || mapped.natural_width || null,
+            natural_height: cur.natural_height || mapped.natural_height || null,
+            vb_x: mapped.vb_x !== undefined ? mapped.vb_x : 0,
+            vb_y: mapped.vb_y !== undefined ? mapped.vb_y : 0,
+            vb_w: mapped.vb_w !== undefined ? mapped.vb_w : 100,
+            vb_h: mapped.vb_h !== undefined ? mapped.vb_h : 100,
+            ops: toArray(mapped.ops),
+          });
+          f.changed = true;
+        } else if (mapped && typeof mapped === "object" && typeof mapped.file_url === "string" && mapped.file_url.indexOf("file://") === 0) {
+          nextNode = Object.assign({}, cur, {
+            file_url: mapped.file_url,
+            data_uri: null,
+            natural_width: cur.natural_width || mapped.natural_width || null,
+            natural_height: cur.natural_height || mapped.natural_height || null,
+          });
+          f.changed = true;
+        } else if (typeof mapped === "string" && mapped.indexOf("file://") === 0) {
+          nextNode = Object.assign({}, cur, {
+            file_url: mapped,
+            data_uri: null,
+          });
+          f.changed = true;
+        }
+      }
+      f.nextNode = nextNode;
+      f.nextSummary = nextNode.summary || null;
+      f.kids = toArray(nextNode.children);
+      f.nextKids = f.kids;
+      if (f.depth < MAX_TREE_WALK_DEPTH && visited < MAX_TREE_WALK_NODES && f.nextSummary && typeof f.nextSummary === "object") {
+        frames.push({
+          node: f.nextSummary,
+          nextNode: f.nextSummary,
+          changed: false,
+          phase: 0,
+          kids: null,
+          nextKids: null,
+          nextSummary: null,
+          childIdx: 0,
+          depth: f.depth + 1,
+          parentIdx: fIdx,
+          slotKind: "summary",
+          slotChildIdx: -1,
+        });
+        continue;
+      }
+    }
+    if (f.phase === 1) {
+      if (f.depth < MAX_TREE_WALK_DEPTH && visited < MAX_TREE_WALK_NODES && f.childIdx < f.kids.length) {
+        const idx = f.childIdx++;
+        const ch = f.kids[idx];
+        if (ch && typeof ch === "object") {
+          frames.push({
+            node: ch,
+            nextNode: ch,
+            changed: false,
+            phase: 0,
+            kids: null,
+            nextKids: null,
+            nextSummary: null,
+            childIdx: 0,
+            depth: f.depth + 1,
+            parentIdx: fIdx,
+            slotKind: "child",
+            slotChildIdx: idx,
+          });
+        }
+        continue;
+      }
+      const res = f.changed
+        ? Object.assign({}, f.nextNode, { summary: f.nextSummary, children: f.nextKids })
+        : f.node;
+      frames.pop();
+      if (f.parentIdx >= 0) {
+        const parent = frames[f.parentIdx];
+        if (f.slotKind === "summary") {
+          if (res !== parent.nextSummary) {
+            parent.nextSummary = res;
+            parent.changed = true;
+          }
+        } else if (f.slotKind === "child") {
+          if (res !== parent.kids[f.slotChildIdx]) {
+            if (parent.nextKids === parent.kids) {
+              parent.nextKids = parent.kids.slice();
+            }
+            parent.nextKids[f.slotChildIdx] = res;
+            parent.changed = true;
+          }
+        }
+      } else {
+        rootResult = res;
+      }
+    }
+  }
+  return rootResult;
+}
+
+/**
+ * Extracts site-local `<link rel="stylesheet">` references from raw HTML for eager parallel fetch.
+ */
+export function extractHtmlStylesheetRefs(rawHtml, currentPath) {
+  const src = String(rawHtml || "").slice(0, 524288);
+  const cur = String(currentPath || "/");
+  const out = [];
+  const seen = createSafeMap();
+  const re = /<link\b([^>]*)>/gi;
+  let m;
+  while ((m = re.exec(src)) !== null && out.length < 16) {
+    const attrs = m[1] || "";
+    const rel = String(getSvgAttr(attrs, "rel") || "").toLowerCase();
+    if (!/\bstylesheet\b/.test(rel)) continue;
+    const href = decodeHtmlEntities(String(getSvgAttr(attrs, "href") || "").trim());
+    if (!href || CTRL_RE.test(href)) continue;
+    const cidM = /^cid:\/\/([A-Za-z0-9]{8,128})(?:[/?#]|$)/i.exec(href);
+    if (cidM) {
+      const key = "cid://" + cidM[1];
+      if (!safeMapGet(seen, key)) {
+        safeMapSet(seen, key, true);
+        out.push({ key: key, src_cid: cidM[1], src_path: "" });
+      }
+      continue;
+    }
+    if (href.indexOf(":") !== -1 || href.indexOf("//") === 0 || href.charAt(0) === "#") continue;
+    const resolved = resolveRelativeSitePath(href, cur);
+    if (!resolved) continue;
+    const pathOnly = resolved.split(/[?#]/)[0];
+    if (pathOnly && !safeMapGet(seen, pathOnly)) {
+      safeMapSet(seen, pathOnly, true);
+      out.push({ key: pathOnly, src_cid: "", src_path: pathOnly });
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts site-local `<img src="...">` references from raw HTML for eager parallel prefetch.
+ */
+export function extractHtmlImageRefs(rawHtml, currentPath) {
+  const src = String(rawHtml || "").slice(0, 524288);
+  const cur = String(currentPath || "/");
+  const out = [];
+  const seen = createSafeMap();
+  const re = /<img\b([^>]*)>/gi;
+  let m;
+  while ((m = re.exec(src)) !== null && out.length < 64) {
+    const attrs = m[1] || "";
+    const rawSrc = decodeHtmlEntities(String(getSvgAttr(attrs, "src") || "").trim());
+    if (!rawSrc || CTRL_RE.test(rawSrc)) continue;
+    const cidM = /^cid:\/\/([A-Za-z0-9]{8,128})(?:[/?#]|$)/i.exec(rawSrc);
+    if (cidM) {
+      const key = "cid://" + cidM[1];
+      if (!safeMapGet(seen, key)) {
+        safeMapSet(seen, key, true);
+        out.push({ key: key, src_cid: cidM[1], src_path: "" });
+      }
+      continue;
+    }
+    if (rawSrc.indexOf(":") !== -1 || rawSrc.indexOf("//") === 0 || rawSrc.charAt(0) === "#") continue;
+    const resolved = resolveRelativeSitePath(rawSrc, cur);
+    if (!resolved) continue;
+    const pathOnly = resolved.split(/[?#]/)[0];
+    if (pathOnly && !safeMapGet(seen, pathOnly)) {
+      safeMapSet(seen, pathOnly, true);
+      out.push({ key: pathOnly, src_cid: "", src_path: pathOnly });
+    }
+  }
+  return out;
+}
+
+/**
+ * Bounded parallel prefetch scheduler (default max 6 concurrent fetches).
+ * Prioritizes CSS stylesheets ahead of fonts and images and deduplicates by `kind:key`.
+ */
+export function createPrefetchPool(maxConcurrent) {
+  const cap = Math.max(1, Math.min(16, Number(maxConcurrent) || DEFAULT_MAX_CONCURRENT_PREFETCH));
+  return {
+    maxConcurrent: cap,
+    pending: [],
+    activeCount: 0,
+    maxObserved: 0,
+    knownKeys: createSafeMap(),
+    activeKeys: createSafeMap(),
+  };
+}
+
+export function resetPrefetchPool(pool) {
+  if (!pool) return;
+  pool.pending = [];
+  pool.activeCount = 0;
+  pool.knownKeys = createSafeMap();
+  pool.activeKeys = createSafeMap();
+}
+
+export function enqueuePrefetchTask(pool, task) {
+  if (!pool || !task || !task.kind || !task.key) return false;
+  const id = String(task.kind) + ":" + String(task.key);
+  if (safeMapGet(pool.knownKeys, id)) return false;
+  safeMapSet(pool.knownKeys, id, true);
+  const item = Object.assign({}, task, { taskId: id });
+  if (task.kind === "css") {
+    // Keep CSS stylesheets ahead of images/fonts so first styled paint is fastest
+    let insertAt = 0;
+    while (insertAt < pool.pending.length && pool.pending[insertAt].kind === "css") {
+      insertAt += 1;
+    }
+    pool.pending.splice(insertAt, 0, item);
+  } else {
+    pool.pending.push(item);
+  }
+  return true;
+}
+
+export function takeNextPrefetchBatch(pool) {
+  if (!pool) return [];
+  const batch = [];
+  while (pool.activeCount < pool.maxConcurrent && pool.pending.length > 0) {
+    const next = pool.pending.shift();
+    pool.activeCount += 1;
+    if (pool.activeCount > pool.maxObserved) {
+      pool.maxObserved = pool.activeCount;
+    }
+    safeMapSet(pool.activeKeys, next.taskId, true);
+    batch.push(next);
+  }
+  return batch;
+}
+
+export function finishPrefetchTask(pool, taskId) {
+  if (!pool || !taskId) return;
+  if (safeMapGet(pool.activeKeys, taskId)) {
+    delete pool.activeKeys[taskId];
+    if (pool.activeCount > 0) pool.activeCount -= 1;
+  }
+}
+
+export function patchStaticDocAssets(doc, imageMap, fontUrlMap) {
+  if (!doc || typeof doc !== "object") return doc;
+  const nextRoot = imageMap ? patchStaticTreeImages(doc.root, imageMap) : doc.root;
+  const fonts = toArray(doc.fonts);
+  let fontsChanged = false;
+  const nextFonts = fonts.slice();
+  if (fontUrlMap) {
+    for (let i = 0; i < nextFonts.length; i++) {
+      const f = nextFonts[i];
+      if (!f || f.file_url) continue;
+      const key = assetRefKey(f);
+      const mapped = key ? safeMapGet(fontUrlMap, key) : undefined;
+      if (mapped && typeof mapped === "object" && typeof mapped.file_url === "string" && mapped.file_url.indexOf("file://") === 0) {
+        nextFonts[i] = Object.assign({}, f, {
+          file_url: mapped.file_url,
+          private_family: mapped.private_family || f.private_family || null,
+        });
+        fontsChanged = true;
+      } else if (typeof mapped === "string" && mapped.indexOf("file://") === 0) {
+        nextFonts[i] = Object.assign({}, f, { file_url: mapped });
+        fontsChanged = true;
+      }
+    }
+  }
+  if (nextRoot === doc.root && !fontsChanged) return doc;
+  return Object.assign({}, doc, {
+    root: nextRoot,
+    fonts: nextFonts,
+  });
+}
+
+/**
+ * Fallback static render tree builder when `lns_browser_core` does not yet expose `render_static_page`.
+ */
+export function buildFallbackStaticTree(rawHtml, siteBase, currentPath, colorScheme) {
+  const clean = sanitizeHtmlFallback(rawHtml, siteBase, currentPath);
+  const dark = String(colorScheme || "").toLowerCase() === "dark";
+  const bg = clean.bg_color || (dark ? "#0f172a" : "#ffffff");
+  const fg = clean.fg_color || (dark ? "#e6edf7" : "#18202c");
+  const baseStyle = {
+    display: "block",
+    color: fg,
+    bg_color: null,
+    bg_gradient: null,
+    font_family: "sans-serif",
+    font_size: 15,
+    font_weight: 400,
+    font_style: "normal",
+    line_height: 1.5,
+    letter_spacing: 0,
+    text_align: "left",
+    text_decoration: "none",
+    text_transform: "none",
+    margin_top: 0,
+    margin_right: 0,
+    margin_bottom: 10,
+    margin_left: 0,
+    margin_auto_x: false,
+    margin_top_auto: false,
+    margin_right_auto: false,
+    margin_bottom_auto: false,
+    margin_left_auto: false,
+    align_self: "auto",
+    align_content: "stretch",
+    padding_top: 0,
+    padding_right: 0,
+    padding_bottom: 0,
+    padding_left: 0,
+    border_width: 0,
+    border_color: null,
+    border_radius: 0,
+    opacity: 1,
+    object_fit: "contain",
+    grid_cols: [],
+    gap: 0,
+    row_gap: 0,
+    column_gap: 0,
+  };
+  const blocks = toArray(clean.blocks);
+  const children = [];
+  const images = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.kind === "svg") {
+      children.push({
+        kind: "svg",
+        tag: "svg",
+        style: baseStyle,
+        alt: b.alt || "",
+        natural_width: b.width || null,
+        natural_height: b.height || null,
+        vb_x: b.vb_x || 0,
+        vb_y: b.vb_y || 0,
+        vb_w: b.vb_w || 100,
+        vb_h: b.vb_h || 100,
+        ops: toArray(b.ops),
+        children: [],
+        runs: [],
+      });
+    } else if (b.kind === "image") {
+      if (b.src_path || b.src_cid) {
+        images.push({ src_path: b.src_path || null, src_cid: b.src_cid || null });
+      }
+      children.push({
+        kind: "image",
+        tag: "img",
+        style: baseStyle,
+        file_url: null,
+        data_uri: null,
+        src_path: b.src_path || null,
+        src_cid: b.src_cid || null,
+        alt: b.alt || "",
+        natural_width: b.width || null,
+        natural_height: b.height || null,
+        children: [],
+        runs: [],
+      });
+    } else if (b.html) {
+      children.push({
+        kind: "text",
+        tag: "div",
+        style: baseStyle,
+        rich_html: b.html,
+        runs: [{ text: b.html.replace(/<[^>]*>/g, " "), color: fg, font_size: 15, font_weight: 400 }],
+        children: [],
+      });
+    }
+  }
+  return {
+    version: 1,
+    title: clean.title || null,
+    viewport_width: 960,
+    color_scheme: dark ? "dark" : "light",
+    truncated: false,
+    page_bg: bg,
+    page_bg_gradient: null,
+    page_color: fg,
+    stylesheets: [],
+    fonts: [],
+    images: images,
+    downloads: toArray(clean.downloads),
+    root: {
+      kind: "box",
+      tag: "body",
+      style: Object.assign({}, baseStyle, {
+        padding_top: 24,
+        padding_right: 24,
+        padding_bottom: 24,
+        padding_left: 24,
+        max_width: 820,
+        margin_auto_x: true,
+        margin_bottom: 0,
+      }),
+      children: children,
+      runs: [],
+    },
+  };
 }

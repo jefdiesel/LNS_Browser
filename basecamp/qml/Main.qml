@@ -4,38 +4,81 @@ import QtQuick.Layouts
 import Logos.Theme
 import "logic.mjs" as Logic
 
-// Basecamp LNS Browser Start Page & Core/Storage Host.
-// Architecture (Round 6):
-// - The Basecamp tab is the Start Page (address box, bookmarks, history, recently opened sites,
-//   "Open Browser Window" button, Publish panel, Settings panel).
-// - Pages open in `BrowserWindow.qml`: a normal titled macOS/desktop Window containing QtWebView
-//   backed by the per-site loopback HTTP/1.1 server in `lns_browser_core` (strict CSP, isolated
-//   ephemeral 127.0.0.1:<port>/<token>/ origin, verified SHA-256 bytes, sterilised JS ON by default,
-//   one-click Reader Mode fallback inside the same window).
-// - Unloading the app closes the browser window and shuts down all loopback servers.
+// Basecamp Native LNS Browser (LNS Static Profile v1).
+// Architecture:
+// - Lives natively INSIDE the Basecamp tab using plain Qt Quick (`StaticPage.qml` + `StaticNode.qml`),
+//   with zero web engine, zero JavaScript execution, and zero external network requests.
+// - Every page, linked stylesheet, image, and `@font-face` font is strictly verified by pinned SHA-256.
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
 
-    property string startUrlInput: ""
+    // Multi-tab native in-tab browser state
+    property var tabs: []
+    property int activeTabIndex: -1
+    property int nextTabId: 1
+    readonly property var activeTab: (activeTabIndex >= 0 && activeTabIndex < tabs.length) ? tabs[activeTabIndex] : null
+
+    property string urlInput: ""
+    property string pendingExternalUrl: ""
+    property var pendingDownload: null
     property bool loading: false
     property string problem: ""
     property string notice: ""
+    property var downloadBanner: null
 
-    // Persisted browser data (stored via lns_browser_core in ~/.config/lns-browser/)
+    // Docked panels, drawers & popovers inside the Basecamp tab
+    property bool findOpen: false
+    property string findQuery: ""
+    property string findStatus: ""
+    property bool filesDrawerOpen: false
+    property bool verifiedDrawerOpen: false
+    property bool downloadsDrawerOpen: false
+    property bool settingsOpen: false
+    property bool publishOpen: false
+    property bool menuOpen: false
+    property string navDropdownMode: "" // "" | "back" | "forward"
+    property string historySearchQuery: ""
+    property bool historyClearConfirm: false
+    property bool addFavoriteOpen: false
+    property string addFavoriteUrlInput: ""
+    property string addFavoriteTitleInput: ""
+    property string addFavoriteError: ""
+    property var renameFavoriteTarget: null
+    property string renameFavoriteInput: ""
+    property var tileMenuTarget: null
+
+    // Verified badge: shows "✓ VERIFIED" (or "✓ ON CHAIN" for on-chain SetPage) for 1 s on first verified load,
+    // then shrinks to "✓". Tracked by "tabId|url" so switching tabs never re-flashes it.
+    property bool badgeExpanded: false
+    property var badgeShownFor: ({})
+
+    // Persisted browser data & preferences (stored via lns_browser_core in ~/.config/lns-browser/)
     property var bookmarks: []
     property var browsingHistory: []
-    property var recentSites: []
-    property bool defaultReaderMode: false
+    property bool favoritesSeeded: false
+    property bool bookmarksLoaded: false
+    property bool stateLoaded: false
+    property var avatarMap: ({})
+    property var lastVerifiedSites: ({})
+    property var recentDownloads: []
 
-    // Reader Mode caches & state (per-folder `lns-links/1` + raster image cache)
+    // Native static renderer caches (strictly keyed by lowercased 64-hex SHA-256) & bounded parallel async asset pipeline
+    property string localCacheDir: ""
+    property bool cacheDirReady: false
     property var linksCache: ({})
     property var imageCache: ({})
+    property var cssCache: ({})
+    property var fontCache: ({})
     property var activeRootList: null
+    property var activeManifest: null
     property var activeWalk: null
-    property var pendingImages: []
-    property var activeImageTask: null
-    property var activeSave: null
+    property var activeDownloads: null
+    property var prefetchPool: null
+    property var pendingDirResolves: ({})
+    property var pendingCssRender: null
+    property int peersConnectedForNavSeq: -1
+    property var activeSaves: null
     property string downloadsDir: ""
 
     // Storage backend state: "checking" | "basecamp" | "http" | "none"
@@ -49,28 +92,29 @@ Item {
     property var storageInfo: null
     property string storageApiInput: ""   // NEVER defaults to 127.0.0.1:8080 (Logos Blockchain port)
     property string storagePeersInput: "" // One per line: "peerId /ip4/…/tcp/…"
+    property bool usingDefaultStoragePeers: true
+    property int lastConnectedPeerCount: 0
+    property int lastAttemptedPeerCount: 0
     property string peerConnectStatus: ""
     property var peerConnectQueue: null
 
-    // Active storage_module async download / upload state
-    property var activeDownload: null
+    // Active storage_module async upload / navigation / retry / background-update state
     property var activeUpload: null
     property var pendingResolve: null
+    property var pendingStorageRetry: null
+    property var activeBgUpdate: null
     property int resolveSeq: 0
-    property int readerTabId: -1
-    property int readerNavSeq: 0
-    property var readerPageData: null
+    property int activeNavTabId: -1
+    property int activeNavSeq: 0
     property var readerSiteInfo: null
     property string readerSiteBase: ""
 
-    property bool settingsOpen: false
-    property bool publishOpen: false
-
+    // Publish panel state
     property string pubName: ""
     property string pubTitle: ""
     property string pubLocalPath: ""
     property string pubMode: "page"
-    property string pubHtml: "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Hello Logos</title>\n  <style>body{background:#ffffff;color:#18202c} a{color:#0055ff}</style>\n</head>\n<body>\n  <h1 style=\"color:#0055ff\">Hello from LNS + Logos Storage</h1>\n  <p>Resolved on LEZ 0.4 and verified by SHA-256.</p>\n  <p><a href=\"lns://jef\">Visit lns://jef</a> &middot; <a href=\"https://nameswallet.app/browser\">nameswallet.app/browser &rarr;</a></p>\n</body>\n</html>"
+    property string pubHtml: "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Hello Logos</title>\n  <style>body{background:#ffffff;color:#18202c;font-family:sans-serif;padding:32px} main{max-width:720px;margin:0 auto} h1{color:#0055ff} a{color:#0055ff}</style>\n</head>\n<body>\n  <main>\n    <h1>Hello from LNS + Logos Storage</h1>\n    <p>Rendered natively with LNS Static Profile v1 (zero JS) and verified by SHA-256.</p>\n    <p><a href=\"lns://jef\">Visit lns://jef</a> &middot; <a href=\"https://nameswallet.app/browser\">nameswallet.app/browser &rarr;</a></p>\n  </main>\n</body>\n</html>"
     property var lastPublished: null
     property string lastDeepLink: ""
 
@@ -83,64 +127,227 @@ Item {
     readonly property color brass: Theme.isDark ? Theme.palette.warning : Theme.palette.primary
     readonly property color alarm: Theme.palette.error
     readonly property color good: Theme.palette.success
+    readonly property string colorSchemeName: Theme.isDark ? "dark" : "light"
     function px(size) { return Math.round(size * (Theme.typography.scale || 1)) }
     readonly property string sans: "Avenir Next"
     readonly property string mono: "Menlo"
 
-    BrowserWindow {
-        id: browserWindow
-        host: root
+    readonly property bool activeTabIsHistory: activeTab !== null && activeTab.kind === "internal" && activeTab.internalPage === "history"
+    readonly property bool activeTabHasSite: activeTab !== null && activeTab.url !== "" && activeTab.kind !== "internal"
+    readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError)
+    readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && activeTab.siteInfo !== null && !activeTab.siteInfo.hasSite && activeTab.staticDoc === null
+    readonly property var activeBadge: Logic.formatBadgeState(activeTab, badgeExpanded)
+    readonly property bool activeTabVerified: activeBadge.verified
+    readonly property string activeTabMode: activeTab ? String(activeTab.mode || "") : ""
+    readonly property var historyGroups: Logic.groupHistoryByDay(Logic.filterHistoryEntries(browsingHistory, historySearchQuery), Date.now())
+    readonly property var navDropdownItems: navDropdownMode === "back"
+        ? Logic.getTabBackList(activeTab, Logic.MAX_NAV_DROPDOWN_ITEMS)
+        : (navDropdownMode === "forward" ? Logic.getTabForwardList(activeTab, Logic.MAX_NAV_DROPDOWN_ITEMS) : [])
+    readonly property var activeTabFiles: {
+        if (!activeTab || !activeTab.pageData || !activeTab.pageData.files) return []
+        return Logic.toArray(activeTab.pageData.files)
+    }
+    readonly property var activeTabDownloads: {
+        if (!activeTab) return []
+        if (activeTab.staticDoc && activeTab.staticDoc.downloads) {
+            return Logic.toArray(activeTab.staticDoc.downloads)
+        }
+        if (activeTab.pageData && activeTab.pageData.downloads) {
+            return Logic.toArray(activeTab.pageData.downloads)
+        }
+        return []
+    }
+    readonly property var activeTabVerifiedDownloads: {
+        if (!activeTab || !activeTab.staticDoc) return []
+        return Logic.filterVerifiedBarDownloads(
+            activeTabDownloads,
+            activeTab.pageData,
+            activeRootList,
+            activeManifest,
+            linksCache
+        )
     }
 
     Component.onCompleted: {
         linksCache = Logic.createSafeMap()
         imageCache = Logic.createSafeMap()
+        cssCache = Logic.createSafeMap()
+        fontCache = Logic.createSafeMap()
+        lastVerifiedSites = Logic.createSafeMap()
+        activeDownloads = Logic.createDownloadRegistry()
+        activeSaves = Logic.createSaveRegistry()
+        pendingDirResolves = Logic.createSafeMap()
+        prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
+        initDiskCache()
+        openNewTab("", false)
         initStorage()
         loadPersistedBrowserData()
     }
 
+    function initDiskCache() {
+        var resolved = String(Qt.resolvedUrl("../cache/") || "")
+        var localPath = Logic.fileUrlToLocalPath(resolved)
+        localCacheDir = localPath
+        if (!localPath) return
+        callCore("lns_browser_core", "cache_set_dir", [localPath], function(res) {
+            cacheDirReady = true
+            if (res && res.cache_dir) localCacheDir = String(res.cache_dir)
+        }, function(err) {
+            console.log("lns_browser: cache_set_dir failed:", err)
+        }, 5000)
+    }
+
+    function hasActiveDownloads() {
+        return Logic.hasActiveDownloadsInRegistry(activeDownloads)
+    }
+
+    function resetActiveNavigationState() {
+        downloadSweepTimer.stop()
+        cssWaitTimer.stop()
+        storageRetryTimer.stop()
+        bgUpdateRetryTimer.stop()
+        pendingStorageRetry = null
+        activeBgUpdate = null
+        activeDownloads = Logic.createDownloadRegistry()
+        pendingDirResolves = Logic.createSafeMap()
+        pendingCssRender = null
+        activeWalk = null
+        activeRootList = null
+        activeManifest = null
+        if (prefetchPool) {
+            Logic.resetPrefetchPool(prefetchPool)
+        } else {
+            prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
+        }
+    }
+
+    function abortAllPendingSaves() {
+        saveSweepTimer.stop()
+        var pending = Logic.listActiveSaves(activeSaves)
+        activeSaves = Logic.createSaveRegistry()
+        for (var i = 0; i < pending.length; i++) {
+            if (pending[i] && pending[i].saveId && bridgeReady) {
+                callCore("lns_browser_core", "abort_staged_download", [pending[i].saveId], function() {}, function() {}, 5000)
+            }
+        }
+    }
+
     Component.onDestruction: {
-        browserWindow.shutdownOnAppUnload()
-        if (bridgeReady) {
-            callCore("lns_browser_core", "site_close_all", [], function() {}, function() {}, 2000)
+        resetActiveNavigationState()
+        abortAllPendingSaves()
+    }
+
+    onColorSchemeNameChanged: {
+        if (activeTab && activeTab.rawHtml) {
+            rerenderTabStatic(activeTab.id, activeTab.navSeq, currentViewportWidth())
+        }
+    }
+
+    function currentViewportWidth() {
+        var w = viewportFrame ? Math.round(viewportFrame.width) : 960
+        return Math.max(320, w > 100 ? w : 960)
+    }
+
+    function flashVerifiedBadge() {
+        if (!activeTab || !activeTab.url || !activeTab.verified || activeTab.staleVersion || !activeTab.staticDoc || activeTab.loading) return
+        var key = activeTab.id + "|" + activeTab.url
+        if (badgeShownFor[key]) return
+        var m = Object.assign({}, badgeShownFor)
+        m[key] = true
+        badgeShownFor = m
+        badgeExpanded = true
+        badgeShrinkTimer.restart()
+    }
+
+    Timer {
+        id: badgeShrinkTimer
+        interval: 1000
+        repeat: false
+        onTriggered: root.badgeExpanded = false
+    }
+
+    Timer {
+        id: saveSweepTimer
+        interval: 2000
+        repeat: true
+        running: false
+        onTriggered: root.sweepExpiredSaves()
+    }
+
+    function sweepExpiredSaves() {
+        var expired = Logic.sweepExpiredSaves(root.activeSaves, Date.now(), 30000)
+        for (var i = 0; i < expired.length; i++) {
+            var sv = expired[i]
+            if (sv.saveId && root.bridgeReady) {
+                root.callCore("lns_browser_core", "abort_staged_download", [sv.saveId], function() {}, function() {}, 5000)
+            }
+            var svMsg = Logic.formatStorageFetchError(sv.cid, sv.path || sv.filename, "timed out saving file from Logos Storage")
+            root.problem = svMsg
+            root.onNativeDownloadFinished(false, sv.filename, "", false, svMsg)
+        }
+        if (!Logic.hasActiveSaves(root.activeSaves)) {
+            saveSweepTimer.stop()
+            root.loading = false
         }
     }
 
     Timer {
-        id: saveTimeoutTimer
-        interval: 30000
+        id: downloadSweepTimer
+        interval: 2000
+        repeat: true
+        running: false
+        onTriggered: root.sweepExpiredDownloads()
+    }
+
+    Timer {
+        id: cssWaitTimer
+        interval: 5000
         repeat: false
-        onTriggered: {
-            if (root.activeSave !== null) {
-                var sv = root.activeSave
-                root.activeSave = null
-                root.loading = false
-                var svMsg = Logic.formatStorageFetchError(sv.cid, sv.path || sv.filename, "timed out saving file from Logos Storage")
-                root.problem = svMsg
-                browserWindow.onCoreDownloadFinished(false, sv.filename, sv.savePath, false, svMsg)
+        onTriggered: root.flushPendingCssRender(true)
+    }
+
+    function sweepExpiredDownloads() {
+        var now = Date.now()
+        var all = Logic.listActiveDownloads(activeDownloads)
+        var expired = []
+        for (var j = 0; j < all.length; j++) {
+            var dl = all[j]
+            var dlTimeout = (dl && dl.timeoutMs) ? dl.timeoutMs : Logic.STORAGE_ASSET_TIMEOUT_MS
+            if (dl && now - (dl.startedAt || 0) >= dlTimeout) {
+                expired.push(dl)
             }
+        }
+        for (var i = 0; i < expired.length; i++) {
+            var e = expired[i]
+            Logic.removeActiveDownload(activeDownloads, e.downloadId)
+            if (e.navSeq !== root.activeNavSeq || e.tabId !== root.activeNavTabId) continue
+            if (e.purpose === "asset") {
+                failAssetDownloadWaiters(e)
+                continue
+            }
+            if (e.purpose === "asset_dir") {
+                failDirResolveWaiters(e.dirWaitKey || e.cid)
+                continue
+            }
+            root.handleStorageFetchFailure(e, "timed out waiting for Logos Storage peers")
+        }
+        if (!hasActiveDownloads()) {
+            downloadSweepTimer.stop()
         }
     }
 
     Timer {
-        id: downloadTimeoutTimer
-        interval: 25000
+        id: storageRetryTimer
+        interval: 2000
         repeat: false
-        onTriggered: {
-            if (root.activeDownload !== null) {
-                var dl = root.activeDownload
-                root.activeDownload = null
-                if (dl.navSeq !== root.readerNavSeq || dl.tabId !== root.readerTabId) return
-                if (dl.purpose === "image" || dl.purpose === "image_dir") {
-                    root.activeImageTask = null
-                    root.fetchNextQueuedImage()
-                    return
-                }
-                root.activeWalk = null
-                var errMsg = Logic.formatStorageFetchError(dl.cid, dl.requestedPath || dl.path || "/", "timed out waiting for Logos Storage peers")
-                browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", errMsg)
-            }
-        }
+        onTriggered: root.runPendingStorageRetry()
+    }
+
+    Timer {
+        id: bgUpdateRetryTimer
+        interval: 2000
+        repeat: false
+        onTriggered: root.runBackgroundUpdateAttempt()
     }
 
     Timer {
@@ -174,8 +381,7 @@ Item {
             if (intent !== "lns.browse")
                 return
             var wanted = String(params && params.url ? params.url : "")
-            if (wanted !== "") root.openInBrowserWindow(wanted)
-            else browserWindow.openAndRaise()
+            if (wanted !== "") root.openUrlInNativeTab(wanted)
             if (logos.respond) logos.respond(requestId, true, { url: wanted }, "")
         }
 
@@ -216,36 +422,55 @@ Item {
                 return
             }
 
-            if (eventName === "storageDownloadProgress" && root.activeDownload !== null) {
-                if (root.activeDownload.navSeq !== root.readerNavSeq || root.activeDownload.tabId !== root.readerTabId) {
-                    root.activeDownload = null
-                    downloadTimeoutTimer.stop()
+            if (eventName === "storageDownloadProgress") {
+                var progSid = String(payload.sessionId || "")
+                var progDl = progSid ? Logic.findActiveDownloadBySession(root.activeDownloads, progSid) : null
+                if (!progDl) return
+                if (progDl.navSeq !== root.activeNavSeq || progDl.tabId !== root.activeNavTabId) {
+                    Logic.removeActiveDownload(root.activeDownloads, progDl.downloadId)
+                    if (!root.hasActiveDownloads()) downloadSweepTimer.stop()
                     return
                 }
-                if (String(payload.sessionId || "") === root.activeDownload.cid && payload.chunk) {
+                if (payload.chunk) {
                     var chunkStr = String(payload.chunk)
+                    // Security (Round 2 Finding 16): Sniff extensionless SVG on the very first chunk
+                    // so a >64 KiB SVG disguised without a .svg extension is aborted immediately.
+                    if (progDl.purpose === "asset" && progDl.assetKind === "image" && progDl.chunks.length === 0 && !progDl.isSniffedSvg) {
+                        var headBytes = Logic.base64ToBytes(chunkStr.slice(0, 1400))
+                        if (Logic.isSvgBytes(headBytes)) {
+                            progDl.isSniffedSvg = true
+                            progDl.maxBytes = Math.min(progDl.maxBytes, 65536)
+                        }
+                    }
                     var chunkBytes = Logic.base64DecodedLength(chunkStr)
-                    root.activeDownload.receivedBytes += chunkBytes
-                    if (root.activeDownload.receivedBytes > root.activeDownload.maxBytes) {
-                        downloadTimeoutTimer.stop()
-                        var overDl = root.activeDownload
-                        root.activeDownload = null
-                        if (overDl.purpose === "image" || overDl.purpose === "image_dir") {
-                            root.activeImageTask = null
-                            root.fetchNextQueuedImage()
+                    progDl.receivedBytes += chunkBytes
+                    if (progDl.receivedBytes > progDl.maxBytes) {
+                        Logic.removeActiveDownload(root.activeDownloads, progDl.downloadId)
+                        if (!root.hasActiveDownloads()) downloadSweepTimer.stop()
+                        if (progDl.purpose === "asset") {
+                            root.failAssetDownloadWaiters(progDl)
+                            return
+                        }
+                        if (progDl.purpose === "asset_dir") {
+                            root.failDirResolveWaiters(progDl.dirWaitKey || progDl.cid)
+                            return
+                        }
+                        var limitErr = "Download exceeds limit of " + progDl.maxBytes + " bytes"
+                        if (progDl.bgUpdate) {
+                            root.handleBackgroundUpdateFailure(progDl, limitErr, true)
                             return
                         }
                         root.activeWalk = null
-                        browserWindow.attachTabStorageError(
-                            overDl.tabId,
-                            overDl.navSeq,
-                            overDl.cid,
-                            overDl.requestedPath || overDl.path || "/",
-                            "Download exceeds limit of " + overDl.maxBytes + " bytes"
+                        root.dispatchStorageError(
+                            progDl.tabId,
+                            progDl.navSeq,
+                            progDl.cid,
+                            progDl.requestedPath || progDl.path || "/",
+                            limitErr
                         )
                         return
                     }
-                    root.activeDownload.chunks.push(chunkStr)
+                    progDl.chunks.push(chunkStr)
                 }
                 return
             }
@@ -253,70 +478,66 @@ Item {
             if (eventName === "storageDownloadDone") {
                 var sid = String(payload.sessionId || "")
 
-                // 1. User binary download save (through core -> ~/Downloads)
-                if (root.activeSave !== null && sid === root.activeSave.cid) {
-                    saveTimeoutTimer.stop()
-                    var sv = root.activeSave
-                    root.activeSave = null
+                // 1. User binary download save (staged in private cache, moved to ~/Downloads ONLY after SHA-256 match)
+                var sv = sid ? Logic.takeMatchingActiveSave(root.activeSaves, sid) : null
+                if (sv !== null) {
+                    if (!Logic.hasActiveSaves(root.activeSaves)) saveSweepTimer.stop()
                     if (payload.success) {
-                        if (sv.sha256 && sv.sha256.length === 64) {
-                            root.callCore("lns_browser_core", "verify_saved_file", [sv.savePath, sv.sha256], function() {
+                        if (Logic.isValidSha256(sv.sha256) && sv.saveId) {
+                            root.callCore("lns_browser_core", "finalize_staged_download", [sv.saveId, sv.sha256], function(fin) {
                                 root.loading = false
-                                var okMsg = "Saved and verified " + sv.filename + " to " + sv.savePath
+                                var finalPath = (fin && fin.path) ? String(fin.path) : sv.savePath
+                                var finalName = Logic.sanitizeFilenameDisplay((fin && fin.filename) ? String(fin.filename) : sv.filename)
+                                var okMsg = "Saved and verified " + finalName + " to " + finalPath
                                 root.notice = okMsg
-                                browserWindow.onCoreDownloadFinished(true, sv.filename, sv.savePath, true, okMsg)
+                                root.onNativeDownloadFinished(true, finalName, finalPath, true, okMsg)
                             }, function(verErr) {
                                 root.loading = false
                                 root.problem = verErr
-                                browserWindow.onCoreDownloadFinished(false, sv.filename, sv.savePath, false, verErr)
+                                root.onNativeDownloadFinished(false, sv.filename, "", false, verErr)
                             }, 30000)
                         } else {
+                            if (sv.saveId) {
+                                root.callCore("lns_browser_core", "abort_staged_download", [sv.saveId], function() {}, function() {}, 5000)
+                            }
                             root.loading = false
-                            var unpinnedMsg = "Saved " + sv.filename + " to " + sv.savePath + " (unpinned CID — no SHA-256 in list)"
-                            root.notice = unpinnedMsg
-                            browserWindow.onCoreDownloadFinished(true, sv.filename, sv.savePath, false, unpinnedMsg)
+                            var unpinnedErr = "Unverified file skipped: download is missing a pinned SHA-256 hash."
+                            root.problem = unpinnedErr
+                            root.onNativeDownloadFinished(false, sv.filename, "", false, unpinnedErr)
                         }
                     } else {
+                        if (sv.saveId) {
+                            root.callCore("lns_browser_core", "abort_staged_download", [sv.saveId], function() {}, function() {}, 5000)
+                        }
                         root.loading = false
                         var svErr = Logic.formatStorageFetchError(sv.cid, sv.path || sv.filename, payload.error || "download failed")
                         root.problem = svErr
-                        browserWindow.onCoreDownloadFinished(false, sv.filename, sv.savePath, false, svErr)
+                        root.onNativeDownloadFinished(false, sv.filename, "", false, svErr)
                     }
                     return
                 }
 
-                // 2. Reader Mode chunked download
-                if (root.activeDownload !== null && sid === root.activeDownload.cid) {
-                    downloadTimeoutTimer.stop()
-                    var dl = root.activeDownload
-                    root.activeDownload = null
-                    if (dl.navSeq !== root.readerNavSeq || dl.tabId !== root.readerTabId)
+                // 2. Native static renderer chunked download (unique-ID registry; supports concurrent CIDs)
+                var doneDl = sid ? Logic.findActiveDownloadBySession(root.activeDownloads, sid) : null
+                if (doneDl) {
+                    Logic.removeActiveDownload(root.activeDownloads, doneDl.downloadId)
+                    if (!root.hasActiveDownloads()) downloadSweepTimer.stop()
+                    if (doneDl.navSeq !== root.activeNavSeq || doneDl.tabId !== root.activeNavTabId)
                         return
                     if (!payload.success) {
-                        if (dl.purpose === "image" || dl.purpose === "image_dir") {
-                            root.activeImageTask = null
-                            root.fetchNextQueuedImage()
+                        if (doneDl.purpose === "asset") {
+                            root.failAssetDownloadWaiters(doneDl)
                             return
                         }
-                        root.activeWalk = null
-                        var failMsg = Logic.formatStorageFetchError(dl.cid, dl.requestedPath || dl.path || "/", payload.error || "not found on network")
-                        browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", failMsg)
+                        if (doneDl.purpose === "asset_dir") {
+                            root.failDirResolveWaiters(doneDl.dirWaitKey || doneDl.cid)
+                            return
+                        }
+                        root.handleStorageFetchFailure(doneDl, payload.error || "not found on network")
                         return
                     }
-                    root.finishBasecampDownload(dl)
+                    root.finishBasecampDownload(doneDl)
                     return
-                }
-
-                // 3. Loopback HTTP server `downloadToUrl` completion -> wake Rust core directly (zero bytes through QML!)
-                if (sid !== "" && browserWindow.hasAnyLoopbackSite()) {
-                    root.callCore(
-                        "lns_browser_core",
-                        "site_blob_ready",
-                        [sid, "", payload.success ? "true" : "false", String(payload.error || "")],
-                        function() {},
-                        function() {},
-                        5000
-                    )
                 }
                 return
             }
@@ -381,96 +602,778 @@ Item {
         notice = "Copied to clipboard."
     }
 
-    function openInBrowserWindow(rawUrl) {
-        var clean = String(rawUrl || "").trim()
-        if (!clean) {
-            browserWindow.openAndRaise()
+    // ── In-Tab Browser Tab Management & Navigation ───────────────────────
+    function replaceTabAt(idx, updated) {
+        if (idx < 0 || idx >= tabs.length) return
+        var copy = tabs.slice()
+        copy[idx] = updated
+        tabs = copy
+    }
+
+    function findTabIndexById(tabId) {
+        for (var i = 0; i < tabs.length; i++) {
+            if (tabs[i] && tabs[i].id === tabId) return i
+        }
+        return -1
+    }
+
+    function patchTabById(tabId, patch) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return null
+        var merged = Object.assign({}, tabs[idx], patch)
+        replaceTabAt(idx, merged)
+        if (idx === activeTabIndex && patch.url !== undefined) {
+            urlInput = merged.url
+        }
+        return merged
+    }
+
+    function closeAllPopups() {
+        menuOpen = false
+        navDropdownMode = ""
+        tileMenuTarget = null
+    }
+
+    function avatarUrlFor(nameOrUrl) {
+        return Logic.getAvatarUrlForName(root.avatarMap, nameOrUrl)
+    }
+
+    function openNavDropdown(mode) {
+        menuOpen = false
+        tileMenuTarget = null
+        if (navDropdownMode === mode) {
+            navDropdownMode = ""
             return
         }
-        var parsed = Logic.parseUrl(clean)
+        var items = mode === "back"
+            ? Logic.getTabBackList(activeTab, Logic.MAX_NAV_DROPDOWN_ITEMS)
+            : Logic.getTabForwardList(activeTab, Logic.MAX_NAV_DROPDOWN_ITEMS)
+        if (items.length > 0) {
+            navDropdownMode = mode
+        }
+    }
+
+    function openNewTab(initialUrl, focusAddress) {
+        closeAllPopups()
+        historyClearConfirm = false
+        var tab = Logic.createTab(nextTabId++, {})
+        var copy = tabs.slice()
+        copy.push(tab)
+        tabs = copy
+        activeTabIndex = copy.length - 1
+        urlInput = initialUrl ? String(initialUrl) : ""
+        pendingExternalUrl = ""
+        problem = ""
+        notice = ""
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+        if (initialUrl && String(initialUrl).trim() !== "") {
+            navigateInActiveTab(String(initialUrl), true)
+        } else if (focusAddress !== false) {
+            Qt.callLater(function() {
+                urlEdit.forceActiveFocus()
+                urlEdit.selectAll()
+            })
+        }
+        return tab.id
+    }
+
+    function openUrlInNativeTab(rawUrl) {
+        var clean = String(rawUrl || "").trim()
+        if (!clean) return
+        if (activeTab === null) {
+            openNewTab(clean, false)
+            return
+        }
+        navigateInActiveTab(clean, true)
+    }
+
+    function selectTab(idx) {
+        if (idx < 0 || idx >= tabs.length) return
+        closeAllPopups()
+        historyClearConfirm = false
+        activeTabIndex = idx
+        var t = tabs[idx]
+        urlInput = (t && t.kind !== "internal") ? t.url : ""
+        pendingExternalUrl = ""
+        pendingDownload = null
+        problem = ""
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+    }
+
+    function closeTabAt(idx) {
+        closeAllPopups()
+        var res = Logic.closeTabState(tabs, activeTabIndex, idx)
+        tabs = res.tabs
+        activeTabIndex = res.activeIndex
+        if (res.shouldCloseWindow) {
+            openNewTab("", false)
+            return
+        }
+        urlInput = (activeTab && activeTab.kind !== "internal") ? activeTab.url : ""
+        pendingDownload = null
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+    }
+
+    function showHomeInActiveTab(recordHistory) {
+        closeAllPopups()
+        historyClearConfirm = false
+        if (!activeTab) {
+            openNewTab("", true)
+            return
+        }
+        if (activeTab.loading || activeBgUpdate !== null || pendingStorageRetry !== null) {
+            resolveRetryTimer.stop()
+            pendingResolve = null
+            resetActiveNavigationState()
+        }
+        var t = activeTab
+        var shouldPush = recordHistory === undefined ? true : recordHistory
+        var histState = { history: t.history, historyIdx: t.historyIdx, historyMeta: t.historyMeta }
+        if (shouldPush && t.history.length > 0 && t.history[t.historyIdx] !== Logic.INTERNAL_HOME_URL) {
+            histState = Logic.pushTabHistory(t, Logic.INTERNAL_HOME_URL, "Favorites", "")
+        }
+        patchTabById(t.id, {
+            url: "",
+            siteBase: "",
+            host: "",
+            kind: "",
+            internalPage: "",
+            path: "/",
+            title: "",
+            loading: false,
+            loadProgress: 0,
+            verified: false,
+            onChainVerified: false,
+            staleVersion: null,
+            skippedUnverifiedCount: 0,
+            staticDoc: null,
+            pageData: null,
+            siteInfo: null,
+            notFoundState: null,
+            storageError: null,
+            rawHtml: "",
+            stylesheetsMap: null,
+            history: histState.history,
+            historyIdx: histState.historyIdx,
+            historyMeta: histState.historyMeta,
+        })
+        urlInput = ""
+        pendingDownload = null
+        filesDrawerOpen = false
+        verifiedDrawerOpen = false
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+    }
+
+    function goHome() {
+        showHomeInActiveTab(true)
+    }
+
+    function showHistoryPageInActiveTab(recordHistory) {
+        closeAllPopups()
+        historyClearConfirm = false
+        settingsOpen = false
+        publishOpen = false
+        downloadsDrawerOpen = false
+        if (!activeTab) {
+            openNewTab("", false)
+        }
+        var t = activeTab
+        if (t.loading || activeBgUpdate !== null || pendingStorageRetry !== null) {
+            resolveRetryTimer.stop()
+            pendingResolve = null
+            resetActiveNavigationState()
+        }
+        var shouldPush = recordHistory === undefined ? true : recordHistory
+        var histState = { history: t.history, historyIdx: t.historyIdx, historyMeta: t.historyMeta }
+        if (shouldPush) {
+            var baseTab = t
+            if (t.history.length === 0 && t.url === "" && !t.internalPage) {
+                var seededHome = Logic.pushTabHistory(t, Logic.INTERNAL_HOME_URL, "Favorites", "")
+                baseTab = Object.assign({}, t, seededHome)
+            }
+            histState = Logic.pushTabHistory(baseTab, Logic.INTERNAL_HISTORY_URL, "History", "")
+        }
+        patchTabById(t.id, {
+            url: "",
+            siteBase: "",
+            host: "",
+            kind: "internal",
+            internalPage: "history",
+            path: "/",
+            title: "History",
+            loading: false,
+            loadProgress: 0,
+            verified: false,
+            onChainVerified: false,
+            staleVersion: null,
+            skippedUnverifiedCount: 0,
+            staticDoc: null,
+            pageData: null,
+            siteInfo: null,
+            notFoundState: null,
+            storageError: null,
+            rawHtml: "",
+            stylesheetsMap: null,
+            history: histState.history,
+            historyIdx: histState.historyIdx,
+            historyMeta: histState.historyMeta,
+        })
+        urlInput = ""
+        pendingDownload = null
+        filesDrawerOpen = false
+        verifiedDrawerOpen = false
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+    }
+
+    function openHistoryPage() {
+        showHistoryPageInActiveTab(true)
+    }
+
+    function navigateInActiveTab(rawUrl, recordHistory) {
+        closeAllPopups()
+        historyClearConfirm = false
+        if (activeTab === null) {
+            openNewTab(rawUrl, false)
+            return
+        }
+        var shouldPush = recordHistory === undefined ? true : recordHistory
+        var parsed = Logic.parseUrl(rawUrl)
         if (!parsed.ok) {
             problem = parsed.error
             return
         }
+        var t = activeTab
+        var nextSeq = t.navSeq + 1
+        var initialTitle = parsed.kind === "lns" ? parsed.name : Logic.shortHash(parsed.cid, 10, 6)
+        var initialName = parsed.kind === "lns" ? parsed.name : ""
+        var histState = shouldPush
+            ? Logic.pushTabHistory(t, parsed.canonical, initialTitle, initialName)
+            : { history: t.history, historyIdx: t.historyIdx, historyMeta: t.historyMeta }
+
         problem = ""
-        startUrlInput = parsed.canonical
-        browserWindow.openUrlFromExternal(parsed.canonical)
+        notice = ""
+        pendingExternalUrl = ""
+        pendingDownload = null
+        settingsOpen = false
+        publishOpen = false
+        downloadsDrawerOpen = false
+        badgeExpanded = false
+        badgeShrinkTimer.stop()
+        urlInput = parsed.canonical
+
+        var updated = Logic.beginTabNavigationState(t, parsed, nextSeq, histState)
+        replaceTabAt(activeTabIndex, updated)
+        loadNativeStaticNavigation(updated.id, nextSeq, parsed)
     }
 
-    // ── Core Persistence (Bookmarks, History, Window Geometry) ───────────
+    function jumpToTabHistoryIndex(targetIdx) {
+        closeAllPopups()
+        if (!activeTab) return
+        var hist = Logic.toArray(activeTab.history)
+        if (targetIdx < 0 || targetIdx >= hist.length || targetIdx === activeTab.historyIdx) return
+        var target = hist[targetIdx]
+        patchTabById(activeTab.id, { historyIdx: targetIdx })
+        if (target === Logic.INTERNAL_HISTORY_URL) {
+            showHistoryPageInActiveTab(false)
+            return
+        }
+        if (target === Logic.INTERNAL_HOME_URL) {
+            showHomeInActiveTab(false)
+            return
+        }
+        navigateInActiveTab(target, false)
+    }
+
+    function goBack() {
+        if (!Logic.canTabGoBack(activeTab)) return
+        jumpToTabHistoryIndex(activeTab.historyIdx - 1)
+    }
+
+    function goForward() {
+        if (!Logic.canTabGoForward(activeTab)) return
+        jumpToTabHistoryIndex(activeTab.historyIdx + 1)
+    }
+
+    function reloadOrStop() {
+        if (!activeTab) return
+        if (activeTab.loading) {
+            resolveRetryTimer.stop()
+            pendingResolve = null
+            resetActiveNavigationState()
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+            replaceTabAt(activeTabIndex, Logic.stopTabLoadingState(activeTab))
+            return
+        }
+        if (activeTab.url !== "") {
+            navigateInActiveTab(activeTab.url, false)
+        }
+    }
+
+    function setZoom(pct) {
+        if (!activeTab) return
+        var clamped = Logic.clampZoomPercent(pct)
+        patchTabById(activeTab.id, { zoomPercent: clamped })
+    }
+
+    function runFind() {
+        var q = findQuery.trim()
+        if (!q || !activeTab || !activeTab.staticDoc) {
+            findStatus = ""
+            return
+        }
+        var count = Logic.countStaticTreeMatches(activeTab.staticDoc, q)
+        findStatus = count + (count === 1 ? " match" : " matches")
+    }
+
+    function toggleCurrentBookmark() {
+        if (!activeTab || !activeTab.url) return
+        toggleBookmarkEntry({
+            url: activeTab.url,
+            title: activeTab.title || activeTab.host || activeTab.url,
+            name: activeTab.host || ""
+        })
+    }
+
+    function handleStaticLinkActivated(rawHref) {
+        var s = String(rawHref || "").trim()
+        if (!s) return
+        if (Logic.isExternalHttpsUrl(s)) {
+            pendingExternalUrl = s
+            return
+        }
+        var dls = activeTabDownloads
+        for (var i = 0; i < dls.length; i++) {
+            if (dls[i] && dls[i].href === s && (dls[i].cid || dls[i].path)) {
+                requestNativeDownload(dls[i])
+                return
+            }
+        }
+        navigateInActiveTab(s, true)
+    }
+
+    // Security (Finding 13): Downloads always show a one-click confirmation banner displaying
+    // the real validated filename, CID, and pinned SHA-256 before writing to ~/Downloads.
+    function requestNativeDownload(item) {
+        if (!item) return
+        var cid = String(item.cid || "")
+        var relPath = String(item.path || "")
+        var pinnedSha = String(item.sha256 || Logic.findPinnedSha256(cid, relPath, activeTab ? activeTab.pageData : null) || "")
+
+        if (!cid && relPath && activeRootList) {
+            var resolved = Logic.resolveLinksSync(activeRootList, relPath, function(dirCid, dirSha) {
+                var hit = Logic.getCachedLinksEntry(linksCache, dirCid, dirSha || "")
+                return hit.hit ? { ok: true, list: hit.list, sha256: hit.sha256 } : { ok: false, error: "folder not cached" }
+            }, linksCache)
+            if (resolved.ok && resolved.foldersVerified && resolved.entry) {
+                cid = resolved.entry.cid
+                pinnedSha = resolved.entry.sha256 || pinnedSha
+            }
+        } else if (!cid && relPath && activeManifest && activeManifest.files) {
+            var mEnt = activeManifest.files[relPath]
+            if (mEnt && mEnt.cid) {
+                cid = mEnt.cid
+                pinnedSha = mEnt.sha256 || pinnedSha
+            }
+        }
+
+        var prep = Logic.prepareDownloadConfirmation(item, downloadsDir, cid, pinnedSha)
+        if (!prep.ok) {
+            problem = prep.error
+            return
+        }
+        problem = ""
+        pendingDownload = prep
+    }
+
+    function confirmPendingDownload() {
+        var req = pendingDownload
+        if (!req) return
+        pendingDownload = null
+        downloadBanner = {
+            cid: req.cid,
+            relPath: req.relPath,
+            filename: req.filename,
+            pinnedSha256: req.sha256,
+            path: req.path,
+            status: "Downloading...",
+            message: "Fetching & verifying " + req.filename + " through LNS Browser Core...",
+            active: true,
+            verified: false,
+            failed: false,
+        }
+        startCoreDownload(req.cid, req.sha256, req.relPath, req.filename, function(info) {
+            if (info && info.done) {
+                onNativeDownloadFinished(true, info.filename || req.filename, info.path || req.path, !!info.verified, "Saved & verified " + (info.filename || req.filename) + " to " + (info.path || "~/Downloads"))
+            } else if (info) {
+                downloadBanner = Object.assign({}, downloadBanner, {
+                    path: info.path || req.path,
+                    message: "Saving " + (info.filename || req.filename) + " to " + (info.path || "~/Downloads") + "...",
+                })
+            }
+        }, function(errMsg) {
+            onNativeDownloadFinished(false, req.filename, "", false, String(errMsg || "Download failed"))
+        })
+    }
+
+    function onNativeDownloadFinished(ok, filename, path, verified, message) {
+        var finalName = Logic.sanitizeFilenameDisplay(filename || (downloadBanner ? downloadBanner.filename : "") || "download")
+        var finalStatus = ok ? (verified ? "Saved & verified ✓" : "Failed") : "Failed"
+        var finalMessage = message || (ok ? ("Saved " + finalName) : "Download failed")
+        var rec = [{
+            filename: finalName,
+            path: path || (downloadBanner ? downloadBanner.path : ""),
+            status: finalStatus,
+            verified: !!verified,
+            failed: !ok || !verified,
+            timeLabel: Logic.formatHistoryTime(Math.floor(Date.now() / 1000)),
+        }].concat(recentDownloads).slice(0, 20)
+        recentDownloads = rec
+        if (!downloadBanner) return
+        downloadBanner = Object.assign({}, downloadBanner, {
+            filename: finalName,
+            path: path || downloadBanner.path,
+            status: finalStatus,
+            message: finalMessage,
+            active: false,
+            verified: !!verified,
+            failed: !ok || !verified,
+        })
+    }
+
+    // ── Dispatch Helpers (Native Static Profile Tab) ─────────────────────
+    function dispatchStorageError(tabId, navSeq, cid, path, message) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
+        if (Logic.isTransientBusyNotice(notice)) notice = ""
+        if (idx === activeTabIndex) {
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+        }
+        replaceTabAt(idx, Logic.errorTabState(tabs[idx], cid, path, message))
+    }
+
+    function dispatchNotFound(tabId, navSeq, requestedPath, siteBase, singlePage) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
+        if (Logic.isTransientBusyNotice(notice)) notice = ""
+        if (idx === activeTabIndex) {
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+        }
+        replaceTabAt(idx, Logic.notFoundTabState(tabs[idx], requestedPath, siteBase, singlePage))
+    }
+
+    function dispatchNoSite(tabId, navSeq, siteInfoObj) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
+        if (Logic.isTransientBusyNotice(notice)) notice = ""
+        if (idx === activeTabIndex) {
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+        }
+        replaceTabAt(idx, Logic.noSiteTabState(tabs[idx], siteInfoObj))
+    }
+
+    function noteSkippedUnverifiedAsset(tabId, navSeq) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        patchTabById(tabId, { skippedUnverifiedCount: (t.skippedUnverifiedCount || 0) + 1 })
+    }
+
+    function attachNativeStaticPage(tabId, navSeq, docObj, meta, siteInfoObj) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (t.navSeq !== navSeq) return
+        var isStale = !!(meta && meta.staleVersion)
+        var patchedDoc = Logic.patchStaticDocAssets(docObj, t.imageDataMap, t.fontUrlMap)
+        var inlineSvgWork = Logic.countStaticTreeSvgWork(patchedDoc ? patchedDoc.root : null)
+        var nextBudget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
+        if (nextBudget.svgOps < inlineSvgWork.ops) nextBudget.svgOps = inlineSvgWork.ops
+        if (nextBudget.svgPathBytes < inlineSvgWork.pathBytes) nextBudget.svgPathBytes = inlineSvgWork.pathBytes
+        var verified = !isStale && !!(meta && meta.verified)
+        var onChainVerified = !isStale && !!(meta && meta.onChainVerified && meta.mode === "onchain-page")
+        var skippedCount = Math.max(
+            t.skippedUnverifiedCount || 0,
+            Number((patchedDoc && patchedDoc.skipped_unverified) || (meta && meta.skippedUnverified) || 0)
+        )
+        var pageTitle = (patchedDoc && patchedDoc.title) ? patchedDoc.title : ((meta && meta.title) ? meta.title : (t.host || t.url))
+        var pd = {
+            mode: (meta && meta.mode) ? meta.mode : (t.mode || "single"),
+            cid: (meta && meta.cid) ? meta.cid : "",
+            root_cid: (meta && (meta.root_cid || meta.cid)) ? (meta.root_cid || meta.cid) : (t.rootCid || ""),
+            sha256: (meta && meta.sha256) ? meta.sha256 : "",
+            root_sha256: (meta && (meta.root_sha256 || meta.sha256)) ? (meta.root_sha256 || meta.sha256) : (t.rootSha256 || ""),
+            verified: verified,
+            files: Logic.toArray(meta && meta.files),
+            downloads: Logic.toArray(patchedDoc && patchedDoc.downloads),
+        }
+        var updatedMeta = Logic.updateTabHistoryMeta(t, pageTitle, t.kind === "lns" ? t.host : "")
+        var updated = patchTabById(tabId, {
+            loading: false,
+            loadProgress: 100,
+            staticDoc: patchedDoc,
+            pageData: pd,
+            siteInfo: siteInfoObj || t.siteInfo,
+            title: pageTitle,
+            mode: pd.mode,
+            rootCid: pd.root_cid,
+            rootSha256: pd.root_sha256,
+            verified: verified,
+            onChainVerified: onChainVerified,
+            staleVersion: isStale ? meta.staleVersion : null,
+            skippedUnverifiedCount: skippedCount,
+            rawHtml: (meta && meta.rawHtml !== undefined) ? meta.rawHtml : t.rawHtml,
+            stylesheetsMap: (meta && meta.stylesheetsMap) ? meta.stylesheetsMap : t.stylesheetsMap,
+            assetBudget: nextBudget,
+            historyMeta: updatedMeta,
+            notFoundState: null,
+            storageError: null,
+        })
+        if (Logic.isTransientBusyNotice(notice)) {
+            notice = ""
+        }
+        if (idx === activeTabIndex && verified && !isStale) {
+            flashVerifiedBadge()
+        } else if (idx === activeTabIndex && isStale) {
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+        }
+        if (!isStale && verified && t.kind === "lns" && pd.mode !== "onchain-page" && pd.root_cid && Logic.isValidSha256(pd.root_sha256)) {
+            var siteRec = Logic.normalizeVerifiedSiteRecord({
+                name: t.host,
+                root_cid: pd.root_cid,
+                root_sha256: pd.root_sha256,
+                mode: pd.mode,
+                site_type: (siteInfoObj && siteInfoObj.siteType) ? siteInfoObj.siteType : pd.mode,
+                verified_at: Math.floor(Date.now() / 1000)
+            })
+            if (siteRec) {
+                lastVerifiedSites = Logic.recordLastVerifiedSite(lastVerifiedSites, siteRec)
+                if (bridgeReady) {
+                    callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ record_verified_site: siteRec })], function() {}, function() {}, 5000)
+                }
+            }
+        }
+        if (t.url) {
+            recordVisitedPage({
+                url: t.url,
+                title: pageTitle || t.host || t.url,
+                name: t.host || "",
+                visited_at: Math.floor(Date.now() / 1000)
+            })
+        }
+        if (updated) {
+            queueStaticAssetsForTab(tabId, navSeq, patchedDoc)
+        }
+    }
+
+    // ── Core Persistence (Favorites, History, Avatars) ───────────────────
     function loadPersistedBrowserData() {
+        if (!bridgeReady) {
+            var previewSeed = Logic.seedDefaultFavorites(bookmarks, false)
+            bookmarks = previewSeed.bookmarks
+            favoritesSeeded = true
+            bookmarksLoaded = true
+            stateLoaded = true
+            return
+        }
         callCore("lns_browser_core", "bookmarks_get", [], function(list) {
             bookmarks = Logic.toArray(list)
-        }, function() {}, 5000)
-        callCore("lns_browser_core", "history_get", [], function(list) {
-            var arr = Logic.toArray(list)
-            browsingHistory = arr
-            recentSites = Logic.extractRecentSites(arr, 8)
+            bookmarksLoaded = true
+            maybeSeedDefaultFavorites()
         }, function() {}, 5000)
         callCore("lns_browser_core", "browser_state_get", [], function(st) {
-            if (st && typeof st.reader_mode === "boolean") {
-                defaultReaderMode = st.reader_mode
+            favoritesSeeded = !!(st && st.favorites_seeded)
+            if (st && st.avatar_urls && typeof st.avatar_urls === "object") {
+                var cleanMap = Logic.createSafeMap()
+                var keys = Object.keys(st.avatar_urls)
+                for (var i = 0; i < keys.length; i++) {
+                    var k = keys[i]
+                    var u = st.avatar_urls[k]
+                    if (typeof u === "string" && u.indexOf("file://") === 0) {
+                        Logic.safeMapSet(cleanMap, k, u)
+                    }
+                }
+                avatarMap = cleanMap
             }
-            browserWindow.applySavedGeometry(st && st.window ? st.window : null)
-        }, function() {
-            browserWindow.applySavedGeometry(null)
-        }, 5000)
+            if (st && st.last_verified_sites && typeof st.last_verified_sites === "object") {
+                var vMap = Logic.createSafeMap()
+                var vKeys = Object.keys(st.last_verified_sites)
+                for (var vi = 0; vi < vKeys.length; vi++) {
+                    var vRec = Logic.normalizeVerifiedSiteRecord(st.last_verified_sites[vKeys[vi]])
+                    if (vRec) Logic.safeMapSet(vMap, vRec.name, vRec)
+                }
+                lastVerifiedSites = vMap
+            }
+            stateLoaded = true
+            maybeSeedDefaultFavorites()
+        }, function() {}, 5000)
+        callCore("lns_browser_core", "history_get", [], function(list) {
+            browsingHistory = Logic.toArray(list)
+        }, function() {}, 5000)
     }
 
-    function saveBrowserState(patch) {
-        callCore("lns_browser_core", "browser_state_set", [JSON.stringify(patch || {})], function() {}, function() {}, 5000)
+    function maybeSeedDefaultFavorites() {
+        if (!bookmarksLoaded || !stateLoaded) return
+        var res = Logic.seedDefaultFavorites(bookmarks, favoritesSeeded)
+        if (res.seeded) {
+            bookmarks = res.bookmarks
+            callCore("lns_browser_core", "bookmarks_set", [JSON.stringify(bookmarks)], function(saved) {
+                if (saved) bookmarks = Logic.toArray(saved)
+            }, function() {}, 5000)
+        }
+        if (res.shouldMarkSeeded) {
+            favoritesSeeded = true
+            callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ favorites_seeded: true })], function() {}, function() {}, 5000)
+        }
     }
 
-    function toggleBookmarkEntry(entry) {
-        var res = Logic.toggleBookmark(bookmarks, entry)
-        bookmarks = res.bookmarks
+    function cacheRecordAvatarIfPresent(lnsName, info) {
+        var cleanName = Logic.normalizeName(lnsName)
+        if (!cleanName || !Logic.isValidName(cleanName)) return
+        if (info && info.avatar && Logic.isCandidateAvatarDataUrl(info.avatar)) {
+            if (!bridgeReady) return
+            callCore("lns_browser_core", "cache_avatar_data_url", [cleanName, info.avatar], function(res) {
+                if (res && typeof res.file_url === "string" && res.file_url.indexOf("file://") === 0) {
+                    var next = Object.assign(Logic.createSafeMap(), root.avatarMap || {})
+                    Logic.safeMapSet(next, cleanName, res.file_url)
+                    root.avatarMap = next
+                }
+            }, function() {
+                // Invalid/oversize/oversized-dimension avatar falls back silently to letter tile.
+            }, 8000)
+        } else if (Logic.safeMapGet(root.avatarMap, cleanName)) {
+            var trimmed = Object.assign(Logic.createSafeMap(), root.avatarMap || {})
+            delete trimmed[cleanName]
+            root.avatarMap = trimmed
+            if (bridgeReady) {
+                callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ clear_avatar_name: cleanName })], function() {}, function() {}, 5000)
+            }
+        }
+    }
+
+    function persistBookmarks(nextList) {
+        bookmarks = nextList
+        if (!bridgeReady) return
         callCore("lns_browser_core", "bookmarks_set", [JSON.stringify(bookmarks)], function(saved) {
             if (saved) bookmarks = Logic.toArray(saved)
         }, function() {}, 5000)
     }
 
+    function toggleBookmarkEntry(entry) {
+        var res = Logic.toggleBookmark(bookmarks, entry)
+        persistBookmarks(res.bookmarks)
+    }
+
+    function openAddFavoriteDialog() {
+        closeAllPopups()
+        addFavoriteUrlInput = activeTabHasSite ? activeTab.url : ""
+        addFavoriteTitleInput = activeTabHasSite ? (activeTab.title || activeTab.host || "") : ""
+        addFavoriteError = ""
+        addFavoriteOpen = true
+        Qt.callLater(function() {
+            addFavUrlField.forceActiveFocus()
+            addFavUrlField.selectAll()
+        })
+    }
+
+    function submitAddFavorite() {
+        var res = Logic.addOrUpdateBookmark(bookmarks, {
+            url: addFavoriteUrlInput,
+            title: addFavoriteTitleInput
+        })
+        if (!res.ok) {
+            addFavoriteError = res.error || "Enter a valid LNS address."
+            return
+        }
+        addFavoriteError = ""
+        addFavoriteOpen = false
+        persistBookmarks(res.bookmarks)
+    }
+
+    function openRenameFavoriteDialog(fav) {
+        closeAllPopups()
+        if (!fav || !fav.url) return
+        renameFavoriteTarget = fav
+        renameFavoriteInput = fav.title || fav.url
+        Qt.callLater(function() {
+            renameFavField.forceActiveFocus()
+            renameFavField.selectAll()
+        })
+    }
+
+    function submitRenameFavorite() {
+        if (!renameFavoriteTarget || !renameFavoriteTarget.url) return
+        var clean = String(renameFavoriteInput || "").trim()
+        if (!clean) return
+        var next = Logic.renameBookmark(bookmarks, renameFavoriteTarget.url, clean)
+        renameFavoriteTarget = null
+        persistBookmarks(next)
+    }
+
     function removeBookmarkUrl(url) {
-        toggleBookmarkEntry({ url: url })
+        closeAllPopups()
+        persistBookmarks(Logic.removeBookmark(bookmarks, url))
     }
 
     function recordVisitedPage(entry) {
-        browsingHistory = Logic.recordHistoryEntry(browsingHistory, entry, 200)
-        recentSites = Logic.extractRecentSites(browsingHistory, 8)
-        callCore("lns_browser_core", "history_add", [JSON.stringify(entry)], function(saved) {
-            if (saved) {
-                var arr = Logic.toArray(saved)
-                browsingHistory = arr
-                recentSites = Logic.extractRecentSites(arr, 8)
-            }
+        var stamped = Object.assign({}, entry, {
+            visited_at: Number((entry && (entry.visited_at || entry.visitedAt)) || Math.floor(Date.now() / 1000))
+        })
+        browsingHistory = Logic.recordHistoryEntry(browsingHistory, stamped, 200)
+        callCore("lns_browser_core", "history_add", [JSON.stringify(stamped)], function(saved) {
+            if (saved) browsingHistory = Logic.toArray(saved)
+        }, function() {}, 5000)
+    }
+
+    function removeHistoryEntry(url) {
+        browsingHistory = Logic.removeHistoryEntry(browsingHistory, url)
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "history_remove", [String(url || "")], function(saved) {
+            if (saved) browsingHistory = Logic.toArray(saved)
         }, function() {}, 5000)
     }
 
     function clearBrowsingHistory() {
         browsingHistory = []
-        recentSites = []
+        historyClearConfirm = false
         callCore("lns_browser_core", "history_clear", [], function() {}, function() {}, 5000)
     }
 
-    function closeLoopbackSite(token) {
-        if (!token) return
-        callCore("lns_browser_core", "site_close", [String(token)], function() {}, function() {}, 4000)
-    }
-
-    function startCoreDownload(token, cid, relPath, filename, pinnedSha256, onStarted, onError) {
-        callCore("lns_browser_core", "site_download_file", [String(token || ""), String(cid || ""), String(relPath || ""), String(filename || "")], function(info) {
+    function startCoreDownload(cid, pinnedSha256, relPath, filename, onStarted, onError) {
+        if (!Logic.isValidSha256(pinnedSha256)) {
+            if (onError) onError("Unverified file skipped: download requires a pinned 64-hex SHA-256 hash.")
+            return
+        }
+        callCore("lns_browser_core", "download_verified_file", [String(cid || ""), String(pinnedSha256 || ""), String(filename || "")], function(info) {
             if (info && info.done) {
                 if (onStarted) onStarted(info)
                 return
             }
-            if (info && info.cid) {
-                activeSave = {
-                    cid: info.cid,
-                    sha256: info.sha256 || pinnedSha256 || "",
-                    filename: info.filename || filename || "download",
-                    savePath: info.path || "",
-                    path: relPath || info.filename || filename || ""
-                }
-                saveTimeoutTimer.restart()
+            if (info && info.cid && info.save_id) {
+                Logic.registerActiveSave(activeSaves, {
+                    saveId: String(info.save_id),
+                    sessionId: String(info.session_id || info.cid),
+                    cid: String(info.cid),
+                    sha256: String(info.sha256 || pinnedSha256 || ""),
+                    filename: Logic.sanitizeFilenameDisplay(info.filename || filename || "download"),
+                    savePath: String(info.path || ""),
+                    path: relPath || info.filename || filename || "",
+                    startedAt: Date.now()
+                })
+                if (!saveSweepTimer.running) saveSweepTimer.start()
                 if (onStarted) onStarted(info)
             } else if (onError) {
                 onError("Unexpected download reply from core")
@@ -483,21 +1386,16 @@ Item {
     function openExternalUrl(rawUrl) {
         var target = String(rawUrl || "").trim()
         if (!Logic.isExternalHttpsUrl(target)) {
-            problem = "Only https:// external links can be opened."
+            problem = "Only well-formed https:// external links can be opened."
             return
         }
+        // Security (Finding 8): Always route through Rust open_external_url (never fall back to Qt's own URL opener).
         callCore("lns_browser_core", "open_external_url", [target], function() {
             problem = ""
             notice = "Opened " + target + " in your browser."
         }, function(err) {
-            var opened = false
-            try { opened = Qt.openUrlExternally(target) } catch (e) { opened = false }
-            if (opened) {
-                notice = "Opened " + target + " in your browser."
-            } else {
-                copyText(target)
-                notice = "Could not launch browser (" + err + ") — copied " + target + " to your clipboard."
-            }
+            copyText(target)
+            notice = "Could not launch browser (" + err + ") — copied " + target + " to your clipboard."
         }, 10000)
     }
 
@@ -561,9 +1459,11 @@ Item {
                     return
                 }
                 pendingResolve = null
+                if (Logic.isTransientBusyNotice(notice)) notice = ""
                 req.onError("Names module stayed busy after 20 retries (" + req.method + ").")
                 return
             }
+            if (Logic.isTransientBusyNotice(notice)) notice = ""
             if (res.ok) {
                 pendingResolve = null
                 req.onResult(res.value)
@@ -633,14 +1533,17 @@ Item {
     }
 
     function connectStoragePeers(onDone) {
-        var parsed = Logic.parseStoragePeers(storagePeersInput)
-        if (!parsed.ok) {
-            peerConnectStatus = parsed.errors.join("; ")
+        var eff = Logic.resolveEffectiveStoragePeers(storagePeersInput)
+        usingDefaultStoragePeers = !!eff.usingDefault
+        if (!eff.ok) {
+            peerConnectStatus = eff.errors.join("; ")
             problem = "Storage peers config error: " + peerConnectStatus
             if (onDone) onDone(false, peerConnectStatus)
             return
         }
-        if (parsed.peers.length === 0) {
+        if (eff.peers.length === 0) {
+            lastConnectedPeerCount = 0
+            lastAttemptedPeerCount = 0
             peerConnectStatus = ""
             if (onDone) onDone(true, "")
             return
@@ -650,7 +1553,18 @@ Item {
             if (onDone) onDone(false, peerConnectStatus)
             return
         }
-        peerConnectQueue = { peers: parsed.peers, idx: 0, errors: [], connected: 0, onDone: onDone }
+        if (peerConnectQueue !== null) {
+            if (onDone) peerConnectQueue.waiters.push(onDone)
+            return
+        }
+        peerConnectQueue = {
+            peers: eff.peers,
+            idx: 0,
+            errors: [],
+            connected: 0,
+            usingDefault: !!eff.usingDefault,
+            waiters: onDone ? [onDone] : []
+        }
         stepPeerConnectQueue()
     }
 
@@ -660,15 +1574,22 @@ Item {
         if (q.idx >= q.peers.length) {
             peerConnectTimeoutTimer.stop()
             peerConnectQueue = null
+            lastConnectedPeerCount = q.connected
+            lastAttemptedPeerCount = q.peers.length
             var errMsg = q.errors.join(" · ")
+            var seedTag = q.usingDefault ? " (default seed peer)" : ""
             if (q.errors.length > 0 && q.connected === 0) {
                 peerConnectStatus = errMsg
             } else if (q.errors.length > 0) {
-                peerConnectStatus = "Connected to " + q.connected + "/" + q.peers.length + " peers (" + errMsg + ")"
+                peerConnectStatus = "Connected to " + q.connected + "/" + q.peers.length + " peers" + seedTag + " (" + errMsg + ")"
             } else {
-                peerConnectStatus = "Connected to " + q.connected + " storage peer" + (q.connected === 1 ? "" : "s")
+                peerConnectStatus = "Connected to " + q.connected + " storage peer" + (q.connected === 1 ? "" : "s") + seedTag
             }
-            if (q.onDone) q.onDone(q.errors.length === 0 || q.connected > 0, errMsg)
+            var waiters = q.waiters || []
+            var connOk = q.errors.length === 0 || q.connected > 0
+            for (var wi = 0; wi < waiters.length; wi++) {
+                waiters[wi](connOk, errMsg)
+            }
             return
         }
         var peer = q.peers[q.idx]
@@ -731,203 +1652,919 @@ Item {
         }, 5000)
     }
 
-    // ── Tab Navigation (WebKit Loopback Mode + Reader Mode Fallback) ─────
-    function openLoopbackForTab(tabId, navSeq, spec, siteInfoObj) {
-        callCore("lns_browser_core", "site_open", [JSON.stringify(spec)], function(openInfo) {
-            browserWindow.attachLoopbackSite(tabId, navSeq, openInfo, siteInfoObj)
-        }, function(errMsg) {
-            browserWindow.attachTabStorageError(tabId, navSeq, spec.root_cid || "", spec.path || "/", "Could not start local site server: " + errMsg)
-        }, 15000)
+    // ── Native Static Profile v1 Navigation Pipeline ─────────────────────
+    function ensurePeersThen(tabId, navSeq, fn) {
+        if (storageBackend !== "basecamp" || peersConnectedForNavSeq === navSeq) {
+            fn()
+            return
+        }
+        connectStoragePeers(function() {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            peersConnectedForNavSeq = navSeq
+            fn()
+        })
     }
 
-    function loadTabNavigation(tabId, navSeq, parsed, useReaderMode) {
+    function loadNativeStaticNavigation(tabId, navSeq, parsed) {
         resolveRetryTimer.stop()
         pendingResolve = null
-
-        if (useReaderMode) {
-            downloadTimeoutTimer.stop()
-            activeDownload = null
-            activeWalk = null
-            activeRootList = null
-            pendingImages = []
-            activeImageTask = null
-            readerTabId = tabId
-            readerNavSeq = navSeq
-            readerPageData = null
-            readerSiteBase = parsed.siteBase
-        }
+        resetActiveNavigationState()
+        peersConnectedForNavSeq = -1
+        activeNavTabId = tabId
+        activeNavSeq = navSeq
+        readerSiteBase = parsed.siteBase
 
         if (parsed.kind === "cid") {
-            var cidInfo = { name: "", display: "Direct CID", bio: "", cid: parsed.cid, sha256: "", siteType: "", hasSite: true, texts: {} }
-            if (useReaderMode) {
-                readerSiteInfo = cidInfo
-                fetchCidPageReader(tabId, navSeq, parsed.cid, "", parsed.siteBase, parsed.path, "", cidInfo)
-                return
-            }
-            openCidInLoopback(tabId, navSeq, parsed, parsed.cid, "", "", cidInfo)
+            // Security (Finding 6): Direct cid:// URLs carry no pinned SHA-256 hash; refuse to draw unverified bytes.
+            dispatchStorageError(
+                tabId,
+                navSeq,
+                parsed.cid,
+                parsed.path,
+                "Unverified file skipped — direct cid:// URLs have no pinned SHA-256 hash. Open an LNS name with a pinned cid.sha256 record."
+            )
             return
         }
 
         resolveNameWithRetry(parsed.name, function(record) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
             if (!record) {
-                browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "LNS name not registered on LEZ: " + parsed.name)
+                dispatchStorageError(tabId, navSeq, "", parsed.path, "LNS name not registered on LEZ: " + parsed.name)
                 return
             }
             var info = Logic.extractSiteInfo(record)
+            cacheRecordAvatarIfPresent(parsed.name, info)
             pubName = parsed.name
             if (info.hasSite) {
-                if (useReaderMode) {
-                    readerSiteInfo = info
-                    fetchCidPageReader(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info)
+                if (!Logic.isValidSha256(info.sha256)) {
+                    dispatchStorageError(
+                        tabId,
+                        navSeq,
+                        info.cid,
+                        parsed.path,
+                        "Unverified file skipped — LNS record for " + parsed.name + " has no pinned cid.sha256 hash."
+                    )
                     return
                 }
-                openCidInLoopback(tabId, navSeq, parsed, info.cid, info.sha256, info.siteType, info)
+                readerSiteInfo = info
+                fetchCidPageNative(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info)
                 return
             }
 
             // Fallback: on-chain SetPage (HTML or < 10 KB lns-links/1)
             pageNameWithRetry(parsed.name, function(pg) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 if (pg && pg.text && pg.text.length > 0) {
                     var pgCt = pg.content_type || pg.contentType || ""
                     if (Logic.isLinksContentType(pgCt) || Logic.isLinksListText(pg.text)) {
                         var byteLen = Logic.utf8ToBytes(pg.text).length
                         if (byteLen >= Logic.MAX_ONCHAIN_LINKS_BYTES) {
-                            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "On-chain lns-links/1 list exceeds the 10 KB limit (" + byteLen + " bytes).")
+                            dispatchStorageError(tabId, navSeq, "", parsed.path, "On-chain lns-links/1 list exceeds the 10 KB limit (" + byteLen + " bytes).")
                             return
                         }
                         var parsedRoot = Logic.parseLinksList(pg.text)
                         if (!parsedRoot.ok) {
-                            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "Invalid on-chain lns-links/1 list: " + parsedRoot.error)
+                            dispatchStorageError(tabId, navSeq, "", parsed.path, "Invalid on-chain lns-links/1 list: " + parsedRoot.error)
                             return
                         }
                         if (storageBackend === "basecamp" && !basecampStorageReady) {
-                            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                            dispatchStorageError(tabId, navSeq, "", parsed.path, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
                             if (!basecampStorageStarting) startBasecampStorage()
                             return
                         }
                         if (storageBackend === "none") {
-                            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "On-chain links list requires Basecamp's Storage module or an external Storage node.")
+                            dispatchStorageError(tabId, navSeq, "", parsed.path, "On-chain links list requires Basecamp's Storage module or an external Storage node.")
                             return
                         }
-                        if (useReaderMode) {
-                            readerSiteInfo = info
-                            if (storageBackend === "basecamp") {
-                                connectStoragePeers(function() {
-                                    startLinksWalkReader(tabId, navSeq, parsedRoot, parsed.siteBase, parsed.path, "", Logic.sha256HexUtf8(pg.text), true, info)
-                                })
-                                return
-                            }
-                            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, "Reader Mode on-chain links list requires Basecamp's Storage module (switch off Reader Mode to use HTTP Storage).")
-                            return
-                        }
-                        var launchOnchainLinks = function() {
-                            openLoopbackForTab(tabId, navSeq, {
-                                kind: "lns",
-                                host: parsed.name,
-                                site_base: parsed.siteBase,
-                                mode: "onchain-links",
-                                links_text: pg.text,
-                                path: parsed.path,
-                                backend: storageBackend,
-                                storage_api: storageApiInput.trim(),
-                                title: info.display || parsed.name
-                            }, info)
-                        }
+                        readerSiteInfo = info
                         if (storageBackend === "basecamp") {
-                            connectStoragePeers(function() { launchOnchainLinks() })
-                        } else {
-                            launchOnchainLinks()
+                            connectStoragePeers(function() {
+                                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                                startLinksWalk(tabId, navSeq, parsedRoot, parsed.siteBase, parsed.path, "", Logic.sha256HexUtf8(pg.text), true, info)
+                            })
+                            return
                         }
+                        dispatchStorageError(tabId, navSeq, "", parsed.path, "On-chain links list in static mode requires Basecamp's built-in Storage module.")
                         return
                     }
 
                     // Single-page on-chain HTML
                     if (parsed.path !== "/" && parsed.path !== "/index.html") {
-                        browserWindow.attachTabNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
+                        dispatchNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
                         return
                     }
-                    if (useReaderMode) {
-                        readerSiteInfo = info
-                        renderHtmlSafelyReader(tabId, navSeq, pg.text, {
-                            mode: "onchain-page",
-                            title: info.display || parsed.name,
-                            cid: "",
-                            sha256: "",
-                            verified: true,
-                            siteBase: parsed.siteBase,
-                            path: parsed.path,
-                            files: []
-                        }, info)
-                        return
-                    }
-                    openLoopbackForTab(tabId, navSeq, {
-                        kind: "lns",
-                        host: parsed.name,
-                        site_base: parsed.siteBase,
+                    readerSiteInfo = info
+                    renderHtmlStatic(tabId, navSeq, pg.text, Logic.createSafeMap(), {
                         mode: "onchain-page",
-                        html: pg.text,
-                        path: "/",
-                        backend: "memory",
-                        title: info.display || parsed.name
+                        title: info.display || parsed.name,
+                        cid: "",
+                        sha256: "",
+                        verified: true,
+                        onChainVerified: true,
+                        siteBase: parsed.siteBase,
+                        path: parsed.path,
+                        files: []
                     }, info)
                 } else {
-                    browserWindow.attachTabNoSite(tabId, navSeq, info)
+                    dispatchNoSite(tabId, navSeq, info)
                 }
             }, function(err) {
-                browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not fetch on-chain page"))
+                dispatchStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not fetch on-chain page"))
             })
         }, function(err) {
-            browserWindow.attachTabStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not resolve LNS name"))
+            dispatchStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not resolve LNS name"))
         })
     }
 
-    function openCidInLoopback(tabId, navSeq, parsed, cid, sha256, siteType, siteInfoObj) {
+    function fetchCidPageNative(tabId, navSeq, cid, expectedSha256, siteBase, path, siteType, siteInfoObj) {
+        if (!Logic.isValidSha256(expectedSha256)) {
+            dispatchStorageError(tabId, navSeq, cid, path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
+            return
+        }
+        var expLower = String(expectedSha256).trim().toLowerCase()
+        var reqPath = path || "/"
+        var savedSite = (siteInfoObj && siteInfoObj.name)
+            ? Logic.getLastVerifiedSiteForName(lastVerifiedSites, siteInfoObj.name)
+            : null
+        var canTryStale = Logic.hasDifferentVerifiedRoot(savedSite, expLower)
+
         if (storageBackend === "basecamp") {
             if (!basecampStorageReady) {
-                browserWindow.attachTabStorageError(tabId, navSeq, cid, parsed.path || "/", "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                if (canTryStale && bridgeReady) {
+                    tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
+                        dispatchStorageError(tabId, navSeq, cid, reqPath, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                    }, false)
+                    if (!basecampStorageStarting) startBasecampStorage()
+                    return
+                }
+                dispatchStorageError(tabId, navSeq, cid, reqPath, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
                 if (!basecampStorageStarting) startBasecampStorage()
                 return
             }
-            connectStoragePeers(function() {
-                openLoopbackForTab(tabId, navSeq, {
-                    kind: parsed.kind,
-                    host: parsed.kind === "lns" ? parsed.name : parsed.cid,
-                    site_base: parsed.siteBase,
-                    mode: "cid",
-                    root_cid: cid,
-                    root_sha256: sha256 || "",
-                    site_type: siteType || "",
-                    path: parsed.path || "/",
-                    backend: "basecamp",
-                    title: siteInfoObj ? siteInfoObj.display : ""
-                }, siteInfoObj)
-            })
+            var cachedRoot = Logic.getCachedLinksEntry(linksCache, cid, expLower)
+            if (cachedRoot.hit) {
+                startLinksWalk(tabId, navSeq, cachedRoot.list, siteBase, reqPath, cid, cachedRoot.sha256, true, siteInfoObj)
+                return
+            }
+            var startForegroundFetch = function(skipDisk) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                startBasecampDownload(tabId, navSeq, cid, expLower, siteBase, reqPath, null, false, {
+                    purpose: siteType === "links" ? "links_dir" : "page",
+                    siteType: siteType || "",
+                    requestedPath: reqPath,
+                    attempt: 0,
+                    skipDiskCache: !!skipDisk
+                })
+            }
+            if (canTryStale && bridgeReady) {
+                // Check if the newer root is already in our verified disk cache; if not, render the
+                // last verified version at once while fetching the newer root in the background.
+                callCore("lns_browser_core", "cache_get_verified", ["", expLower, "blob"], function(res) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (res && res.hit && typeof res.base64 === "string" && res.base64.length > 0) {
+                        startForegroundFetch(false)
+                        return
+                    }
+                    tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
+                        startForegroundFetch(true)
+                    }, true, siteType || "")
+                }, function() {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
+                        startForegroundFetch(true)
+                    }, true, siteType || "")
+                }, 5000)
+                return
+            }
+            startForegroundFetch(false)
             return
         }
         if (storageBackend === "http" && storageApiInput.trim() !== "") {
-            openLoopbackForTab(tabId, navSeq, {
-                kind: parsed.kind,
-                host: parsed.kind === "lns" ? parsed.name : parsed.cid,
-                site_base: parsed.siteBase,
-                mode: "cid",
-                root_cid: cid,
-                root_sha256: sha256 || "",
-                site_type: siteType || "",
-                path: parsed.path || "/",
-                backend: "http",
-                storage_api: storageApiInput.trim(),
-                title: siteInfoObj ? siteInfoObj.display : ""
-            }, siteInfoObj)
+            var runHttpFetch = function(showingStale) {
+                var vpW = String(currentViewportWidth())
+                callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, colorSchemeName], function(data) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (data && data.not_found) {
+                        dispatchNotFound(tabId, navSeq, data.path || reqPath, siteBase, !!data.single_page)
+                        return
+                    }
+                    if (data && data.kind === "binary" && data.can_save && data.verified && Logic.isValidSha256(data.sha256)) {
+                        var binName = Logic.sanitizeFilenameDisplay(data.filename || "download.bin") || "download.bin"
+                        var binCid = String(data.cid || cid)
+                        var binSha = String(data.sha256).trim().toLowerCase()
+                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
+                        renderHtmlStatic(tabId, navSeq, binHtml, Logic.createSafeMap(), {
+                            mode: data.mode || "links",
+                            title: binName,
+                            cid: binCid,
+                            root_cid: data.root_cid || cid,
+                            sha256: binSha,
+                            root_sha256: data.root_sha256 || expLower,
+                            verified: true,
+                            onChainVerified: false,
+                            siteBase: siteBase,
+                            path: data.path || reqPath,
+                            files: Logic.toArray(data.files),
+                        }, siteInfoObj)
+                        return
+                    }
+                    if (data && data.render_tree && data.verified) {
+                        attachNativeStaticPage(tabId, navSeq, data.render_tree, {
+                            mode: data.mode || "single",
+                            title: data.title || "",
+                            cid: data.cid || cid,
+                            root_cid: data.root_cid || cid,
+                            sha256: data.sha256 || "",
+                            root_sha256: data.root_sha256 || "",
+                            verified: true,
+                            onChainVerified: false,
+                            skippedUnverified: Number(data.skipped_unverified || 0),
+                            files: Logic.toArray(data.files),
+                            rawHtml: data.raw_html || "",
+                            stylesheetsMap: data.stylesheets_map || Logic.createSafeMap(),
+                        }, siteInfoObj)
+                    } else if (showingStale) {
+                        var sIdx = findTabIndexById(tabId)
+                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
+                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], "verification_failed", "Core did not confirm SHA-256 verification."))
+                        }
+                    } else {
+                        dispatchStorageError(tabId, navSeq, cid, reqPath, "Unverified file skipped — core did not confirm SHA-256 verification.")
+                    }
+                }, function(err) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (showingStale) {
+                        var sIdx = findTabIndexById(tabId)
+                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
+                            var failKind = Logic.isNonRetryableStorageError(err) ? "verification_failed" : "failed"
+                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], failKind, String(err || "")))
+                        }
+                        return
+                    }
+                    dispatchStorageError(tabId, navSeq, cid, reqPath, err)
+                }, 65000)
+            }
+            if (canTryStale && bridgeReady) {
+                tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
+                    runHttpFetch(false)
+                }, false, siteType || "", function() {
+                    runHttpFetch(true)
+                })
+                return
+            }
+            runHttpFetch(false)
             return
         }
         if (storageBackend === "checking") {
-            browserWindow.attachTabStorageError(tabId, navSeq, cid, parsed.path || "/", "Logos Storage is still initializing. Wait a moment and click Retry.")
+            dispatchStorageError(tabId, navSeq, cid, reqPath, "Logos Storage is still initializing. Wait a moment and click Retry.")
             return
         }
-        browserWindow.attachTabStorageError(tabId, navSeq, cid, parsed.path || "/", "No Logos Storage module is installed in Basecamp and no external Storage node is configured.")
+        dispatchStorageError(tabId, navSeq, cid, reqPath, "No Logos Storage module is installed in Basecamp and no external Storage node is configured.")
     }
 
-    // ── Reader Mode (Zero-JS) Fetch & Render Pipeline ────────────────────
+    // ── Cached Last Verified Version (Stale-While-Revalidate) & Retries ──
+    function tryRenderCachedStaleVersion(tabId, navSeq, savedSite, targetCid, targetSha, siteBase, requestedPath, siteInfoObj, onMiss, startBgBasecamp, targetSiteType, onStaleRendered) {
+        if (!savedSite || !Logic.isValidSha256(savedSite.root_sha256) || !bridgeReady) {
+            if (onMiss) onMiss()
+            return
+        }
+        var staleInfo = {
+            savedAt: savedSite.verified_at || 0,
+            savedRootCid: savedSite.root_cid,
+            savedRootSha256: savedSite.root_sha256,
+            targetRootCid: targetCid,
+            targetRootSha256: targetSha,
+            status: "loading",
+            detail: "",
+            attempt: 0,
+            maxRetries: Logic.STORAGE_MAX_RETRIES
+        }
+        var beginBg = function() {
+            if (startBgBasecamp) {
+                startBackgroundRootUpdate(tabId, navSeq, targetCid, targetSha, siteBase, requestedPath, targetSiteType || "", siteInfoObj)
+            } else if (onStaleRendered) {
+                onStaleRendered()
+            }
+        }
+        var renderCachedHtmlPage = function(pageHtml, pageCid, pageSha, resolvedPath, modeName, folderTitle, sidebarFiles, oldRootList, oldManifest) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            activeRootList = oldRootList || null
+            activeManifest = oldManifest || null
+            var staleMeta = {
+                mode: modeName || savedSite.mode || "single",
+                title: folderTitle || "",
+                cid: pageCid,
+                root_cid: savedSite.root_cid,
+                sha256: pageSha,
+                root_sha256: savedSite.root_sha256,
+                verified: false,
+                onChainVerified: false,
+                staleVersion: staleInfo,
+                siteBase: siteBase,
+                path: resolvedPath || requestedPath,
+                files: sidebarFiles || []
+            }
+            beginHtmlRenderWithParallelAssets(tabId, navSeq, pageHtml, staleMeta, siteInfoObj)
+            beginBg()
+        }
+
+        callCore("lns_browser_core", "cache_get_verified", ["", savedSite.root_sha256, "blob"], function(res) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            if (!res || !res.hit || typeof res.base64 !== "string" || res.base64.length === 0) {
+                if (onMiss) onMiss()
+                return
+            }
+            var rootBytes = Logic.base64ToBytes(res.base64)
+            if (Logic.sha256HexBytes(rootBytes) !== savedSite.root_sha256) {
+                if (onMiss) onMiss()
+                return
+            }
+            var strictRoot = Logic.bytesToUtf8Strict(rootBytes)
+            var rootText = strictRoot.ok ? strictRoot.text : Logic.bytesToUtf8(rootBytes)
+
+            // 1. lns-links/1 root list
+            if (strictRoot.ok && Logic.isLinksListText(strictRoot.text)) {
+                var parsedRoot = Logic.parseLinksList(strictRoot.text)
+                if (!parsedRoot.ok) {
+                    if (onMiss) onMiss()
+                    return
+                }
+                Logic.boundedCacheSet(linksCache, savedSite.root_sha256, { list: parsedRoot, sha256: savedSite.root_sha256 })
+                var norm = Logic.normalizePath(requestedPath || "/")
+                if (!norm.ok) {
+                    if (onMiss) onMiss()
+                    return
+                }
+                walkCachedLinksOnly(tabId, navSeq, parsedRoot, norm.segments, norm.trailingSlash, 0, 0, function(foundStep) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    var entry = foundStep.entry
+                    if (!entry || !Logic.isValidSha256(entry.sha256)) {
+                        if (onMiss) onMiss()
+                        return
+                    }
+                    var entrySha = entry.sha256.toLowerCase()
+                    var sidebarFiles = folderEntriesToSidebar(foundStep.canonicalDir, foundStep.folderEntries)
+                    if (Logic.isBinaryDownloadPath(foundStep.resolvedPath)) {
+                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(entry.name) + "</code></p><p><a href=\"cid://" + entry.cid + "\" download=\"" + Logic.escapeHtml(entry.name) + "\">Download " + Logic.escapeHtml(entry.name) + "</a></p></body></html>"
+                        renderCachedHtmlPage(binHtml, entry.cid, entrySha, foundStep.resolvedPath, "links", entry.name, sidebarFiles, parsedRoot, null)
+                        return
+                    }
+                    callCore("lns_browser_core", "cache_get_verified", ["", entrySha, "blob"], function(pgRes) {
+                        if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                        if (!pgRes || !pgRes.hit || typeof pgRes.base64 !== "string" || pgRes.base64.length === 0) {
+                            if (onMiss) onMiss()
+                            return
+                        }
+                        var pgBytes = Logic.base64ToBytes(pgRes.base64)
+                        if (Logic.sha256HexBytes(pgBytes) !== entrySha) {
+                            if (onMiss) onMiss()
+                            return
+                        }
+                        var pgDec = Logic.bytesToUtf8Strict(pgBytes)
+                        var pgHtml = pgDec.ok ? pgDec.text : Logic.bytesToUtf8(pgBytes)
+                        renderCachedHtmlPage(pgHtml, entry.cid, entrySha, foundStep.resolvedPath, "links", foundStep.folderTitle || "", sidebarFiles, parsedRoot, null)
+                    }, function() {
+                        if (onMiss) onMiss()
+                    }, 5000)
+                }, function() {
+                    if (onMiss) onMiss()
+                })
+                return
+            }
+
+            // 2. Legacy JSON manifest
+            var manifest = Logic.tryParseManifestJson(rootText)
+            if (manifest) {
+                var filesList = []
+                for (var p in manifest.files) {
+                    filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
+                }
+                var wantPath = requestedPath && requestedPath !== "/" ? requestedPath : (manifest.index || "/index.html")
+                var mEntry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
+                if (!mEntry || !mEntry.cid || !Logic.isValidSha256(mEntry.sha256)) {
+                    if (onMiss) onMiss()
+                    return
+                }
+                var mSha = mEntry.sha256.toLowerCase()
+                callCore("lns_browser_core", "cache_get_verified", ["", mSha, "blob"], function(mRes) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (!mRes || !mRes.hit || typeof mRes.base64 !== "string" || mRes.base64.length === 0) {
+                        if (onMiss) onMiss()
+                        return
+                    }
+                    var mBytes = Logic.base64ToBytes(mRes.base64)
+                    if (Logic.sha256HexBytes(mBytes) !== mSha) {
+                        if (onMiss) onMiss()
+                        return
+                    }
+                    var mDec = Logic.bytesToUtf8Strict(mBytes)
+                    var mHtml = mDec.ok ? mDec.text : Logic.bytesToUtf8(mBytes)
+                    renderCachedHtmlPage(mHtml, mEntry.cid, mSha, wantPath, "manifest", manifest.title || "", filesList, null, manifest)
+                }, function() {
+                    if (onMiss) onMiss()
+                }, 5000)
+                return
+            }
+
+            // 3. Single-page site
+            if (requestedPath && requestedPath !== "/" && requestedPath !== "/index.html") {
+                if (onMiss) onMiss()
+                return
+            }
+            renderCachedHtmlPage(rootText, savedSite.root_cid, savedSite.root_sha256, "/", "single", "", [], null, null)
+        }, function() {
+            if (onMiss) onMiss()
+        }, 5000)
+    }
+
+    function walkCachedLinksOnly(tabId, navSeq, list, segments, trailingSlash, stepIndex, depth, onFound, onMiss) {
+        if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+        if (depth > Logic.MAX_LINKS_DEPTH) {
+            if (onMiss) onMiss()
+            return
+        }
+        var step = Logic.stepLinksResolve(list, segments, stepIndex, trailingSlash)
+        if (step.action === "found") {
+            onFound(step)
+            return
+        }
+        if (step.action !== "fetch_dir" || !Logic.isValidSha256(step.sha256)) {
+            if (onMiss) onMiss()
+            return
+        }
+        var subSha = step.sha256.toLowerCase()
+        var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, subSha)
+        if (cachedSub.hit) {
+            walkCachedLinksOnly(tabId, navSeq, cachedSub.list, segments, trailingSlash, step.nextIndex, depth + 1, onFound, onMiss)
+            return
+        }
+        callCore("lns_browser_core", "cache_get_verified", ["", subSha, "blob"], function(res) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            if (!res || !res.hit || typeof res.base64 !== "string" || res.base64.length === 0) {
+                if (onMiss) onMiss()
+                return
+            }
+            var subBytes = Logic.base64ToBytes(res.base64)
+            if (Logic.sha256HexBytes(subBytes) !== subSha) {
+                if (onMiss) onMiss()
+                return
+            }
+            var subDec = Logic.bytesToUtf8Strict(subBytes)
+            if (!subDec.ok) {
+                if (onMiss) onMiss()
+                return
+            }
+            var parsedSub = Logic.parseLinksList(subDec.text)
+            if (!parsedSub.ok) {
+                if (onMiss) onMiss()
+                return
+            }
+            Logic.boundedCacheSet(linksCache, subSha, { list: parsedSub, sha256: subSha })
+            walkCachedLinksOnly(tabId, navSeq, parsedSub, segments, trailingSlash, step.nextIndex, depth + 1, onFound, onMiss)
+        }, function() {
+            if (onMiss) onMiss()
+        }, 5000)
+    }
+
+    function startBackgroundRootUpdate(tabId, navSeq, targetCid, targetSha, siteBase, requestedPath, siteType, siteInfoObj) {
+        bgUpdateRetryTimer.stop()
+        activeBgUpdate = {
+            tabId: tabId,
+            navSeq: navSeq,
+            targetRootCid: targetCid,
+            targetRootSha: targetSha,
+            siteBase: siteBase,
+            requestedPath: requestedPath || "/",
+            siteType: siteType || "",
+            siteInfo: siteInfoObj,
+            rootList: null,
+            manifest: null,
+            walk: null,
+            nextFetch: null,
+            attempt: 0,
+            maxRetries: Logic.STORAGE_MAX_RETRIES,
+            lastError: ""
+        }
+        runBackgroundUpdateAttempt()
+    }
+
+    function runBackgroundUpdateAttempt() {
+        var bg = activeBgUpdate
+        if (!bg) return
+        if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) {
+            activeBgUpdate = null
+            return
+        }
+        if (bg.nextFetch) {
+            var nf = bg.nextFetch
+            var nfOpts = Object.assign({}, nf.opts, {
+                attempt: bg.attempt,
+                bgUpdate: bg,
+                skipDiskCache: bg.attempt > 0
+            })
+            startBasecampDownload(bg.tabId, bg.navSeq, nf.cid, nf.expectedSha256, bg.siteBase, nf.path, nf.manifestFiles || null, true, nfOpts)
+            return
+        }
+        startBasecampDownload(bg.tabId, bg.navSeq, bg.targetRootCid, bg.targetRootSha, bg.siteBase, bg.requestedPath, null, false, {
+            purpose: bg.siteType === "links" ? "links_dir" : "page",
+            siteType: bg.siteType,
+            requestedPath: bg.requestedPath,
+            attempt: bg.attempt,
+            bgUpdate: bg,
+            skipDiskCache: bg.attempt > 0
+        })
+    }
+
+    function retryActiveBackgroundUpdate() {
+        var t = activeTab
+        if (!t || !t.staleVersion) return
+        var sv = t.staleVersion
+        var idx = findTabIndexById(t.id)
+        if (idx === -1) return
+        replaceTabAt(idx, Logic.keepStaleOnUpdateFailureTabState(t, "loading", ""))
+        peersConnectedForNavSeq = -1
+        if (storageBackend === "basecamp" && basecampStorageReady) {
+            startBackgroundRootUpdate(
+                t.id,
+                t.navSeq,
+                sv.targetRootCid,
+                sv.targetRootSha256,
+                t.siteBase,
+                t.path || "/",
+                (t.siteInfo && t.siteInfo.siteType) ? t.siteInfo.siteType : "",
+                t.siteInfo
+            )
+            return
+        }
+        navigateInActiveTab(t.url, false)
+    }
+
+    function advanceBackgroundLinksWalk(bg, list) {
+        if (!bg || bg !== root.activeBgUpdate || !bg.walk) return
+        var walk = bg.walk
+        var step = Logic.stepLinksResolve(list, walk.segments, walk.stepIndex, walk.trailingSlash)
+        if (step.action === "not_found") {
+            activeBgUpdate = null
+            bgUpdateRetryTimer.stop()
+            dispatchNotFound(bg.tabId, bg.navSeq, bg.requestedPath, bg.siteBase, false)
+            return
+        }
+        if (step.action === "fetch_dir") {
+            walk.depth += 1
+            if (walk.depth > Logic.MAX_LINKS_DEPTH) {
+                handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Folder nesting exceeds limit", true)
+                return
+            }
+            if (!Logic.isValidSha256(step.sha256)) {
+                handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Unverified file skipped — subfolder has no pinned SHA-256 hash.", true)
+                return
+            }
+            walk.stepIndex = step.nextIndex
+            var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+            if (cachedSub.hit) {
+                advanceBackgroundLinksWalk(bg, cachedSub.list)
+                return
+            }
+            bg.attempt = 0
+            bg.nextFetch = {
+                cid: step.cid,
+                expectedSha256: step.sha256,
+                path: bg.requestedPath,
+                manifestFiles: null,
+                opts: {
+                    purpose: "links_dir",
+                    requestedPath: bg.requestedPath,
+                    attempt: 0,
+                    bgUpdate: bg
+                }
+            }
+            startBasecampDownload(bg.tabId, bg.navSeq, step.cid, step.sha256, bg.siteBase, bg.requestedPath, null, true, bg.nextFetch.opts)
+            return
+        }
+        if (!Logic.isValidSha256(step.entry.sha256)) {
+            handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Unverified file skipped — entry has no pinned SHA-256 hash.", true)
+            return
+        }
+        var sidebarFiles = folderEntriesToSidebar(step.canonicalDir, step.folderEntries)
+        if (Logic.isBinaryDownloadPath(step.resolvedPath)) {
+            var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p><p><a href=\"cid://" + step.entry.cid + "\" download=\"" + Logic.escapeHtml(step.entry.name) + "\">Download " + Logic.escapeHtml(step.entry.name) + "</a></p></body></html>"
+            swapInVerifiedBackgroundUpdate(bg, binHtml, {
+                mode: "links",
+                title: step.entry.name,
+                cid: step.entry.cid,
+                root_cid: bg.targetRootCid,
+                sha256: step.entry.sha256.toLowerCase(),
+                root_sha256: bg.targetRootSha,
+                verified: true,
+                onChainVerified: false,
+                siteBase: bg.siteBase,
+                path: step.resolvedPath,
+                files: sidebarFiles,
+            })
+            return
+        }
+        bg.attempt = 0
+        bg.nextFetch = {
+            cid: step.entry.cid,
+            expectedSha256: step.entry.sha256,
+            path: step.resolvedPath,
+            manifestFiles: sidebarFiles,
+            opts: {
+                purpose: "page",
+                fromLinks: true,
+                rootCid: bg.targetRootCid,
+                rootSha256: bg.targetRootSha,
+                requestedPath: bg.requestedPath,
+                folderTitle: step.folderTitle || "",
+                attempt: 0,
+                bgUpdate: bg
+            }
+        }
+        startBasecampDownload(bg.tabId, bg.navSeq, step.entry.cid, step.entry.sha256, bg.siteBase, step.resolvedPath, sidebarFiles, true, bg.nextFetch.opts)
+    }
+
+    function finishBackgroundUpdateBytes(dl, allBytes, actualHash, fromDiskCache) {
+        var bg = dl.bgUpdate
+        if (!bg || bg !== root.activeBgUpdate) return
+        if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) return
+
+        var strictDecoded = Logic.bytesToUtf8Strict(allBytes)
+        var text = strictDecoded.ok ? strictDecoded.text : Logic.bytesToUtf8(allBytes)
+
+        if (dl.purpose === "links_dir" || (!dl.manifestFiles && !dl.fromLinks && (dl.siteType === "links" || (strictDecoded.ok && Logic.isLinksListText(strictDecoded.text))))) {
+            if (!strictDecoded.ok) {
+                handleBackgroundUpdateFailure(dl, "invalid UTF-8 in lns-links/1 list: " + strictDecoded.error, true)
+                return
+            }
+            var parsedList = Logic.parseLinksList(strictDecoded.text)
+            if (!parsedList.ok) {
+                handleBackgroundUpdateFailure(dl, "invalid lns-links/1 list: " + parsedList.error, true)
+                return
+            }
+            Logic.boundedCacheSet(linksCache, actualHash, { list: parsedList, sha256: actualHash })
+            if (!fromDiskCache) {
+                persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+            }
+            if (bg.walk === null) {
+                bg.rootList = parsedList
+                bg.manifest = null
+                var norm = Logic.normalizePath(bg.requestedPath || "/")
+                if (!norm.ok) {
+                    handleBackgroundUpdateFailure(dl, norm.error, true)
+                    return
+                }
+                bg.walk = {
+                    segments: norm.segments,
+                    trailingSlash: norm.trailingSlash,
+                    stepIndex: 0,
+                    depth: 0,
+                    rootVerified: true
+                }
+            }
+            advanceBackgroundLinksWalk(bg, parsedList)
+            return
+        }
+
+        if (!dl.manifestFiles && !dl.fromLinks) {
+            var manifest = Logic.tryParseManifestJson(text)
+            if (manifest) {
+                if (!fromDiskCache) {
+                    persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+                }
+                bg.manifest = manifest
+                bg.rootList = null
+                var filesList = []
+                for (var p in manifest.files) {
+                    filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
+                }
+                var wantPath = bg.requestedPath && bg.requestedPath !== "/" ? bg.requestedPath : (manifest.index || "/index.html")
+                var entry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
+                if (!entry || !entry.cid) {
+                    activeBgUpdate = null
+                    bgUpdateRetryTimer.stop()
+                    dispatchNotFound(bg.tabId, bg.navSeq, wantPath, bg.siteBase, false)
+                    return
+                }
+                if (!Logic.isValidSha256(entry.sha256)) {
+                    handleBackgroundUpdateFailure(dl, "Unverified file skipped — manifest entry has no pinned SHA-256 hash.", true)
+                    return
+                }
+                bg.attempt = 0
+                bg.nextFetch = {
+                    cid: entry.cid,
+                    expectedSha256: entry.sha256,
+                    path: wantPath,
+                    manifestFiles: filesList,
+                    opts: {
+                        purpose: "page",
+                        rootCid: bg.targetRootCid,
+                        rootSha256: bg.targetRootSha,
+                        requestedPath: wantPath,
+                        attempt: 0,
+                        bgUpdate: bg
+                    }
+                }
+                startBasecampDownload(bg.tabId, bg.navSeq, entry.cid, entry.sha256, bg.siteBase, wantPath, filesList, true, bg.nextFetch.opts)
+                return
+            }
+            if (bg.requestedPath && bg.requestedPath !== "/" && bg.requestedPath !== "/index.html") {
+                activeBgUpdate = null
+                bgUpdateRetryTimer.stop()
+                dispatchNotFound(bg.tabId, bg.navSeq, bg.requestedPath, bg.siteBase, true)
+                return
+            }
+        }
+
+        if (!fromDiskCache) {
+            persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+        }
+        swapInVerifiedBackgroundUpdate(bg, text, {
+            mode: dl.fromLinks ? "links" : (dl.manifestFiles ? "manifest" : "single"),
+            title: dl.folderTitle || "",
+            cid: dl.cid,
+            root_cid: bg.targetRootCid,
+            sha256: actualHash,
+            root_sha256: bg.targetRootSha,
+            verified: true,
+            onChainVerified: false,
+            siteBase: bg.siteBase,
+            path: dl.path,
+            files: dl.manifestFiles || []
+        })
+    }
+
+    function swapInVerifiedBackgroundUpdate(bg, rawHtml, pageMeta) {
+        if (!bg || bg !== root.activeBgUpdate) return
+        if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) return
+        activeBgUpdate = null
+        bgUpdateRetryTimer.stop()
+        cssWaitTimer.stop()
+        pendingCssRender = null
+        activeWalk = null
+        activeRootList = bg.rootList
+        activeManifest = bg.manifest
+        pendingDirResolves = Logic.createSafeMap()
+        if (prefetchPool) {
+            Logic.resetPrefetchPool(prefetchPool)
+        } else {
+            prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
+        }
+        patchTabById(bg.tabId, {
+            stylesheetsMap: Logic.createSafeMap(),
+            imageDataMap: Logic.createSafeMap(),
+            fontUrlMap: Logic.createSafeMap(),
+            assetBudget: Logic.createPageAssetBudget(0, 0),
+        })
+        beginHtmlRenderWithParallelAssets(bg.tabId, bg.navSeq, rawHtml, pageMeta, bg.siteInfo)
+    }
+
+    function handleBackgroundUpdateFailure(dl, rawErrorDetail, isVerificationFailure) {
+        var bg = dl ? dl.bgUpdate : null
+        if (!bg || bg !== root.activeBgUpdate) return
+        if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) return
+        var detail = String(rawErrorDetail || "Storage fetch failed")
+        bg.lastError = detail
+        var idx = findTabIndexById(bg.tabId)
+        if (isVerificationFailure || Logic.isNonRetryableStorageError(detail)) {
+            activeBgUpdate = null
+            bgUpdateRetryTimer.stop()
+            if (idx !== -1 && tabs[idx].navSeq === bg.navSeq && tabs[idx].staleVersion) {
+                replaceTabAt(idx, Logic.keepStaleOnUpdateFailureTabState(tabs[idx], "verification_failed", detail))
+            }
+            return
+        }
+        if (bg.attempt < bg.maxRetries) {
+            bg.attempt += 1
+            peersConnectedForNavSeq = -1
+            bgUpdateRetryTimer.interval = Logic.getStorageRetryDelayMs(bg.attempt)
+            bgUpdateRetryTimer.restart()
+            return
+        }
+        activeBgUpdate = null
+        bgUpdateRetryTimer.stop()
+        if (idx !== -1 && tabs[idx].navSeq === bg.navSeq && tabs[idx].staleVersion) {
+            replaceTabAt(idx, Logic.keepStaleOnUpdateFailureTabState(tabs[idx], "failed", detail))
+        }
+    }
+
+    function handleStorageFetchFailure(dl, rawErrorDetail) {
+        if (!dl) return
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        var detail = String(rawErrorDetail || "Storage fetch failed")
+        if (dl.bgUpdate) {
+            handleBackgroundUpdateFailure(dl, detail, false)
+            return
+        }
+        if (Logic.isNonRetryableStorageError(detail)) {
+            activeWalk = null
+            dispatchStorageError(
+                dl.tabId,
+                dl.navSeq,
+                dl.cid,
+                dl.requestedPath || dl.path || "/",
+                Logic.formatStorageFetchError(dl.cid, dl.requestedPath || dl.path || "/", detail)
+            )
+            return
+        }
+        var curAttempt = Number(dl.attempt || 0)
+        if (curAttempt < Logic.STORAGE_MAX_RETRIES) {
+            var nextAttempt = curAttempt + 1
+            var delayMs = Logic.getStorageRetryDelayMs(nextAttempt)
+            notice = Logic.formatStorageRetryNotice(nextAttempt, Logic.STORAGE_MAX_RETRIES, delayMs)
+            // Reconnect storage peers after a Storage failure before retrying
+            peersConnectedForNavSeq = -1
+            pendingStorageRetry = {
+                tabId: dl.tabId,
+                navSeq: dl.navSeq,
+                cid: dl.cid,
+                expectedSha256: dl.expectedSha256,
+                siteBase: dl.siteBase,
+                path: dl.path,
+                manifestFiles: dl.manifestFiles,
+                rootVerified: dl.rootVerified,
+                opts: {
+                    purpose: dl.purpose,
+                    fromLinks: dl.fromLinks,
+                    rootCid: dl.rootCid,
+                    rootSha256: dl.rootSha256,
+                    requestedPath: dl.requestedPath,
+                    siteType: dl.siteType,
+                    folderTitle: dl.folderTitle,
+                    attempt: nextAttempt,
+                    skipDiskCache: true
+                }
+            }
+            storageRetryTimer.interval = delayMs
+            storageRetryTimer.restart()
+            return
+        }
+        activeWalk = null
+        var exhaustedMsg = Logic.formatExhaustedStorageError({
+            cid: dl.cid,
+            path: dl.requestedPath || dl.path || "/",
+            attempts: curAttempt + 1,
+            peersConnected: lastConnectedPeerCount,
+            peersTotal: lastAttemptedPeerCount,
+            usingDefaultSeed: usingDefaultStoragePeers,
+            lastError: detail
+        })
+        dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", exhaustedMsg)
+    }
+
+    function runPendingStorageRetry() {
+        var r = pendingStorageRetry
+        pendingStorageRetry = null
+        if (!r) return
+        if (r.tabId !== root.activeNavTabId || r.navSeq !== root.activeNavSeq) return
+        startBasecampDownload(
+            r.tabId,
+            r.navSeq,
+            r.cid,
+            r.expectedSha256,
+            r.siteBase,
+            r.path,
+            r.manifestFiles,
+            r.rootVerified,
+            r.opts
+        )
+    }
+
+    function renderHtmlStatic(tabId, navSeq, rawHtml, sheetsMap, meta, siteInfoObj) {
+        var vpW = String(currentViewportWidth())
+        var sheetsJson = JSON.stringify(sheetsMap || {})
+        var safeMeta = Object.assign({}, meta, {
+            rawHtml: rawHtml,
+            stylesheetsMap: sheetsMap || Logic.createSafeMap(),
+        })
+        callCore("lns_browser_core", "render_static_page", [rawHtml, sheetsJson, meta.siteBase || "", meta.path || "/", vpW, colorSchemeName], function(doc) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            attachNativeStaticPage(tabId, navSeq, doc, safeMeta, siteInfoObj)
+        }, function() {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            var fb = Logic.buildFallbackStaticTree(rawHtml, meta.siteBase || "", meta.path || "/", colorSchemeName)
+            attachNativeStaticPage(tabId, navSeq, fb, safeMeta, siteInfoObj)
+        })
+    }
+
+    function rerenderTabStatic(tabId, navSeq, newWidth) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq || !t.rawHtml) return
+        var vpW = String(Math.max(320, Math.round(newWidth || currentViewportWidth())))
+        var sheetsJson = JSON.stringify(t.stylesheetsMap || {})
+        callCore("lns_browser_core", "render_static_page", [t.rawHtml, sheetsJson, t.siteBase || "", t.path || "/", vpW, colorSchemeName], function(doc) {
+            var curIdx = findTabIndexById(tabId)
+            if (curIdx === -1) return
+            var cur = tabs[curIdx]
+            if (!cur || cur.navSeq !== navSeq) return
+            var patched = Logic.patchStaticDocAssets(doc, cur.imageDataMap, cur.fontUrlMap)
+            patchTabById(tabId, { staticDoc: patched })
+            queueStaticAssetsForTab(tabId, navSeq, patched)
+        }, function() {}, 15000)
+    }
+
+    // ── Verified `lns-links/1` Tree Walk & Asset Fetcher (Basecamp Storage) ─
     function folderEntriesToSidebar(dirPrefix, entries) {
         var base = String(dirPrefix || "/").replace(/\/+$/, "")
         var list = Logic.toArray(entries)
@@ -946,100 +2583,12 @@ Item {
         return out
     }
 
-    function fetchCidPageReader(tabId, navSeq, cid, expectedSha256, siteBase, path, siteType, siteInfoObj) {
-        if (storageBackend === "basecamp") {
-            if (!basecampStorageReady) {
-                browserWindow.attachTabStorageError(tabId, navSeq, cid, path || "/", "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
-                if (!basecampStorageStarting) startBasecampStorage()
-                return
-            }
-            var cachedRoot = Logic.getCachedLinksEntry(linksCache, cid, expectedSha256 || "")
-            if (cachedRoot.mismatch) {
-                browserWindow.attachTabStorageError(tabId, navSeq, cid, path || "/", cachedRoot.error)
-                return
-            }
-            if (cachedRoot.hit) {
-                var rootPinVerified = !!expectedSha256 && cachedRoot.sha256 === String(expectedSha256).trim().toLowerCase()
-                connectStoragePeers(function() {
-                    if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-                    startLinksWalkReader(tabId, navSeq, cachedRoot.list, siteBase, path || "/", cid, cachedRoot.sha256, rootPinVerified, siteInfoObj)
-                })
-                return
-            }
-            connectStoragePeers(function() {
-                if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-                startBasecampDownload(tabId, navSeq, cid, expectedSha256, siteBase, path, null, false, {
-                    purpose: siteType === "links" ? "links_dir" : "page",
-                    siteType: siteType || "",
-                    requestedPath: path || "/"
-                })
-            })
-            return
-        }
-        if (storageBackend === "http" && storageApiInput.trim() !== "") {
-            callCore("lns_browser_core", "fetch_site", [cid, expectedSha256 || "", siteBase, path || "/"], function(data) {
-                if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-                if (data && data.not_found) {
-                    browserWindow.attachTabNotFound(tabId, navSeq, data.path || path || "/", siteBase, !!data.single_page)
-                    return
-                }
-                readerPageData = data
-                browserWindow.attachReaderPage(tabId, navSeq, data, siteInfoObj)
-            }, function(err) {
-                if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-                browserWindow.attachTabStorageError(tabId, navSeq, cid, path || "/", err)
-            }, 45000)
-            return
-        }
-        browserWindow.attachTabStorageError(tabId, navSeq, cid, path || "/", "No Logos Storage module is installed in Basecamp and no external Storage node is configured.")
-    }
-
-    function renderHtmlSafelyReader(tabId, navSeq, rawHtml, meta, siteInfoObj) {
-        var normFiles = Logic.toArray(meta.files)
-        callCore("lns_browser_core", "render_html", [rawHtml, meta.siteBase, meta.path || "/"], function(rendered) {
-            if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-            var pd = Object.assign({}, rendered, {
-                mode: meta.mode || rendered.mode,
-                cid: meta.cid || "",
-                sha256: meta.sha256 || "",
-                verified: !!meta.verified,
-                blocks: Logic.toArray(rendered && rendered.blocks),
-                downloads: Logic.toArray(rendered && rendered.downloads),
-                files: normFiles
-            })
-            readerPageData = pd
-            browserWindow.attachReaderPage(tabId, navSeq, pd, siteInfoObj)
-            queuePageImages()
-        }, function() {
-            if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-            var clean = Logic.sanitizeHtmlFallback(rawHtml, meta.siteBase, meta.path || "/")
-            var pd = {
-                mode: meta.mode || "single",
-                kind: "html",
-                title: clean.title || meta.title || "",
-                path: meta.path || "/",
-                cid: meta.cid || "",
-                sha256: meta.sha256 || "",
-                verified: !!meta.verified,
-                html: clean.html,
-                bg_color: clean.bg_color,
-                fg_color: clean.fg_color,
-                link_color: clean.link_color,
-                blocks: Logic.toArray(clean.blocks),
-                downloads: Logic.toArray(clean.downloads),
-                files: normFiles
-            }
-            readerPageData = pd
-            browserWindow.attachReaderPage(tabId, navSeq, pd, siteInfoObj)
-            queuePageImages()
-        })
-    }
-
-    function startLinksWalkReader(tabId, navSeq, rootList, siteBase, rawPath, rootCid, rootSha256, rootVerified, siteInfoObj) {
+    function startLinksWalk(tabId, navSeq, rootList, siteBase, rawPath, rootCid, rootSha256, rootVerified, siteInfoObj) {
         activeRootList = rootList
+        activeManifest = null
         var norm = Logic.normalizePath(rawPath || "/")
         if (!norm.ok) {
-            browserWindow.attachTabStorageError(tabId, navSeq, rootCid || "", rawPath || "/", norm.error)
+            dispatchStorageError(tabId, navSeq, rootCid || "", rawPath || "/", norm.error)
             return
         }
         activeWalk = {
@@ -1065,66 +2614,61 @@ Item {
         var step = Logic.stepLinksResolve(list, walk.segments, walk.stepIndex, walk.trailingSlash)
         if (step.action === "not_found") {
             activeWalk = null
-            browserWindow.attachTabNotFound(walk.tabId, walk.navSeq, walk.requestedPath, walk.siteBase, false)
+            dispatchNotFound(walk.tabId, walk.navSeq, walk.requestedPath, walk.siteBase, false)
             return
         }
         if (step.action === "fetch_dir") {
             walk.depth += 1
             if (walk.depth > Logic.MAX_LINKS_DEPTH) {
                 activeWalk = null
-                browserWindow.attachTabStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, "Folder nesting exceeds limit")
+                dispatchStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, "Folder nesting exceeds limit")
+                return
+            }
+            if (!Logic.isValidSha256(step.sha256)) {
+                activeWalk = null
+                dispatchStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, "Unverified file skipped — subfolder has no pinned SHA-256 hash.")
                 return
             }
             walk.stepIndex = step.nextIndex
-            if (!step.sha256) walk.rootVerified = false
-            var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256 || "")
-            if (cachedSub.mismatch) {
-                activeWalk = null
-                browserWindow.attachTabStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, cachedSub.error)
-                return
-            }
+            var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
             if (cachedSub.hit) {
                 advanceLinksWalk(cachedSub.list)
                 return
             }
-            startBasecampDownload(walk.tabId, walk.navSeq, step.cid, step.sha256 || "", walk.siteBase, walk.requestedPath, null, walk.rootVerified, {
+            startBasecampDownload(walk.tabId, walk.navSeq, step.cid, step.sha256, walk.siteBase, walk.requestedPath, null, walk.rootVerified, {
                 purpose: "links_dir",
                 requestedPath: walk.requestedPath
             })
             return
         }
         activeWalk = null
-        var sidebarFiles = folderEntriesToSidebar(step.canonicalDir, step.folderEntries)
-        if (Logic.isBinaryDownloadPath(step.resolvedPath)) {
-            var binPd = {
-                mode: "links",
-                kind: "binary",
-                can_save: true,
-                filename: step.entry.name,
-                title: step.entry.name,
-                path: step.resolvedPath,
-                cid: step.entry.cid,
-                sha256: step.entry.sha256 || "",
-                verified: walk.rootVerified && !!step.entry.sha256,
-                html: "<p>Binary download: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p>",
-                blocks: [],
-                downloads: [{
-                    href: "cid://" + step.entry.cid,
-                    cid: step.entry.cid,
-                    sha256: step.entry.sha256 || "",
-                    path: step.resolvedPath,
-                    filename: step.entry.name,
-                    label: step.entry.name
-                }],
-                files: sidebarFiles
-            }
-            readerPageData = binPd
-            browserWindow.attachReaderPage(walk.tabId, walk.navSeq, binPd, walk.siteInfo)
+        if (!Logic.isValidSha256(step.entry.sha256)) {
+            dispatchStorageError(walk.tabId, walk.navSeq, step.entry.cid, step.resolvedPath, "Unverified file skipped — entry has no pinned SHA-256 hash.")
             return
         }
-        startBasecampDownload(walk.tabId, walk.navSeq, step.entry.cid, step.entry.sha256 || "", walk.siteBase, step.resolvedPath, sidebarFiles, walk.rootVerified, {
+        var sidebarFiles = folderEntriesToSidebar(step.canonicalDir, step.folderEntries)
+        if (Logic.isBinaryDownloadPath(step.resolvedPath)) {
+            var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p><p><a href=\"cid://" + step.entry.cid + "\" download=\"" + Logic.escapeHtml(step.entry.name) + "\">Download " + Logic.escapeHtml(step.entry.name) + "</a></p></body></html>"
+            renderHtmlStatic(walk.tabId, walk.navSeq, binHtml, Logic.createSafeMap(), {
+                mode: "links",
+                title: step.entry.name,
+                cid: step.entry.cid,
+                root_cid: walk.rootCid,
+                sha256: step.entry.sha256,
+                root_sha256: walk.rootSha256,
+                verified: walk.rootVerified,
+                onChainVerified: false,
+                siteBase: walk.siteBase,
+                path: step.resolvedPath,
+                files: sidebarFiles,
+            }, walk.siteInfo)
+            return
+        }
+        startBasecampDownload(walk.tabId, walk.navSeq, step.entry.cid, step.entry.sha256, walk.siteBase, step.resolvedPath, sidebarFiles, walk.rootVerified, {
             purpose: "page",
             fromLinks: true,
+            rootCid: walk.rootCid,
+            rootSha256: walk.rootSha256,
             requestedPath: walk.requestedPath,
             folderTitle: step.folderTitle || ""
         })
@@ -1133,116 +2677,320 @@ Item {
     function startBasecampDownload(tabId, navSeq, cid, expectedSha256, siteBase, path, manifestFiles, rootVerified, opts) {
         var extra = opts || {}
         var purpose = extra.purpose || "page"
-        var maxBytes = (purpose === "links_dir" || purpose === "image_dir") ? Logic.MAX_LINKS_LIST_BYTES : (4 * 1024 * 1024)
-        activeDownload = {
+        var expLower = String(expectedSha256 || "").trim().toLowerCase()
+        if (!Logic.isValidSha256(expLower)) {
+            if (purpose === "asset" && extra.task) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                failPrefetchTask(extra.task)
+                return
+            }
+            if (purpose === "asset_dir") {
+                failDirResolveWaiters(extra.dirWaitKey || cid)
+                return
+            }
+            activeWalk = null
+            dispatchStorageError(tabId, navSeq, cid, extra.requestedPath || path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
+            return
+        }
+        // Per-asset byte caps (Finding 16)
+        var maxBytes = 4 * 1024 * 1024
+        if (purpose === "links_dir" || purpose === "asset_dir") {
+            maxBytes = Logic.MAX_LINKS_LIST_BYTES
+        } else if (purpose === "page") {
+            maxBytes = 512 * 1024
+        } else if (extra.assetKind === "css") {
+            maxBytes = 256 * 1024
+        } else if (extra.assetKind === "image" && Logic.isSvgPath(path)) {
+            maxBytes = 64 * 1024
+        }
+        var dlAttempt = Number(extra.attempt || 0)
+        var dl = {
             tabId: tabId,
             navSeq: navSeq,
             cid: cid,
-            expectedSha256: expectedSha256 || "",
+            sessionId: cid,
+            expectedSha256: expLower,
             siteBase: siteBase,
             path: path || "/",
             requestedPath: extra.requestedPath || path || "/",
             chunks: [],
             receivedBytes: 0,
             maxBytes: maxBytes,
+            isSniffedSvg: false,
             manifestFiles: manifestFiles || null,
             rootVerified: !!rootVerified,
+            rootCid: extra.rootCid || cid,
+            rootSha256: extra.rootSha256 || "",
             purpose: purpose,
+            dirWaitKey: extra.dirWaitKey || (cid + "|" + expLower),
             fromLinks: !!extra.fromLinks,
             siteType: extra.siteType || "",
             folderTitle: extra.folderTitle || "",
-            blockIndex: extra.blockIndex !== undefined ? extra.blockIndex : -1
+            assetKind: extra.assetKind || "",
+            assetKey: extra.assetKey || "",
+            waiters: extra.task ? [Object.assign({}, extra.task, { expectedSha256: expLower })] : [],
+            attempt: dlAttempt,
+            timeoutMs: Logic.getStorageDownloadTimeoutMs(purpose, dlAttempt),
+            bgUpdate: extra.bgUpdate || null,
+            startedAt: Date.now(),
         }
-        downloadTimeoutTimer.restart()
-        callCore("lns_browser_core", "storage_download_chunks", [cid, "false", "65536", "false", "true"], function() {}, function(err) {
-            if (tabId !== root.readerTabId || navSeq !== root.readerNavSeq) return
-            downloadTimeoutTimer.stop()
-            var failedDl = activeDownload
-            activeDownload = null
-            if (failedDl && (failedDl.purpose === "image" || failedDl.purpose === "image_dir")) {
-                activeImageTask = null
-                fetchNextQueuedImage()
+
+        // Security (Finding 6 & Round 2 New 8): Only coalesce concurrent fetches when tab,
+        // navSeq, CID, purpose, assetKind, AND valid 64-hex expectedSha256 all match identically.
+        // Never overwrite an active same-CID slot for any purpose (`asset`, `asset_dir`, `page`, `links_dir`).
+        var checkActiveConflictOrCoalesce = function() {
+            var coal = Logic.findCoalesceableDownload(activeDownloads, dl)
+            if (coal) {
+                if (purpose === "asset" && extra.task) {
+                    coal.waiters.push(Object.assign({}, extra.task, { expectedSha256: expLower }))
+                }
+                return true
+            }
+            if (Logic.hasConflictingActiveDownload(activeDownloads, dl)) {
+                if (purpose === "asset" && extra.task) {
+                    noteSkippedUnverifiedAsset(tabId, navSeq)
+                    failPrefetchTask(extra.task)
+                    return true
+                }
+                if (purpose === "asset_dir") {
+                    failDirResolveWaiters(dl.dirWaitKey)
+                    return true
+                }
+                activeWalk = null
+                dispatchStorageError(
+                    tabId,
+                    navSeq,
+                    cid,
+                    extra.requestedPath || path || "/",
+                    "Conflicting concurrent download in flight for CID " + Logic.shortHash(cid)
+                )
+                return true
+            }
+            return false
+        }
+
+        if (checkActiveConflictOrCoalesce()) return
+
+        var beginNetworkFetch = function() {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            if (checkActiveConflictOrCoalesce()) return
+            ensurePeersThen(tabId, navSeq, function() {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                if (checkActiveConflictOrCoalesce()) return
+                dl.startedAt = Date.now()
+                var dlId = Logic.registerActiveDownload(activeDownloads, dl)
+                if (!downloadSweepTimer.running) downloadSweepTimer.start()
+                // Security (Finding 11): Reader downloads use isPrivate=true, advertise=false.
+                callCore("lns_browser_core", "storage_download_chunks", [cid, "false", "65536", "true", "false"], function() {}, function(err) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    var failedDl = Logic.removeActiveDownload(activeDownloads, dlId)
+                    if (!hasActiveDownloads()) downloadSweepTimer.stop()
+                    if (purpose === "asset") {
+                        failAssetDownloadWaiters(failedDl || dl)
+                        return
+                    }
+                    if (purpose === "asset_dir") {
+                        failDirResolveWaiters(dl.dirWaitKey)
+                        return
+                    }
+                    handleStorageFetchFailure(failedDl || dl, err)
+                }, dl.timeoutMs + 5000)
+            })
+        }
+
+        // Check persistent verified on-disk cache strictly by SHA-256 (never by CID alone)
+        if (!extra.skipDiskCache && bridgeReady && (purpose === "page" || purpose === "links_dir" || purpose === "asset_dir")) {
+            callCore("lns_browser_core", "cache_get_verified", ["", expLower, "blob"], function(res) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                if (res && res.hit && typeof res.base64 === "string" && res.base64.length > 0) {
+                    finishBasecampDownloadBytes(dl, Logic.base64ToBytes(res.base64), true)
+                    return
+                }
+                beginNetworkFetch()
+            }, function() {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                beginNetworkFetch()
+            }, 5000)
+            return
+        }
+
+        beginNetworkFetch()
+    }
+
+    function finishVerifiedBinaryAssetViaCore(dl) {
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        var expSha = String(dl.expectedSha256 || "").trim().toLowerCase()
+        var rawWaiters = (dl.waiters && dl.waiters.length > 0)
+            ? dl.waiters
+            : [{ kind: dl.assetKind, key: dl.assetKey, tabId: dl.tabId, navSeq: dl.navSeq, taskId: "", expectedSha256: expSha }]
+        var waiters = []
+        for (var wi = 0; wi < rawWaiters.length; wi++) {
+            var wt = rawWaiters[wi]
+            var wExp = String((wt && wt.expectedSha256) || "").trim().toLowerCase()
+            if (Logic.isValidSha256(wExp) && wExp === expSha) {
+                waiters.push(wt)
+            } else {
+                noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                failPrefetchTask(wt)
+            }
+        }
+        if (waiters.length === 0) return
+
+        // Security (Round 2 Finding 16 & New 3/4): Offload base64 decode, SHA-256 verification,
+        // image dimension check, and font SFNT name-table isolation to Rust so large binary
+        // assets never block the Qt GUI thread in pure JS.
+        callCore("lns_browser_core", "cache_put_verified_chunks", [JSON.stringify(dl.chunks), expSha, dl.assetKind], function(res) {
+            if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+            if (!res || !res.file_url || String(res.file_url).indexOf("file://") !== 0 || String(res.sha256 || "").toLowerCase() !== expSha) {
+                noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                failAssetDownloadWaiters(dl)
                 return
             }
-            activeWalk = null
-            browserWindow.attachTabStorageError(tabId, navSeq, cid, extra.requestedPath || path || "/", err)
-        }, 30000)
+            if (dl.assetKind === "image") {
+                var natW = Number(res.width || 0) || null
+                var natH = Number(res.height || 0) || null
+                var imgPatch = { file_url: String(res.file_url), natural_width: natW, natural_height: natH }
+                Logic.boundedCacheSet(imageCache, expSha, { file_url: imgPatch.file_url, natural_width: natW, natural_height: natH, sha256: expSha })
+                for (var i = 0; i < waiters.length; i++) {
+                    applyVerifiedImageToTab(waiters[i].tabId, waiters[i].navSeq, waiters[i].key, imgPatch)
+                    completePrefetchTask(waiters[i])
+                }
+                return
+            }
+            if (dl.assetKind === "font") {
+                if (!Logic.isPrivateSiteFontName(res.private_family)) {
+                    noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                    failAssetDownloadWaiters(dl)
+                    return
+                }
+                var fontPatch = { file_url: String(res.file_url), private_family: String(res.private_family) }
+                Logic.boundedCacheSet(fontCache, expSha, { file_url: fontPatch.file_url, private_family: fontPatch.private_family, sha256: expSha })
+                for (var f = 0; f < waiters.length; f++) {
+                    applyVerifiedFontToTab(waiters[f].tabId, waiters[f].navSeq, waiters[f].key, fontPatch)
+                    completePrefetchTask(waiters[f])
+                }
+                return
+            }
+            failAssetDownloadWaiters(dl)
+        }, function() {
+            noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+            failAssetDownloadWaiters(dl)
+        }, 20000)
     }
 
     function finishBasecampDownload(dl) {
-        if (dl.tabId !== root.readerTabId || dl.navSeq !== root.readerNavSeq) return
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        var looksSvg = dl.purpose === "asset" && dl.assetKind === "image" && (
+            Logic.isSvgPath(dl.path) ||
+            dl.isSniffedSvg ||
+            (dl.chunks.length > 0 && Logic.isSvgBytes(Logic.base64ToBytes(String(dl.chunks[0]).slice(0, 1400))))
+        )
+        if (bridgeReady && dl.purpose === "asset" && (dl.assetKind === "font" || (dl.assetKind === "image" && !looksSvg))) {
+            finishVerifiedBinaryAssetViaCore(dl)
+            return
+        }
         var allBytes = []
         var maxBytes = dl.maxBytes || (4 * 1024 * 1024)
         for (var i = 0; i < dl.chunks.length; i++) {
             var part = Logic.base64ToBytes(dl.chunks[i])
             if (allBytes.length + part.length > maxBytes) {
-                if (dl.purpose === "image" || dl.purpose === "image_dir") {
-                    activeImageTask = null
-                    fetchNextQueuedImage()
+                if (dl.purpose === "asset") {
+                    failAssetDownloadWaiters(dl)
+                    return
+                }
+                if (dl.purpose === "asset_dir") {
+                    failDirResolveWaiters(dl.dirWaitKey || dl.cid)
+                    return
+                }
+                if (dl.bgUpdate) {
+                    handleBackgroundUpdateFailure(dl, "Download exceeds limit of " + maxBytes + " bytes", true)
                     return
                 }
                 activeWalk = null
-                browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "Download exceeds limit of " + maxBytes + " bytes")
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "Download exceeds limit of " + maxBytes + " bytes")
                 return
             }
             for (var j = 0; j < part.length; j++) allBytes.push(part[j])
         }
-        if (allBytes.length === 0) {
-            if (dl.purpose === "image" || dl.purpose === "image_dir") {
-                activeImageTask = null
-                fetchNextQueuedImage()
+        finishBasecampDownloadBytes(dl, allBytes, false)
+    }
+
+    function persistVerifiedBlobToDisk(_cid, allBytes, expectedSha256, kind) {
+        if (!bridgeReady || !Logic.isValidSha256(expectedSha256)) return
+        var b64 = Logic.bytesToBase64(allBytes)
+        callCore("lns_browser_core", "cache_put_verified", ["", b64, expectedSha256, kind || "blob"], function() {}, function() {}, 10000)
+    }
+
+    function finishBasecampDownloadBytes(dl, allBytes, fromDiskCache) {
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (dl.bgUpdate && dl.bgUpdate !== root.activeBgUpdate) return
+        if (!allBytes || allBytes.length === 0) {
+            if (dl.purpose === "asset") {
+                failAssetDownloadWaiters(dl)
                 return
             }
-            activeWalk = null
-            browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "empty payload")
+            if (dl.purpose === "asset_dir") {
+                failDirResolveWaiters(dl.dirWaitKey || dl.cid)
+                return
+            }
+            if (dl.bgUpdate) {
+                handleBackgroundUpdateFailure(dl, "empty payload", false)
+                return
+            }
+            handleStorageFetchFailure(dl, "empty payload")
             return
         }
         var actualHash = Logic.sha256HexBytes(allBytes)
-        var verified = false
-        if (dl.expectedSha256 && dl.expectedSha256.length === 64) {
-            if (actualHash !== dl.expectedSha256.toLowerCase()) {
-                if (dl.purpose === "image" || dl.purpose === "image_dir") {
-                    activeImageTask = null
-                    fetchNextQueuedImage()
-                    return
-                }
-                activeWalk = null
-                browserWindow.attachTabStorageError(
-                    dl.tabId,
-                    dl.navSeq,
-                    dl.cid,
-                    dl.requestedPath || dl.path || "/",
-                    "SHA-256 mismatch: expected " + Logic.shortHash(dl.expectedSha256) + ", got " + Logic.shortHash(actualHash)
-                )
+        if (!Logic.isValidSha256(dl.expectedSha256) || actualHash !== dl.expectedSha256.toLowerCase()) {
+            if (dl.purpose === "asset") {
+                noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                failAssetDownloadWaiters(dl)
                 return
             }
-            verified = true
-        }
-
-        if (dl.purpose === "image") {
-            var mime = Logic.sniffImageMimeBytes(allBytes)
-            if (mime) {
-                var uri = "data:" + mime + ";base64," + Logic.bytesToBase64(allBytes)
-                Logic.safeMapSet(imageCache, dl.cid, { uri: uri, sha256: actualHash })
-                applyImageDataUri(dl.blockIndex, uri)
+            if (dl.purpose === "asset_dir") {
+                noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                failDirResolveWaiters(dl.dirWaitKey || dl.cid)
+                return
             }
-            activeImageTask = null
-            fetchNextQueuedImage()
+            var mismatchMsg = "SHA-256 mismatch: expected " + Logic.shortHash(dl.expectedSha256) + ", got " + Logic.shortHash(actualHash)
+            if (dl.bgUpdate) {
+                handleBackgroundUpdateFailure(dl, mismatchMsg, true)
+                return
+            }
+            activeWalk = null
+            dispatchStorageError(
+                dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/",
+                mismatchMsg
+            )
+            return
+        }
+        if (dl.bgUpdate) {
+            finishBackgroundUpdateBytes(dl, allBytes, actualHash, fromDiskCache)
+            return
+        }
+        var verified = true
+
+        // Sub-asset completion: CSS stylesheet, image/SVG, or `@font-face` font
+        if (dl.purpose === "asset") {
+            handleVerifiedAssetBytes(dl, allBytes, actualHash, verified)
             return
         }
 
-        if (dl.purpose === "image_dir") {
-            var imgDirUtf8 = Logic.bytesToUtf8Strict(allBytes)
-            if (imgDirUtf8.ok) {
-                var imgDir = Logic.parseLinksList(imgDirUtf8.text)
-                if (imgDir.ok) {
-                    Logic.safeMapSet(linksCache, dl.cid, { list: imgDir, sha256: actualHash })
-                    stepImageResolve(imgDir)
+        if (dl.purpose === "asset_dir") {
+            var dirUtf8 = Logic.bytesToUtf8Strict(allBytes)
+            if (dirUtf8.ok) {
+                var parsedDir = Logic.parseLinksList(dirUtf8.text)
+                if (parsedDir.ok) {
+                    // Security (Finding 10): Key strictly by verified SHA-256 content hash.
+                    Logic.boundedCacheSet(linksCache, actualHash, { list: parsedDir, sha256: actualHash })
+                    if (!fromDiskCache) {
+                        persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+                    }
+                    resumeDirResolveWaiters(dl.dirWaitKey || dl.cid, parsedDir)
                     return
                 }
             }
-            activeImageTask = null
-            fetchNextQueuedImage()
+            failDirResolveWaiters(dl.dirWaitKey || dl.cid)
             return
         }
 
@@ -1252,18 +3000,21 @@ Item {
         if (dl.purpose === "links_dir" || (!dl.manifestFiles && !dl.fromLinks && (dl.siteType === "links" || (strictDecoded.ok && Logic.isLinksListText(strictDecoded.text))))) {
             if (!strictDecoded.ok) {
                 activeWalk = null
-                browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "invalid UTF-8 in lns-links/1 list: " + strictDecoded.error)
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "invalid UTF-8 in lns-links/1 list: " + strictDecoded.error)
                 return
             }
             var parsedList = Logic.parseLinksList(strictDecoded.text)
             if (!parsedList.ok) {
                 activeWalk = null
-                browserWindow.attachTabStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "invalid lns-links/1 list: " + parsedList.error)
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", "invalid lns-links/1 list: " + parsedList.error)
                 return
             }
-            Logic.safeMapSet(linksCache, dl.cid, { list: parsedList, sha256: actualHash })
+            Logic.boundedCacheSet(linksCache, actualHash, { list: parsedList, sha256: actualHash })
+            if (!fromDiskCache) {
+                persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+            }
             if (activeWalk === null) {
-                startLinksWalkReader(dl.tabId, dl.navSeq, parsedList, dl.siteBase, dl.path || "/", dl.cid, actualHash, verified, readerSiteInfo)
+                startLinksWalk(dl.tabId, dl.navSeq, parsedList, dl.siteBase, dl.path || "/", dl.cid, actualHash, true, readerSiteInfo)
             } else {
                 activeWalk.rootVerified = activeWalk.rootVerified && verified
                 advanceLinksWalk(parsedList)
@@ -1274,6 +3025,11 @@ Item {
         if (!dl.manifestFiles && !dl.fromLinks) {
             var manifest = Logic.tryParseManifestJson(text)
             if (manifest) {
+                if (!fromDiskCache) {
+                    persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+                }
+                activeManifest = manifest
+                activeRootList = null
                 var filesList = []
                 for (var p in manifest.files) {
                     filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
@@ -1281,136 +3037,680 @@ Item {
                 var wantPath = dl.path && dl.path !== "/" ? dl.path : (manifest.index || "/index.html")
                 var entry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
                 if (!entry || !entry.cid) {
-                    browserWindow.attachTabNotFound(dl.tabId, dl.navSeq, wantPath, dl.siteBase, false)
+                    dispatchNotFound(dl.tabId, dl.navSeq, wantPath, dl.siteBase, false)
                     return
                 }
-                startBasecampDownload(dl.tabId, dl.navSeq, entry.cid, entry.sha256 || "", dl.siteBase, wantPath, filesList, verified, {
+                if (!Logic.isValidSha256(entry.sha256)) {
+                    dispatchStorageError(dl.tabId, dl.navSeq, entry.cid, wantPath, "Unverified file skipped — manifest entry has no pinned SHA-256 hash.")
+                    return
+                }
+                startBasecampDownload(dl.tabId, dl.navSeq, entry.cid, entry.sha256, dl.siteBase, wantPath, filesList, verified, {
                     purpose: "page",
+                    rootCid: dl.cid,
+                    rootSha256: actualHash,
                     requestedPath: wantPath
                 })
                 return
             }
             if (dl.path && dl.path !== "/" && dl.path !== "/index.html") {
-                browserWindow.attachTabNotFound(dl.tabId, dl.navSeq, dl.path, dl.siteBase, true)
+                dispatchNotFound(dl.tabId, dl.navSeq, dl.path, dl.siteBase, true)
                 return
             }
         }
 
-        renderHtmlSafelyReader(dl.tabId, dl.navSeq, text, {
+        // Persist verified page HTML/Markdown to disk cache (never write unverified bytes)
+        if (!fromDiskCache) {
+            persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+        }
+
+        var pageMeta = {
             mode: dl.fromLinks ? "links" : (dl.manifestFiles ? "manifest" : "single"),
             title: dl.folderTitle || "",
             cid: dl.cid,
+            root_cid: dl.rootCid || dl.cid,
             sha256: actualHash,
+            root_sha256: dl.rootSha256 || actualHash,
             verified: (dl.fromLinks || dl.manifestFiles) ? (dl.rootVerified && verified) : verified,
+            onChainVerified: false,
             siteBase: dl.siteBase,
             path: dl.path,
             files: dl.manifestFiles || []
-        }, readerSiteInfo)
+        }
+        beginHtmlRenderWithParallelAssets(dl.tabId, dl.navSeq, text, pageMeta, readerSiteInfo)
     }
 
-    function queuePageImages() {
-        if (storageBackend !== "basecamp" || !basecampStorageReady || !readerPageData) return
-        var blocks = Logic.toArray(readerPageData.blocks)
-        var queue = []
-        var changed = false
-        for (var i = 0; i < blocks.length; i++) {
-            var b = blocks[i]
-            if (!b || b.kind !== "image" || b.data_uri) continue
-            if (b.src_cid) {
-                var cachedImg = Logic.getCachedImageEntry(imageCache, b.src_cid, "")
-                if (cachedImg.hit) {
-                    blocks[i] = Object.assign({}, b, { data_uri: cachedImg.uri })
-                    changed = true
-                    continue
-                }
+    // ── Bounded Parallel Prefetch & Fast HTML+CSS First Paint ────────────
+    function beginHtmlRenderWithParallelAssets(tabId, navSeq, rawHtml, meta, siteInfoObj) {
+        var canFetchSiteAssets = (storageBackend === "basecamp" && basecampStorageReady)
+        var htmlSheets = canFetchSiteAssets ? Logic.extractHtmlStylesheetRefs(rawHtml, meta.path || "/") : []
+        var htmlImages = canFetchSiteAssets ? Logic.extractHtmlImageRefs(rawHtml, meta.path || "/") : []
+
+        // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
+        var fetchableSheets = []
+        for (var i = 0; i < htmlSheets.length; i++) {
+            var s = htmlSheets[i]
+            if (s.src_cid) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                continue
             }
-            if (b.src_cid || (b.src_path && activeRootList)) {
-                queue.push({ blockIndex: i, srcCid: b.src_cid || "", srcPath: b.src_path || "" })
+            if (s.src_path && (activeRootList || activeManifest)) {
+                fetchableSheets.push(s)
             }
         }
-        if (changed) {
-            readerPageData = Object.assign({}, readerPageData, { blocks: blocks })
-            browserWindow.attachReaderPage(readerTabId, readerNavSeq, readerPageData, readerSiteInfo)
+        var fetchableImages = []
+        for (var j = 0; j < htmlImages.length; j++) {
+            var im = htmlImages[j]
+            if (im.src_cid) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                continue
+            }
+            if (im.src_path && (activeRootList || activeManifest)) {
+                fetchableImages.push(im)
+            }
         }
-        pendingImages = queue
-        activeImageTask = null
-        fetchNextQueuedImage()
+
+        if (fetchableSheets.length === 0) {
+            renderHtmlStatic(tabId, navSeq, rawHtml, Logic.createSafeMap(), meta, siteInfoObj)
+            for (var k = 0; k < fetchableImages.length; k++) {
+                Logic.enqueuePrefetchTask(prefetchPool, {
+                    kind: "image",
+                    key: fetchableImages[k].key,
+                    srcCid: "",
+                    srcPath: fetchableImages[k].src_path || "",
+                    tabId: tabId,
+                    navSeq: navSeq,
+                })
+            }
+            pumpPrefetchPool()
+            return
+        }
+
+        // Wait for linked stylesheets in parallel (bounded at 6) while starting image fetches concurrently;
+        // render immediately once stylesheets settle (or when cssWaitTimer fires as a safety fallback).
+        var expectedKeys = []
+        for (var m = 0; m < fetchableSheets.length; m++) {
+            expectedKeys.push(fetchableSheets[m].key)
+        }
+        pendingCssRender = {
+            tabId: tabId,
+            navSeq: navSeq,
+            rawHtml: rawHtml,
+            meta: meta,
+            siteInfo: siteInfoObj,
+            expectedKeys: expectedKeys,
+            settledKeys: Logic.createSafeMap(),
+            stylesheetsMap: Logic.createSafeMap(),
+        }
+        cssWaitTimer.restart()
+
+        for (var sIdx = 0; sIdx < fetchableSheets.length; sIdx++) {
+            Logic.enqueuePrefetchTask(prefetchPool, {
+                kind: "css",
+                key: fetchableSheets[sIdx].key,
+                srcCid: "",
+                srcPath: fetchableSheets[sIdx].src_path || "",
+                tabId: tabId,
+                navSeq: navSeq,
+            })
+        }
+        for (var imIdx = 0; imIdx < fetchableImages.length; imIdx++) {
+            Logic.enqueuePrefetchTask(prefetchPool, {
+                kind: "image",
+                key: fetchableImages[imIdx].key,
+                srcCid: "",
+                srcPath: fetchableImages[imIdx].src_path || "",
+                tabId: tabId,
+                navSeq: navSeq,
+            })
+        }
+        pumpPrefetchPool()
     }
 
-    function fetchNextQueuedImage() {
-        if (activeImageTask !== null || activeDownload !== null) return
-        if (!pendingImages || pendingImages.length === 0) return
-        var next = pendingImages.shift()
-        if (next.srcCid) {
-            var cachedImg = Logic.getCachedImageEntry(imageCache, next.srcCid, "")
-            if (cachedImg.hit) {
-                applyImageDataUri(next.blockIndex, cachedImg.uri)
-                fetchNextQueuedImage()
+    function maybeFlushPendingCssRender() {
+        var p = pendingCssRender
+        if (!p) return
+        for (var i = 0; i < p.expectedKeys.length; i++) {
+            if (!Logic.safeMapGet(p.settledKeys, p.expectedKeys[i])) return
+        }
+        flushPendingCssRender(false)
+    }
+
+    function flushPendingCssRender(fromTimer) {
+        var p = pendingCssRender
+        if (!p) return
+        cssWaitTimer.stop()
+        pendingCssRender = null
+        if (p.tabId !== root.activeNavTabId || p.navSeq !== root.activeNavSeq) return
+        renderHtmlStatic(p.tabId, p.navSeq, p.rawHtml, p.stylesheetsMap, p.meta, p.siteInfo)
+    }
+
+    function onCssAssetResolved(tabId, navSeq, key, cssText) {
+        var p = pendingCssRender
+        if (p && p.tabId === tabId && p.navSeq === navSeq) {
+            Logic.safeMapSet(p.stylesheetsMap, key, cssText)
+            Logic.safeMapSet(p.settledKeys, key, true)
+            maybeFlushPendingCssRender()
+            return
+        }
+        applyVerifiedCssToTab(tabId, navSeq, key, cssText)
+    }
+
+    function onCssAssetFailed(tabId, navSeq, key) {
+        var p = pendingCssRender
+        if (p && p.tabId === tabId && p.navSeq === navSeq) {
+            Logic.safeMapSet(p.settledKeys, key, true)
+            maybeFlushPendingCssRender()
+        }
+    }
+
+    // ── Verified Site Sub-Asset Queue (Stylesheets, Images, `@font-face` Fonts) ─
+    function queueStaticAssetsForTab(tabId, navSeq, doc) {
+        if (storageBackend !== "basecamp" || !basecampStorageReady || !doc) return
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        if (!prefetchPool) prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
+
+        // 1. Linked site stylesheets (site-local verified paths only; refuse unpinned cid://)
+        var sheets = Logic.toArray(doc.stylesheets)
+        for (var i = 0; i < sheets.length; i++) {
+            var sKey = Logic.assetRefKey(sheets[i])
+            if (!sKey || Logic.safeMapGet(t.stylesheetsMap, sKey) !== undefined) continue
+            if (sheets[i].src_cid) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                continue
+            }
+            if (sheets[i].src_path && (activeRootList || activeManifest)) {
+                Logic.enqueuePrefetchTask(prefetchPool, {
+                    kind: "css",
+                    key: sKey,
+                    srcCid: "",
+                    srcPath: sheets[i].src_path || "",
+                    tabId: tabId,
+                    navSeq: navSeq,
+                })
+            }
+        }
+
+        // 2. Site images (raster -> verified file://, SVG -> safe Canvas ops; refuse unpinned cid://)
+        var imgs = Logic.toArray(doc.images)
+        for (var j = 0; j < imgs.length; j++) {
+            var iKey = Logic.assetRefKey(imgs[j])
+            if (!iKey || Logic.safeMapGet(t.imageDataMap, iKey) !== undefined) continue
+            if (imgs[j].src_cid) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                continue
+            }
+            if (imgs[j].src_path && (activeRootList || activeManifest)) {
+                Logic.enqueuePrefetchTask(prefetchPool, {
+                    kind: "image",
+                    key: iKey,
+                    srcCid: "",
+                    srcPath: imgs[j].src_path || "",
+                    tabId: tabId,
+                    navSeq: navSeq,
+                })
+            }
+        }
+
+        // 3. Site `@font-face` fonts (verified file:// only; refuse unpinned cid://)
+        var fts = Logic.toArray(doc.fonts)
+        for (var k = 0; k < fts.length; k++) {
+            if (!fts[k] || fts[k].file_url) continue
+            var fKey = Logic.assetRefKey(fts[k])
+            if (!fKey || Logic.safeMapGet(t.fontUrlMap, fKey) !== undefined) continue
+            if (fts[k].src_cid) {
+                noteSkippedUnverifiedAsset(tabId, navSeq)
+                continue
+            }
+            if (fts[k].src_path && (activeRootList || activeManifest)) {
+                Logic.enqueuePrefetchTask(prefetchPool, {
+                    kind: "font",
+                    key: fKey,
+                    srcCid: "",
+                    srcPath: fts[k].src_path || "",
+                    tabId: tabId,
+                    navSeq: navSeq,
+                })
+            }
+        }
+
+        pumpPrefetchPool()
+    }
+
+    function completePrefetchTask(task) {
+        if (task && task.taskId && prefetchPool) {
+            Logic.finishPrefetchTask(prefetchPool, task.taskId)
+        }
+        pumpPrefetchPool()
+    }
+
+    function failPrefetchTask(task) {
+        if (task && task.kind === "css") {
+            onCssAssetFailed(task.tabId, task.navSeq, task.key)
+        }
+        completePrefetchTask(task)
+    }
+
+    function failAssetDownloadWaiters(dl) {
+        var waiters = (dl && dl.waiters && dl.waiters.length > 0) ? dl.waiters : []
+        for (var i = 0; i < waiters.length; i++) {
+            failPrefetchTask(waiters[i])
+        }
+        if (waiters.length === 0) pumpPrefetchPool()
+    }
+
+    function pumpPrefetchPool() {
+        if (!prefetchPool) return
+        var batch = Logic.takeNextPrefetchBatch(prefetchPool)
+        for (var i = 0; i < batch.length; i++) {
+            startPrefetchTask(batch[i])
+        }
+    }
+
+    function startPrefetchTask(task) {
+        if (!task || task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+            completePrefetchTask(task)
+            return
+        }
+        // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
+        if (task.srcCid) {
+            noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
+            failPrefetchTask(task)
+            return
+        }
+        if (task.srcPath && activeManifest && activeManifest.files) {
+            var mEntry = activeManifest.files[task.srcPath]
+            if (mEntry && mEntry.cid && Logic.isValidSha256(mEntry.sha256)) {
+                startAssetCidDownload(task, mEntry.cid, mEntry.sha256)
                 return
             }
-            activeImageTask = { blockIndex: next.blockIndex, cid: next.srcCid, expectedSha256: "" }
-            startBasecampDownload(readerTabId, readerNavSeq, next.srcCid, "", readerSiteBase, next.srcPath || "/", null, false, {
-                purpose: "image",
-                blockIndex: next.blockIndex
-            })
+            noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
+            failPrefetchTask(task)
             return
         }
-        if (next.srcPath && activeRootList) {
-            var norm = Logic.normalizePath(next.srcPath)
-            if (!norm.ok) { fetchNextQueuedImage(); return }
-            activeImageTask = { blockIndex: next.blockIndex, segments: norm.segments, trailingSlash: norm.trailingSlash, stepIndex: 0, depth: 0 }
-            stepImageResolve(activeRootList)
+        if (task.srcPath && activeRootList) {
+            var norm = Logic.normalizePath(task.srcPath)
+            if (!norm.ok) {
+                failPrefetchTask(task)
+                return
+            }
+            task.segments = norm.segments
+            task.trailingSlash = norm.trailingSlash
+            task.stepIndex = 0
+            task.depth = 0
+            stepAssetResolveTask(task, activeRootList)
             return
         }
-        fetchNextQueuedImage()
+        failPrefetchTask(task)
     }
 
-    function stepImageResolve(list) {
-        var task = activeImageTask
-        if (!task) return
+    function stepAssetResolveTask(task, list) {
+        if (!task || task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+            completePrefetchTask(task)
+            return
+        }
         var step = Logic.stepLinksResolve(list, task.segments, task.stepIndex, task.trailingSlash)
         if (step.action === "found") {
-            var cachedImg = Logic.getCachedImageEntry(imageCache, step.entry.cid, step.entry.sha256 || "")
-            if (cachedImg.mismatch) { activeImageTask = null; fetchNextQueuedImage(); return }
-            if (cachedImg.hit) {
-                var idx = task.blockIndex
-                activeImageTask = null
-                applyImageDataUri(idx, cachedImg.uri)
-                fetchNextQueuedImage()
+            if (!Logic.isValidSha256(step.entry.sha256)) {
+                noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
+                failPrefetchTask(task)
                 return
             }
-            task.cid = step.entry.cid
-            task.expectedSha256 = step.entry.sha256 || ""
-            startBasecampDownload(readerTabId, readerNavSeq, step.entry.cid, step.entry.sha256 || "", readerSiteBase, step.resolvedPath, null, false, {
-                purpose: "image",
-                blockIndex: task.blockIndex
-            })
+            startAssetCidDownload(task, step.entry.cid, step.entry.sha256)
             return
         }
         if (step.action === "fetch_dir") {
             task.depth += 1
-            if (task.depth > Logic.MAX_LINKS_DEPTH) { activeImageTask = null; fetchNextQueuedImage(); return }
+            if (task.depth > Logic.MAX_LINKS_DEPTH) {
+                failPrefetchTask(task)
+                return
+            }
+            if (!Logic.isValidSha256(step.sha256)) {
+                noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
+                failPrefetchTask(task)
+                return
+            }
             task.stepIndex = step.nextIndex
-            var cachedDir = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256 || "")
-            if (cachedDir.mismatch) { activeImageTask = null; fetchNextQueuedImage(); return }
-            if (cachedDir.hit) { stepImageResolve(cachedDir.list); return }
-            startBasecampDownload(readerTabId, readerNavSeq, step.cid, step.sha256 || "", readerSiteBase, "/" + task.segments.join("/"), null, false, { purpose: "image_dir" })
+            var cachedDir = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+            if (cachedDir.hit) {
+                stepAssetResolveTask(task, cachedDir.list)
+                return
+            }
+            var waitKey = step.cid + "|" + step.sha256.toLowerCase()
+            var waiting = Logic.safeMapGet(pendingDirResolves, waitKey)
+            if (waiting) {
+                waiting.push(task)
+                return
+            }
+            Logic.safeMapSet(pendingDirResolves, waitKey, [task])
+            startBasecampDownload(task.tabId, task.navSeq, step.cid, step.sha256, readerSiteBase, "/" + task.segments.join("/"), null, false, {
+                purpose: "asset_dir",
+                dirWaitKey: waitKey,
+            })
             return
         }
-        activeImageTask = null
-        fetchNextQueuedImage()
+        failPrefetchTask(task)
     }
 
-    function applyImageDataUri(blockIndex, dataUri) {
-        if (!readerPageData || !dataUri) return
-        var blocks = Logic.toArray(readerPageData.blocks).slice()
-        if (blockIndex < 0 || blockIndex >= blocks.length) return
-        blocks[blockIndex] = Object.assign({}, blocks[blockIndex], { data_uri: dataUri })
-        readerPageData = Object.assign({}, readerPageData, { blocks: blocks })
-        browserWindow.attachReaderPage(readerTabId, readerNavSeq, readerPageData, readerSiteInfo)
+    function resumeDirResolveWaiters(dirWaitKey, parsedDir) {
+        var waiters = Logic.safeMapGet(pendingDirResolves, dirWaitKey)
+        if (waiters) delete pendingDirResolves[dirWaitKey]
+        if (!waiters) return
+        for (var i = 0; i < waiters.length; i++) {
+            stepAssetResolveTask(waiters[i], parsedDir)
+        }
     }
 
-    // ── Publish & Settings (Preserved Intact) ────────────────────────────
+    function failDirResolveWaiters(dirWaitKey) {
+        var waiters = Logic.safeMapGet(pendingDirResolves, dirWaitKey)
+        if (waiters) delete pendingDirResolves[dirWaitKey]
+        if (!waiters) return
+        for (var i = 0; i < waiters.length; i++) {
+            failPrefetchTask(waiters[i])
+        }
+    }
+
+    function applySvgTextToTasks(_cid, actualHash, svgText, tasks) {
+        var finishAll = function(svgPatch) {
+            if (svgPatch && svgPatch.kind === "svg" && Logic.toArray(svgPatch.ops).length > 0) {
+                Logic.boundedCacheSet(imageCache, actualHash, { svg: svgPatch, sha256: actualHash })
+                for (var i = 0; i < tasks.length; i++) {
+                    applyVerifiedImageToTab(tasks[i].tabId, tasks[i].navSeq, tasks[i].key, svgPatch)
+                    completePrefetchTask(tasks[i])
+                }
+            } else {
+                for (var j = 0; j < tasks.length; j++) {
+                    failPrefetchTask(tasks[j])
+                }
+            }
+        }
+        if (bridgeReady) {
+            callCore("lns_browser_core", "parse_svg_bytes", [svgText, "#18202c"], function(res) {
+                finishAll(res)
+            }, function() {
+                finishAll(Logic.parseStandaloneSvgToNodePatch(svgText, "#18202c"))
+            }, 8000)
+        } else {
+            finishAll(Logic.parseStandaloneSvgToNodePatch(svgText, "#18202c"))
+        }
+    }
+
+    function startAssetCidDownload(task, cid, expectedSha) {
+        if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+            completePrefetchTask(task)
+            return
+        }
+        if (!Logic.isValidSha256(expectedSha)) {
+            noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
+            failPrefetchTask(task)
+            return
+        }
+        var expSha = String(expectedSha).trim().toLowerCase()
+
+        // 1. In-memory verified cache check (strictly keyed by lowercased 64-hex SHA-256)
+        if (task.kind === "image") {
+            var imgHit = Logic.getCachedImageEntry(imageCache, cid, expSha)
+            if (imgHit.hit) {
+                if (imgHit.svg) {
+                    applyVerifiedImageToTab(task.tabId, task.navSeq, task.key, imgHit.svg)
+                    completePrefetchTask(task)
+                    return
+                }
+                if (imgHit.file_url) {
+                    var rawImgEnt = Logic.safeMapGet(imageCache, expSha)
+                    var imgPatchMem = {
+                        file_url: imgHit.file_url,
+                        natural_width: (rawImgEnt && rawImgEnt.natural_width) || null,
+                        natural_height: (rawImgEnt && rawImgEnt.natural_height) || null
+                    }
+                    applyVerifiedImageToTab(task.tabId, task.navSeq, task.key, imgPatchMem)
+                    completePrefetchTask(task)
+                    return
+                }
+            }
+        }
+        if (task.kind === "font") {
+            var fEntry = Logic.safeMapGet(fontCache, expSha)
+            if (fEntry && fEntry.file_url && fEntry.sha256 === expSha && Logic.isPrivateSiteFontName(fEntry.private_family)) {
+                applyVerifiedFontToTab(task.tabId, task.navSeq, task.key, { file_url: fEntry.file_url, private_family: fEntry.private_family })
+                completePrefetchTask(task)
+                return
+            }
+        }
+        if (task.kind === "css") {
+            var cEntry = Logic.safeMapGet(cssCache, expSha)
+            if (cEntry && typeof cEntry.text === "string" && cEntry.sha256 === expSha) {
+                onCssAssetResolved(task.tabId, task.navSeq, task.key, cEntry.text)
+                completePrefetchTask(task)
+                return
+            }
+        }
+
+        var fetchFromStorage = function() {
+            if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+                completePrefetchTask(task)
+                return
+            }
+            startBasecampDownload(task.tabId, task.navSeq, cid, expSha, readerSiteBase, task.srcPath || "/", null, false, {
+                purpose: "asset",
+                assetKind: task.kind,
+                assetKey: task.key,
+                task: task,
+                skipDiskCache: true,
+            })
+        }
+
+        // 2. Persistent verified disk cache check (strictly by SHA-256; core re-hashes on every read)
+        if (bridgeReady) {
+            var isSvg = task.kind === "image" && Logic.isSvgPath(task.srcPath)
+            var diskKind = task.kind === "font" ? "font" : (task.kind === "image" && !isSvg ? "image" : "blob")
+            callCore("lns_browser_core", "cache_get_verified", ["", expSha, diskKind], function(res) {
+                if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+                    completePrefetchTask(task)
+                    return
+                }
+                if (res && res.hit && res.sha256 === expSha) {
+                    if (task.kind === "font" && res.file_url && Logic.isPrivateSiteFontName(res.private_family)) {
+                        var fontHit = { file_url: String(res.file_url), private_family: String(res.private_family) }
+                        Logic.boundedCacheSet(fontCache, expSha, { file_url: fontHit.file_url, private_family: fontHit.private_family, sha256: expSha })
+                        applyVerifiedFontToTab(task.tabId, task.navSeq, task.key, fontHit)
+                        completePrefetchTask(task)
+                        return
+                    }
+                    if (task.kind === "image" && !isSvg && res.file_url) {
+                        var diskW = Number(res.width || 0) || null
+                        var diskH = Number(res.height || 0) || null
+                        var imgDisk = { file_url: String(res.file_url), natural_width: diskW, natural_height: diskH }
+                        Logic.boundedCacheSet(imageCache, expSha, { file_url: imgDisk.file_url, natural_width: diskW, natural_height: diskH, sha256: expSha })
+                        applyVerifiedImageToTab(task.tabId, task.navSeq, task.key, imgDisk)
+                        completePrefetchTask(task)
+                        return
+                    }
+                    if (task.kind === "image" && isSvg && typeof res.text === "string" && res.text.length > 0 && res.text.length <= 65536) {
+                        applySvgTextToTasks("", expSha, res.text, [task])
+                        return
+                    }
+                    if (task.kind === "css" && typeof res.text === "string") {
+                        Logic.boundedCacheSet(cssCache, expSha, { text: res.text, sha256: expSha })
+                        onCssAssetResolved(task.tabId, task.navSeq, task.key, res.text)
+                        completePrefetchTask(task)
+                        return
+                    }
+                }
+                fetchFromStorage()
+            }, function() {
+                fetchFromStorage()
+            }, 5000)
+            return
+        }
+
+        fetchFromStorage()
+    }
+
+    function handleVerifiedAssetBytes(dl, allBytes, actualHash, isVerified) {
+        if (!isVerified || !Logic.isValidSha256(actualHash)) {
+            noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+            failAssetDownloadWaiters(dl)
+            return
+        }
+        var kind = dl.assetKind
+        var rawWaiters = (dl.waiters && dl.waiters.length > 0)
+            ? dl.waiters
+            : [{ kind: kind, key: dl.assetKey, tabId: dl.tabId, navSeq: dl.navSeq, taskId: "", expectedSha256: dl.expectedSha256 }]
+        // Security (Finding 6): Verify every waiter's pinned SHA-256 individually against actualHash.
+        var waiters = []
+        for (var wi = 0; wi < rawWaiters.length; wi++) {
+            var wt = rawWaiters[wi]
+            var wExp = String((wt && wt.expectedSha256) || "").trim().toLowerCase()
+            if (Logic.isValidSha256(wExp) && wExp === actualHash) {
+                waiters.push(wt)
+            } else {
+                noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
+                failPrefetchTask(wt)
+            }
+        }
+        if (waiters.length === 0) return
+
+        if (kind === "css") {
+            var dec = Logic.bytesToUtf8Strict(allBytes)
+            if (dec.ok && allBytes.length <= 262144) {
+                Logic.boundedCacheSet(cssCache, actualHash, { text: dec.text, sha256: actualHash })
+                persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+                for (var i = 0; i < waiters.length; i++) {
+                    onCssAssetResolved(waiters[i].tabId, waiters[i].navSeq, waiters[i].key, dec.text)
+                    completePrefetchTask(waiters[i])
+                }
+                return
+            }
+            failAssetDownloadWaiters(dl)
+            return
+        }
+
+        if (kind === "image") {
+            // Standalone `.svg` images go through the safe SVG Canvas path (never `data:` URLs)
+            if (Logic.isSvgPath(dl.path) || Logic.isSvgBytes(allBytes)) {
+                if (allBytes.length <= 65536) {
+                    var svgDec = Logic.bytesToUtf8Strict(allBytes)
+                    if (svgDec.ok) {
+                        persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
+                        applySvgTextToTasks("", actualHash, svgDec.text, waiters)
+                        return
+                    }
+                }
+                failAssetDownloadWaiters(dl)
+                return
+            }
+
+            // Raster images: validate header dimensions BEFORE caching/decoding (Finding 9)
+            var mime = Logic.sniffImageMimeBytes(allBytes)
+            var dims = mime ? Logic.validateImageDimensions(allBytes) : { ok: false }
+            if (mime && dims.ok && bridgeReady) {
+                var imgB64 = Logic.bytesToBase64(allBytes)
+                callCore("lns_browser_core", "cache_put_verified", ["", imgB64, actualHash, "image"], function(res) {
+                    if (res && res.file_url && String(res.file_url).indexOf("file://") === 0) {
+                        var natW = Number(res.width || dims.width || 0) || null
+                        var natH = Number(res.height || dims.height || 0) || null
+                        var imgObj = { file_url: String(res.file_url), natural_width: natW, natural_height: natH }
+                        Logic.boundedCacheSet(imageCache, actualHash, { file_url: imgObj.file_url, natural_width: natW, natural_height: natH, sha256: actualHash })
+                        for (var w = 0; w < waiters.length; w++) {
+                            applyVerifiedImageToTab(waiters[w].tabId, waiters[w].navSeq, waiters[w].key, imgObj)
+                            completePrefetchTask(waiters[w])
+                        }
+                    } else {
+                        failAssetDownloadWaiters(dl)
+                    }
+                }, function() {
+                    failAssetDownloadWaiters(dl)
+                }, 15000)
+                return
+            }
+            failAssetDownloadWaiters(dl)
+            return
+        }
+
+        if (kind === "font") {
+            // Fonts: write ONLY verified isolated bytes to disk cache and load via `file://` URL + private family
+            if (bridgeReady) {
+                var fontB64 = Logic.bytesToBase64(allBytes)
+                callCore("lns_browser_core", "cache_put_verified", ["", fontB64, actualHash, "font"], function(res) {
+                    if (res && res.file_url && String(res.file_url).indexOf("file://") === 0 && Logic.isPrivateSiteFontName(res.private_family)) {
+                        var fontObj = { file_url: String(res.file_url), private_family: String(res.private_family) }
+                        Logic.boundedCacheSet(fontCache, actualHash, { file_url: fontObj.file_url, private_family: fontObj.private_family, sha256: actualHash })
+                        for (var f = 0; f < waiters.length; f++) {
+                            applyVerifiedFontToTab(waiters[f].tabId, waiters[f].navSeq, waiters[f].key, fontObj)
+                            completePrefetchTask(waiters[f])
+                        }
+                    } else {
+                        failAssetDownloadWaiters(dl)
+                    }
+                }, function() {
+                    failAssetDownloadWaiters(dl)
+                }, 15000)
+                return
+            }
+            failAssetDownloadWaiters(dl)
+            return
+        }
+
+        failAssetDownloadWaiters(dl)
+    }
+
+    function applyVerifiedCssToTab(tabId, navSeq, key, cssText) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        var nextSheets = Object.assign(Logic.createSafeMap(), t.stylesheetsMap || {})
+        Logic.safeMapSet(nextSheets, key, cssText)
+        patchTabById(tabId, { stylesheetsMap: nextSheets })
+        if (t.rawHtml) {
+            rerenderTabStatic(tabId, navSeq, currentViewportWidth())
+        }
+    }
+
+    function applyVerifiedImageToTab(tabId, navSeq, key, fileUrlOrSvg) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        // Security (Round 2 New 4 & New 9): Enforce page-wide raster pixel budget (64 MP)
+        // and page-wide SVG op/path-byte budget across all fetched images & standalone SVGs.
+        if (Logic.safeMapGet(t.imageDataMap, key) === undefined) {
+            var budget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
+            if (fileUrlOrSvg && typeof fileUrlOrSvg === "object" && fileUrlOrSvg.kind === "svg") {
+                if (!Logic.consumeSvgWorkBudget(budget, fileUrlOrSvg)) return
+            } else if (fileUrlOrSvg && typeof fileUrlOrSvg === "object" && fileUrlOrSvg.natural_width && fileUrlOrSvg.natural_height) {
+                if (!Logic.consumeImagePixelBudget(budget, fileUrlOrSvg.natural_width, fileUrlOrSvg.natural_height)) return
+            }
+        }
+        var nextImgs = Object.assign(Logic.createSafeMap(), t.imageDataMap || {})
+        Logic.safeMapSet(nextImgs, key, fileUrlOrSvg)
+        if (t.staticDoc) {
+            var patched = Logic.patchStaticDocAssets(t.staticDoc, nextImgs, t.fontUrlMap)
+            patchTabById(tabId, { imageDataMap: nextImgs, staticDoc: patched })
+        } else {
+            patchTabById(tabId, { imageDataMap: nextImgs })
+        }
+    }
+
+    function applyVerifiedFontToTab(tabId, navSeq, key, fontEntry) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        var nextFonts = Object.assign(Logic.createSafeMap(), t.fontUrlMap || {})
+        Logic.safeMapSet(nextFonts, key, fontEntry)
+        if (t.staticDoc) {
+            var patched = Logic.patchStaticDocAssets(t.staticDoc, t.imageDataMap, nextFonts)
+            patchTabById(tabId, { fontUrlMap: nextFonts, staticDoc: patched })
+        } else {
+            patchTabById(tabId, { fontUrlMap: nextFonts })
+        }
+    }
+
+    // ── Publish & Settings ───────────────────────────────────────────────
     function handoffToNames(intentParams, summaryLabel) {
         lastDeepLink = Logic.buildPublishDeepLink(intentParams)
         if (!bridgeReady || !logos.request) {
@@ -1425,7 +3725,7 @@ Item {
                 problem = ""
                 notice = "Published on-chain to lns://" + intentParams.name + "!"
                 publishOpen = false
-                openInBrowserWindow("lns://" + intentParams.name)
+                openUrlInNativeTab("lns://" + intentParams.name)
             } else {
                 problem = err ? String(err) : "Publish was cancelled or refused in Names."
             }
@@ -1549,7 +3849,6 @@ Item {
             storage_api: trimmed,
             storage_peers_text: peersParsed.peers.map(function(p) { return p.line }).join("\n")
         })
-        saveBrowserState({ reader_mode: defaultReaderMode })
         callCore("lns_browser_core", "config_set", [payload], function(v) {
             storageApiInput = v && v.storage_api ? v.storage_api : ""
             if (v && typeof v.storage_peers_text === "string") storagePeersInput = v.storage_peers_text
@@ -1557,7 +3856,7 @@ Item {
             if (storageApiInput === "") {
                 storageBackend = basecampStorageInstalled ? "basecamp" : "none"
                 notice = basecampStorageInstalled ? "Saved settings (using Basecamp's built-in Logos Storage module)." : "Saved settings."
-                if (basecampStorageReady && peersParsed.peers.length > 0) connectStoragePeers(null)
+                if (basecampStorageReady) connectStoragePeers(null)
             } else {
                 storageBackend = "http"
                 notice = "Saved settings (external Storage API: " + storageApiInput + ")."
@@ -1569,277 +3868,913 @@ Item {
         })
     }
 
-    // ── Basecamp Tab Start Page UI (Zero WebView inside Basecamp tab) ────
+    // ── Keyboard Shortcuts ───────────────────────────────────────────────
+    Shortcut { sequences: ["Ctrl+L"]; onActivated: { urlEdit.forceActiveFocus(); urlEdit.selectAll() } }
+    Shortcut { sequences: ["Ctrl+T"]; onActivated: root.openNewTab("", true) }
+    Shortcut { sequences: ["Ctrl+W"]; onActivated: if (root.activeTabIndex >= 0) root.closeTabAt(root.activeTabIndex) }
+    Shortcut { sequences: ["Ctrl+R"]; onActivated: root.reloadOrStop() }
+    Shortcut { sequences: ["Ctrl+["]; onActivated: root.goBack() }
+    Shortcut { sequences: ["Ctrl+]"]; onActivated: root.goForward() }
+    Shortcut {
+        sequences: ["Ctrl+F"]
+        onActivated: {
+            root.closeAllPopups()
+            root.findOpen = true
+            Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() })
+        }
+    }
+    Shortcut {
+        sequences: ["Ctrl+Y"]
+        onActivated: root.openHistoryPage()
+    }
+    Shortcut { sequences: ["Ctrl++", "Ctrl+="]; onActivated: if (root.activeTab) root.setZoom(root.activeTab.zoomPercent + 10) }
+    Shortcut { sequences: ["Ctrl+-"]; onActivated: if (root.activeTab) root.setZoom(root.activeTab.zoomPercent - 10) }
+    Shortcut { sequences: ["Ctrl+0"]; onActivated: if (root.activeTab) root.setZoom(100) }
+    Shortcut {
+        sequences: ["Escape"]
+        onActivated: {
+            if (root.addFavoriteOpen) root.addFavoriteOpen = false
+            else if (root.renameFavoriteTarget !== null) root.renameFavoriteTarget = null
+            else if (root.menuOpen || root.navDropdownMode !== "" || root.tileMenuTarget !== null) root.closeAllPopups()
+            else if (root.historyClearConfirm) root.historyClearConfirm = false
+            else if (root.findOpen) root.findOpen = false
+            else if (root.pendingDownload !== null) root.pendingDownload = null
+            else if (root.pendingExternalUrl !== "") root.pendingExternalUrl = ""
+            else if (root.downloadsDrawerOpen) root.downloadsDrawerOpen = false
+            else if (root.settingsOpen) root.settingsOpen = false
+            else if (root.publishOpen) root.publishOpen = false
+            else if (root.verifiedDrawerOpen) root.verifiedDrawerOpen = false
+        }
+    }
+
+    // ── Native In-Tab Browser UI ─────────────────────────────────────────
     Rectangle {
         anchors.fill: parent
         color: root.slate
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: px(18)
-            spacing: px(14)
+            spacing: 0
 
-            // Header Row
-            RowLayout {
+            // 1. Tab Strip
+            Rectangle {
+                id: tabStripBar
                 Layout.fillWidth: true
-                spacing: px(8)
+                height: px(36)
+                color: root.card
 
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-                    Text { text: "LNS Browser"; color: root.ink; font.pixelSize: px(20); font.bold: true }
-                    Text {
-                        text: "Modern WebKit sites in their own window · Per-site loopback CSP · SHA-256 verified"
-                        color: root.dim; font.pixelSize: px(11)
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: px(8)
+                    anchors.rightMargin: px(8)
+                    spacing: px(4)
+
+                    Flickable {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        contentWidth: tabRow.implicitWidth
+                        clip: true
+
+                        Row {
+                            id: tabRow
+                            height: parent.height
+                            spacing: px(4)
+                            y: px(4)
+
+                            Repeater {
+                                model: root.tabs
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    required property int index
+                                    readonly property bool isCurrent: index === root.activeTabIndex
+                                    readonly property bool hasSiteIcon: !!(modelData && modelData.url && modelData.kind !== "internal")
+                                    readonly property string tabAvatarUrl: hasSiteIcon ? root.avatarUrlFor(modelData.host || modelData.url) : ""
+                                    width: Math.max(px(120), Math.min(px(220), tabTitleTxt.implicitWidth + (hasSiteIcon ? px(62) : px(44))))
+                                    height: px(28)
+                                    radius: px(7)
+                                    color: isCurrent ? root.slate : root.raised
+                                    border.color: isCurrent ? root.brass : root.line
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: px(8)
+                                        anchors.rightMargin: px(6)
+                                        spacing: px(6)
+
+                                        // Tab favicon (verified avatar or stable colored first-letter square)
+                                        Rectangle {
+                                            visible: hasSiteIcon
+                                            Layout.preferredWidth: px(16); Layout.preferredHeight: px(16)
+                                            width: px(16); height: px(16); radius: px(4)
+                                            color: tabAvatarImg.visible ? root.card : Logic.siteColorForName(modelData.host || modelData.url)
+                                            clip: true
+                                            Layout.alignment: Qt.AlignVCenter
+
+                                            Image {
+                                                id: tabAvatarImg
+                                                anchors.fill: parent
+                                                source: tabAvatarUrl
+                                                visible: tabAvatarUrl !== "" && status === Image.Ready
+                                                fillMode: Image.PreserveAspectCrop
+                                                asynchronous: true
+                                                sourceSize.width: 64
+                                                sourceSize.height: 64
+                                            }
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                visible: !tabAvatarImg.visible
+                                                textFormat: Text.PlainText
+                                                text: Logic.siteInitial(modelData.title, modelData.host, modelData.url)
+                                                color: "#ffffff"
+                                                font.pixelSize: px(10)
+                                                font.bold: true
+                                            }
+                                        }
+
+                                        Text {
+                                            id: tabTitleTxt
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: (modelData.loading ? "◌ " : "") + Logic.formatTabTitle(modelData)
+                                            color: root.ink
+                                            font.pixelSize: px(12)
+                                            font.bold: isCurrent
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Rectangle {
+                                            width: px(18); height: px(18); radius: px(4)
+                                            color: "transparent"
+                                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(mouse) { mouse.accepted = true; root.closeTabAt(index) }
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        anchors.rightMargin: px(24)
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.selectTab(index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: px(28); height: px(28); radius: px(6)
+                        color: root.raised; border.color: root.line
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "+"; color: root.ink; font.pixelSize: px(15); font.bold: true }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openNewTab("", true) }
                     }
                 }
 
                 Rectangle {
-                    implicitWidth: openWinTxt.implicitWidth + px(22); height: px(34); radius: px(8)
-                    color: root.brass
-                    Text {
-                        id: openWinTxt; anchors.centerIn: parent
-                        text: browserWindow.tabs.length > 0
-                            ? ("Open Browser Window (" + browserWindow.tabs.length + ")")
-                            : "Open Browser Window"
-                        color: root.slate; font.bold: true; font.pixelSize: px(12)
-                    }
-                    MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: browserWindow.openAndRaise()
-                    }
-                }
-
-                Rectangle {
-                    width: px(76); height: px(34); radius: px(8)
-                    color: root.publishOpen ? root.brass : root.raised; border.color: root.line
-                    Text { anchors.centerIn: parent; text: "Publish"; color: root.publishOpen ? root.slate : root.ink; font.bold: true; font.pixelSize: px(12) }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.publishOpen = !root.publishOpen; root.settingsOpen = false } }
-                }
-
-                Rectangle {
-                    width: px(76); height: px(34); radius: px(8)
-                    color: root.settingsOpen ? root.brass : root.raised; border.color: root.line
-                    Text { anchors.centerIn: parent; text: "Settings"; color: root.settingsOpen ? root.slate : root.ink; font.pixelSize: px(12) }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.settingsOpen = !root.settingsOpen; root.publishOpen = false } }
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    height: 1; color: root.line
                 }
             }
 
-            // Start Page Address Box
-            RowLayout {
+            // 2. Navigation & Address Toolbar (one row: Back, Forward, Reload/Stop, Home, Address Bar, ⋯ Menu)
+            Rectangle {
+                id: navToolbar
                 Layout.fillWidth: true
-                spacing: px(8)
+                height: px(46)
+                color: root.slate
 
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: px(40)
-                    radius: px(10)
-                    color: root.card
-                    border.color: startUrlEdit.activeFocus ? root.brass : root.line
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: px(10)
+                    anchors.rightMargin: px(10)
+                    spacing: px(6)
 
-                    TextInput {
-                        id: startUrlEdit
-                        anchors.fill: parent
-                        anchors.leftMargin: px(12); anchors.rightMargin: px(12)
-                        verticalAlignment: TextInput.AlignVCenter
-                        color: root.ink
-                        font.family: root.mono
-                        font.pixelSize: px(13)
-                        selectByMouse: true
-                        text: root.startUrlInput
-                        onTextEdited: root.startUrlInput = text
-                        onAccepted: root.openInBrowserWindow(text)
+                    // Back (click goes back; press-and-hold or right-click opens Back list)
+                    Rectangle {
+                        id: backBtn
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.navDropdownMode === "back" ? root.card : root.raised
+                        border.color: root.navDropdownMode === "back" ? root.brass : root.line
+                        opacity: Logic.canTabGoBack(root.activeTab) ? 1.0 : 0.4
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "←"; color: root.ink; font.pixelSize: px(14) }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: Logic.canTabGoBack(root.activeTab)
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            pressAndHoldInterval: 350
+                            cursorShape: Qt.PointingHandCursor
+                            property bool heldOpen: false
+                            onPressed: function(mouse) {
+                                heldOpen = false
+                                if (mouse.button === Qt.RightButton) {
+                                    root.openNavDropdown("back")
+                                }
+                            }
+                            onPressAndHold: function(mouse) {
+                                if (mouse.button === Qt.LeftButton) {
+                                    heldOpen = true
+                                    root.openNavDropdown("back")
+                                }
+                            }
+                            onClicked: function(mouse) {
+                                if (mouse.button === Qt.LeftButton && !heldOpen) {
+                                    root.navDropdownMode = ""
+                                    root.goBack()
+                                }
+                            }
+                        }
+                    }
 
+                    // Forward (click goes forward; press-and-hold or right-click opens Forward list)
+                    Rectangle {
+                        id: fwdBtn
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.navDropdownMode === "forward" ? root.card : root.raised
+                        border.color: root.navDropdownMode === "forward" ? root.brass : root.line
+                        opacity: Logic.canTabGoForward(root.activeTab) ? 1.0 : 0.4
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "→"; color: root.ink; font.pixelSize: px(14) }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: Logic.canTabGoForward(root.activeTab)
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            pressAndHoldInterval: 350
+                            cursorShape: Qt.PointingHandCursor
+                            property bool heldOpen: false
+                            onPressed: function(mouse) {
+                                heldOpen = false
+                                if (mouse.button === Qt.RightButton) {
+                                    root.openNavDropdown("forward")
+                                }
+                            }
+                            onPressAndHold: function(mouse) {
+                                if (mouse.button === Qt.LeftButton) {
+                                    heldOpen = true
+                                    root.openNavDropdown("forward")
+                                }
+                            }
+                            onClicked: function(mouse) {
+                                if (mouse.button === Qt.LeftButton && !heldOpen) {
+                                    root.navDropdownMode = ""
+                                    root.goForward()
+                                }
+                            }
+                        }
+                    }
+
+                    // Reload / Stop
+                    Rectangle {
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.raised; border.color: root.line
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.loading) ? "✕" : "↻"; color: root.ink; font.pixelSize: px(14) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeAllPopups(); root.reloadOrStop() } }
+                    }
+
+                    // Home (Favorites)
+                    Rectangle {
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.activeTabIsNewTab ? root.card : root.raised
+                        border.color: root.activeTabIsNewTab ? root.brass : root.line
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "⌂"; color: root.activeTabIsNewTab ? root.brass : root.ink; font.pixelSize: px(15) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.goHome() }
+                    }
+
+                    // Address Bar with Verified ✓ Badge + Favorite ☆ Star (Enter navigates)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: px(34)
+                        height: px(34)
+                        radius: px(8)
+                        color: root.card
+                        border.color: urlEdit.activeFocus ? root.brass : root.line
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: px(8)
+                            anchors.rightMargin: px(6)
+                            spacing: px(6)
+
+                            // Verified badge: driven strictly by activeBadge state (Finding 7)
+                            Rectangle {
+                                id: verBadge
+                                visible: root.activeBadge.visible
+                                readonly property bool big: root.badgeExpanded && root.activeBadge.verified
+                                implicitWidth: (root.activeBadge.verified && !big) ? px(20) : verTxt.implicitWidth + px(14)
+                                Layout.preferredWidth: implicitWidth
+                                height: px(20)
+                                radius: height / 2
+                                Behavior on implicitWidth { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
+                                color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.raised)
+                                border.color: root.verifiedDrawerOpen ? root.brass : "transparent"
+
+                                Text {
+                                    id: verTxt
+                                    anchors.centerIn: parent
+                                    textFormat: Text.PlainText
+                                    text: root.activeBadge.label
+                                    color: (root.activeBadge.verified || root.activeBadge.stale) ? root.slate : root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(11)
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    hoverEnabled: true
+                                    onEntered: if (root.activeBadge.verified) root.badgeExpanded = true
+                                    onExited: if (!root.verifiedDrawerOpen) badgeShrinkTimer.restart()
+                                    onClicked: root.verifiedDrawerOpen = !root.verifiedDrawerOpen
+                                }
+                            }
+
+                            TextInput {
+                                id: urlEdit
+                                Layout.fillWidth: true
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: root.ink
+                                font.family: root.mono
+                                font.pixelSize: px(13)
+                                selectByMouse: true
+                                text: root.urlInput
+                                onTextEdited: root.urlInput = text
+                                onAccepted: root.navigateInActiveTab(text, true)
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: urlEdit.text.length === 0
+                                    textFormat: Text.PlainText
+                                    text: "Enter LNS address (e.g. lns://nameswallet)"
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(12)
+                                }
+                            }
+
+                            // Favorite Star inside address bar at right
+                            Rectangle {
+                                visible: root.activeTabHasSite
+                                Layout.preferredWidth: px(26); Layout.preferredHeight: px(26)
+                                width: px(26); height: px(26); radius: px(6)
+                                color: "transparent"
+                                readonly property bool starred: root.activeTab ? Logic.isBookmarked(root.bookmarks, root.activeTab.url) : false
+                                Text {
+                                    anchors.centerIn: parent
+                                    textFormat: Text.PlainText
+                                    text: parent.starred ? "★" : "☆"
+                                    color: parent.starred ? root.brass : root.dim
+                                    font.pixelSize: px(15)
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.toggleCurrentBookmark()
+                                }
+                            }
+                        }
+                    }
+
+                    // Single ⋯ Menu Button
+                    Rectangle {
+                        id: menuBtn
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.menuOpen ? root.brass : root.raised
+                        border.color: root.menuOpen ? root.brass : root.line
                         Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            visible: startUrlEdit.text.length === 0
-                            text: "Enter LNS address (nameswallet/browser, lns://helloworld, cid://...)"
-                            color: root.dim
-                            font.family: root.mono
-                            font.pixelSize: px(12)
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "⋯"
+                            color: root.menuOpen ? root.slate : root.ink
+                            font.pixelSize: px(16)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.navDropdownMode = ""
+                                root.tileMenuTarget = null
+                                root.menuOpen = !root.menuOpen
+                            }
                         }
                     }
                 }
+            }
 
+            // 3. 2px Progress Bar
+            Rectangle {
+                Layout.fillWidth: true
+                height: 2
+                color: root.line
                 Rectangle {
-                    width: px(78); height: px(40); radius: px(10); color: root.brass
-                    Text { anchors.centerIn: parent; text: "Open"; color: root.slate; font.bold: true; font.pixelSize: px(13) }
-                    MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: root.openInBrowserWindow(root.startUrlInput)
+                    height: parent.height
+                    width: (root.activeTab && root.activeTab.loading)
+                        ? parent.width * Math.max(0.1, Math.min(1.0, (root.activeTab.loadProgress || 20) / 100.0))
+                        : 0
+                    color: root.brass
+                    Behavior on width { NumberAnimation { duration: 120 } }
+                }
+            }
+
+            // 4. Docked Find Bar
+            Rectangle {
+                visible: root.findOpen
+                Layout.fillWidth: true
+                height: px(36)
+                color: root.card; border.color: root.line
+
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: px(12); anchors.rightMargin: px(12); spacing: px(8)
+                    Text { textFormat: Text.PlainText; text: "Find:"; color: root.dim; font.pixelSize: px(11) }
+                    Rectangle {
+                        Layout.preferredWidth: px(240); height: px(24); radius: px(6)
+                        color: root.slate; border.color: root.line
+                        TextInput {
+                            id: findInput
+                            anchors.fill: parent; anchors.margins: px(4)
+                            color: root.ink; font.pixelSize: px(11); selectByMouse: true
+                            text: root.findQuery
+                            onTextEdited: { root.findQuery = text; root.runFind() }
+                            onAccepted: root.runFind()
+                        }
+                    }
+                    Text { textFormat: Text.PlainText; text: root.findStatus; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                    Item { Layout.fillWidth: true }
+                    Rectangle {
+                        width: px(22); height: px(22); radius: px(4); color: root.raised
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.findOpen = false }
                     }
                 }
             }
 
-            // Status / Error Strip
-            Text {
-                visible: root.problem.length > 0
-                Layout.fillWidth: true; wrapMode: Text.WordWrap
-                text: root.problem; color: root.alarm; font.pixelSize: px(12)
-            }
-            Text {
-                visible: root.notice.length > 0
-                Layout.fillWidth: true; wrapMode: Text.WordWrap
-                text: root.notice; color: root.good; font.pixelSize: px(12)
+            // 5. External https:// Click-to-Confirm Strip
+            Rectangle {
+                visible: root.pendingExternalUrl.length > 0
+                Layout.fillWidth: true
+                implicitHeight: extRow.implicitHeight + px(14)
+                color: root.card; border.color: root.brass
+
+                RowLayout {
+                    id: extRow
+                    anchors.fill: parent; anchors.margins: px(7); spacing: px(8)
+                    Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: "External web link: " + root.pendingExternalUrl
+                        color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                    }
+                    Rectangle {
+                        implicitWidth: openExtTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
+                        Text { id: openExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Open in Browser"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.openExternalUrl(root.pendingExternalUrl)
+                                root.pendingExternalUrl = ""
+                            }
+                        }
+                    }
+                    Rectangle {
+                        implicitWidth: copyExtTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
+                        Text { id: copyExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Link"; color: root.ink; font.pixelSize: px(11) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.copyText(root.pendingExternalUrl) }
+                    }
+                    Rectangle {
+                        width: px(24); height: px(24); radius: px(5); color: root.raised
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pendingExternalUrl = "" }
+                    }
+                }
             }
 
-            // Settings Panel
+            // 5b. Download Click-to-Confirm Strip (Finding 13: shows real filename, CID & SHA-256)
+            Rectangle {
+                visible: root.pendingDownload !== null
+                Layout.fillWidth: true
+                implicitHeight: dlConfirmRow.implicitHeight + px(14)
+                color: root.card; border.color: root.brass
+
+                RowLayout {
+                    id: dlConfirmRow
+                    anchors.fill: parent; anchors.margins: px(7); spacing: px(8)
+                    Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: root.pendingDownload
+                            ? ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
+                                + "  ·  CID: " + Logic.shortHash(root.pendingDownload.cid, 10, 6)
+                                + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8))
+                            : ""
+                        color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                    }
+                    Rectangle {
+                        implicitWidth: confirmDlTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
+                        Text { id: confirmDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Confirm Save"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: root.confirmPendingDownload()
+                        }
+                    }
+                    Rectangle {
+                        implicitWidth: cancelDlTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
+                        Text { id: cancelDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(11) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pendingDownload = null }
+                    }
+                }
+            }
+
+            // 6. Download Banner Strip
+            Rectangle {
+                visible: root.downloadBanner !== null
+                Layout.fillWidth: true
+                implicitHeight: dlStripCol.implicitHeight + px(12)
+                color: root.card
+                border.color: root.downloadBanner && root.downloadBanner.failed ? root.alarm : (root.downloadBanner && root.downloadBanner.verified ? root.good : root.line)
+
+                ColumnLayout {
+                    id: dlStripCol
+                    anchors.fill: parent; anchors.margins: px(6); spacing: px(4)
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: px(8)
+                        Text {
+                            textFormat: Text.PlainText
+                            text: root.downloadBanner ? root.downloadBanner.status : ""
+                            color: root.downloadBanner && root.downloadBanner.failed ? root.alarm : (root.downloadBanner && root.downloadBanner.verified ? root.good : root.brass)
+                            font.bold: true; font.pixelSize: px(11)
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: root.downloadBanner ? root.downloadBanner.message : ""
+                            color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                        }
+                        Rectangle {
+                            width: px(22); height: px(22); radius: px(4); color: root.raised
+                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.downloadBanner = null }
+                        }
+                    }
+                    ProgressBar {
+                        visible: !!root.downloadBanner && !!root.downloadBanner.active
+                        Layout.fillWidth: true
+                        indeterminate: true
+                    }
+                }
+            }
+
+            // 6b. Verified Downloads Chrome Bar (Finding 15 & Round 2 New 5: fixed-height,
+            // horizontally scrollable, capped at 16 verified pinned items with short labels)
+            Rectangle {
+                visible: root.activeTabVerifiedDownloads.length > 0 && root.activeTab !== null && root.activeTab.staticDoc !== null
+                Layout.fillWidth: true
+                height: px(36)
+                color: root.card; border.color: root.line
+                clip: true
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: px(8)
+                    anchors.rightMargin: px(8)
+                    spacing: px(8)
+
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "Verified Downloads:"
+                        color: root.dim; font.bold: true; font.pixelSize: px(11)
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Flickable {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        contentWidth: dlChromeRow.implicitWidth
+                        contentHeight: height
+                        clip: true
+                        flickableDirection: Flickable.HorizontalFlick
+
+                        Row {
+                            id: dlChromeRow
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: px(8)
+
+                            Repeater {
+                                model: root.activeTabVerifiedDownloads
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: Math.min(px(260), dlItemTxt.implicitWidth + px(16))
+                                    height: px(24); radius: px(6)
+                                    color: root.raised; border.color: root.brass
+                                    Text {
+                                        id: dlItemTxt
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.leftMargin: px(8)
+                                        anchors.rightMargin: px(8)
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        text: "Save " + (modelData.displayLabel || Logic.sanitizeFilenameDisplay(modelData.filename || "file"))
+                                        color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.requestNativeDownload(modelData)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6c. Older Cached Version Bar (shown when displaying last verified version while newer root loads)
+            Rectangle {
+                visible: root.activeTab !== null
+                    && root.activeTab.staleVersion !== null
+                    && root.activeTab.staticDoc !== null
+                    && !root.activeTab.storageError
+                    && !root.activeTab.notFoundState
+                Layout.fillWidth: true
+                implicitHeight: staleVersionRow.implicitHeight + px(12)
+                color: root.card
+                border.color: root.brass
+
+                RowLayout {
+                    id: staleVersionRow
+                    anchors.fill: parent; anchors.margins: px(6); spacing: px(8)
+                    Text {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: (root.activeTab && root.activeTab.staleVersion)
+                            ? Logic.formatStaleVersionBanner(root.activeTab.staleVersion, Date.now(), false)
+                            : ""
+                        color: root.ink
+                        font.pixelSize: px(11)
+                    }
+                    Rectangle {
+                        visible: !!(root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.status !== "loading")
+                        implicitWidth: staleRetryTxt.implicitWidth + px(14)
+                        height: px(24); radius: px(6)
+                        color: root.brass
+                        Text {
+                            id: staleRetryTxt
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "Retry"
+                            color: root.slate
+                            font.bold: true
+                            font.pixelSize: px(11)
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.retryActiveBackgroundUpdate()
+                        }
+                    }
+                }
+            }
+
+            // 7. Error / Notice Banner
+            Rectangle {
+                id: noticeBanner
+                readonly property bool showNotice: Logic.shouldShowNoticeBanner(root.notice, root.activeTab)
+                visible: root.problem.length > 0 || showNotice
+                Layout.fillWidth: true
+                implicitHeight: msgRow.implicitHeight + px(10)
+                color: root.card
+                border.color: root.problem.length > 0 ? root.alarm : root.good
+
+                RowLayout {
+                    id: msgRow
+                    anchors.fill: parent; anchors.margins: px(5); spacing: px(8)
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.problem.length > 0 ? root.problem : (noticeBanner.showNotice ? root.notice : "")
+                        color: root.problem.length > 0 ? root.alarm : root.good
+                        font.pixelSize: px(11)
+                    }
+                    Rectangle {
+                        width: px(22); height: px(22); radius: px(4); color: root.raised
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.problem = ""; root.notice = "" } }
+                    }
+                }
+            }
+
+            // 8. Collapsible Downloads Panel (opened from ⋯ → Downloads)
+            Rectangle {
+                visible: root.downloadsDrawerOpen
+                Layout.fillWidth: true
+                implicitHeight: Math.min(px(280), dlPanelCol.implicitHeight + px(24))
+                color: root.card; border.color: root.line
+
+                Flickable {
+                    anchors.fill: parent; anchors.margins: px(12)
+                    contentWidth: width; contentHeight: dlPanelCol.implicitHeight; clip: true
+
+                    ColumnLayout {
+                        id: dlPanelCol
+                        width: parent.width; spacing: px(8)
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.bold: true; font.pixelSize: px(14); Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: root.downloadsDir || "~/Downloads"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                            Rectangle {
+                                Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
+                                width: px(24); height: px(24); radius: px(5); color: root.raised
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.downloadsDrawerOpen = false }
+                            }
+                        }
+
+                        Text {
+                            visible: root.recentDownloads.length === 0 && root.activeTabVerifiedDownloads.length === 0
+                            textFormat: Text.PlainText
+                            text: "No downloads yet. Verified downloads are saved to your Downloads folder after SHA-256 verification."
+                            color: root.dim; font.pixelSize: px(12); wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+
+                        Repeater {
+                            model: root.recentDownloads
+                            delegate: Rectangle {
+                                required property var modelData
+                                Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                                color: root.slate; border.color: root.line
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10); spacing: px(8)
+                                    Text { textFormat: Text.PlainText; text: modelData.filename || ""; color: root.ink; font.family: root.mono; font.pixelSize: px(12); elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                    Text { textFormat: Text.PlainText; text: modelData.status || ""; color: modelData.failed ? root.alarm : root.good; font.pixelSize: px(12); font.bold: true }
+                                    Text { textFormat: Text.PlainText; text: modelData.timeLabel || ""; color: root.dim; font.pixelSize: px(11) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 8b. Collapsible Settings Panel
             Rectangle {
                 visible: root.settingsOpen
                 Layout.fillWidth: true
-                implicitHeight: cfgCol.implicitHeight + px(24)
-                radius: px(10); color: root.card; border.color: root.line
+                implicitHeight: Math.min(px(420), cfgFlick.contentHeight + px(20))
+                color: root.card; border.color: root.line
 
-                ColumnLayout {
-                    id: cfgCol
-                    anchors.fill: parent; anchors.margins: px(12); spacing: px(8)
+                Flickable {
+                    id: cfgFlick
+                    anchors.fill: parent; anchors.margins: px(10)
+                    contentWidth: width; contentHeight: cfgCol.implicitHeight; clip: true
 
-                    Text { text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13) }
-                    RowLayout {
-                        spacing: px(8)
-                        Rectangle {
-                            implicitWidth: rmPrefTxt.implicitWidth + px(16); height: px(28); radius: px(6)
-                            color: root.defaultReaderMode ? root.brass : root.raised; border.color: root.line
-                            Text {
-                                id: rmPrefTxt; anchors.centerIn: parent
-                                text: root.defaultReaderMode ? "Default Mode: Reader (JS Off)" : "Default Mode: WebKit (Sterilised JS On)"
-                                color: root.defaultReaderMode ? root.slate : root.ink; font.pixelSize: px(11); font.bold: true
+                    ColumnLayout {
+                        id: cfgCol
+                        width: parent.width; spacing: px(8)
+
+                        Text { textFormat: Text.PlainText; text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13) }
+
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
+                            textFormat: Text.PlainText
+                            text: root.basecampStorageInstalled
+                                ? ("Basecamp's built-in Logos Storage module is installed (" + (root.basecampStorageRunning ? "running" : "stopped") + "). It is used automatically unless you enter an external Storage API URL below.")
+                                : "No Logos Storage module is installed in this Basecamp build. On-Chain HTML (≤ 78 KB) works now; for CID sites, enter a real Logos Storage node URL below (port 8080 is Logos Blockchain, not Storage)."
+                        }
+                        RowLayout {
+                            visible: root.basecampStorageInstalled
+                            spacing: px(8)
+                            Rectangle {
+                                visible: !root.basecampStorageRunning
+                                implicitWidth: startStTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.brass
+                                Text { id: startStTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.basecampStorageStarting ? "Starting..." : "Start Basecamp Storage"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.startBasecampStorage() }
                             }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: root.defaultReaderMode = !root.defaultReaderMode
-                            }
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
-                        text: root.basecampStorageInstalled
-                            ? ("Basecamp's built-in Logos Storage module is installed (" + (root.basecampStorageRunning ? "running" : "stopped") + "). It is used automatically unless you enter an external Storage API URL below.")
-                            : "No Logos Storage module is installed in this Basecamp build. On-Chain HTML (≤ 78 KB) works now; for CID sites, enter a real Logos Storage node URL below (port 8080 is Logos Blockchain, not Storage)."
-                    }
-                    RowLayout {
-                        visible: root.basecampStorageInstalled
-                        spacing: px(8)
-                        Rectangle {
-                            visible: !root.basecampStorageRunning
-                            implicitWidth: startStTxt.implicitWidth + px(18); height: px(30); radius: px(7); color: root.brass
-                            Text { id: startStTxt; anchors.centerIn: parent; text: root.basecampStorageStarting ? "Starting..." : "Start Basecamp Storage"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.startBasecampStorage() }
-                        }
-                        Rectangle {
-                            visible: root.storageBackend !== "basecamp"
-                            implicitWidth: useBcTxt.implicitWidth + px(18); height: px(30); radius: px(7); color: root.raised; border.color: root.line
-                            Text { id: useBcTxt; anchors.centerIn: parent; text: "Use Basecamp Storage Module"; color: root.ink; font.pixelSize: px(11) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
-                        }
-                    }
-
-                    Text { text: "Storage peers (one per line: peerId /ip4/…/tcp/… — workaround for discovery #1556):"; color: root.dim; font.pixelSize: px(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    Rectangle {
-                        Layout.fillWidth: true; height: px(72); radius: px(6); color: root.slate; border.color: root.line
-                        Flickable {
-                            anchors.fill: parent; anchors.margins: px(6); contentHeight: peersEdit.implicitHeight; clip: true
-                            TextEdit {
-                                id: peersEdit
-                                width: parent.width
-                                color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
-                                text: root.storagePeersInput; onTextChanged: root.storagePeersInput = text
+                            Rectangle {
+                                visible: root.storageBackend !== "basecamp"
+                                implicitWidth: useBcTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.raised; border.color: root.line
+                                Text { id: useBcTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Use Basecamp Storage Module"; color: root.ink; font.pixelSize: px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
                             }
                         }
-                    }
-                    Text {
-                        visible: root.peerConnectStatus.length > 0
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.family: root.mono; font.pixelSize: px(11)
-                        text: root.peerConnectStatus
-                    }
 
-                    Text { text: "External Logos Storage REST API URL (optional override — never port 8080):"; color: root.dim; font.pixelSize: px(11) }
-                    Rectangle {
-                        Layout.fillWidth: true; height: px(32); radius: px(6); color: root.slate; border.color: root.line
-                        TextInput {
-                            anchors.fill: parent; anchors.margins: px(7); color: root.ink; font.family: root.mono; font.pixelSize: px(12)
-                            text: root.storageApiInput; onTextEdited: root.storageApiInput = text
-                        }
-                    }
-                    RowLayout {
-                        spacing: px(8)
+                        Text { textFormat: Text.PlainText; text: "Storage peers (one per line: peerId /ip4/…/tcp/…):"; color: root.dim; font.pixelSize: px(11) }
                         Rectangle {
-                            width: px(120); height: px(32); radius: px(7); color: root.brass
-                            Text { anchors.centerIn: parent; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(12) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.saveSettings() }
+                            Layout.fillWidth: true; height: px(64); radius: px(6); color: root.slate; border.color: root.line
+                            Flickable {
+                                anchors.fill: parent; anchors.margins: px(6); contentHeight: peersEdit.implicitHeight; clip: true
+                                TextEdit {
+                                    id: peersEdit; width: parent.width
+                                    color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
+                                    text: root.storagePeersInput; onTextChanged: root.storagePeersInput = text
+                                }
+                            }
                         }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
+                            textFormat: Text.PlainText
+                            text: Logic.resolveEffectiveStoragePeers(root.storagePeersInput).usingDefault
+                                ? ("Built-in default seed peer is in use: " + Logic.DEFAULT_STORAGE_SEED_PEERS[0] + " (enter your own peers above to replace it).")
+                                : "Using your custom storage peers (replaces the built-in default seed peer)."
+                        }
+                        Text {
+                            visible: root.peerConnectStatus.length > 0
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.family: root.mono; font.pixelSize: px(11)
+                            textFormat: Text.PlainText
+                            text: root.peerConnectStatus
+                        }
+
+                        Text { textFormat: Text.PlainText; text: "External Logos Storage REST API URL (optional override — never port 8080):"; color: root.dim; font.pixelSize: px(11) }
                         Rectangle {
-                            visible: root.storageApiInput.length > 0
-                            width: px(100); height: px(32); radius: px(7); color: root.raised; border.color: root.line
-                            Text { anchors.centerIn: parent; text: "Clear URL"; color: root.ink; font.pixelSize: px(12) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
+                            Layout.fillWidth: true; height: px(30); radius: px(6); color: root.slate; border.color: root.line
+                            TextInput { anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12); text: root.storageApiInput; onTextEdited: root.storageApiInput = text }
+                        }
+
+                        RowLayout {
+                            spacing: px(8)
+                            Rectangle {
+                                width: px(110); height: px(30); radius: px(6); color: root.brass
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(12) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.saveSettings() }
+                            }
+                            Rectangle {
+                                visible: root.storageApiInput.length > 0
+                                width: px(96); height: px(30); radius: px(6); color: root.raised; border.color: root.line
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Clear URL"; color: root.ink; font.pixelSize: px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
+                            }
+                            Rectangle {
+                                width: px(76); height: px(30); radius: px(6); color: root.raised; border.color: root.line
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.settingsOpen = false }
+                            }
                         }
                     }
                 }
             }
 
-            // Publish Panel
+            // 9. Collapsible Publish Panel
             Rectangle {
                 visible: root.publishOpen
                 Layout.fillWidth: true
-                implicitHeight: pubCol.implicitHeight + px(24)
-                radius: px(10); color: root.card; border.color: root.brass
+                implicitHeight: Math.min(px(360), pubCol.implicitHeight + px(22))
+                color: root.card; border.color: root.brass
 
                 ColumnLayout {
                     id: pubCol
-                    anchors.fill: parent; anchors.margins: px(12); spacing: px(8)
+                    anchors.fill: parent; anchors.margins: px(11); spacing: px(7)
 
-                    Text { text: "Publish LNS Website (hands off to Names to verify ownership & sign)"; color: root.ink; font.bold: true; font.pixelSize: px(13); Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                    Text { textFormat: Text.PlainText; text: "Publish LNS Website (hands off to Names to verify ownership & sign)"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true; wrapMode: Text.WordWrap }
 
                     RowLayout {
                         spacing: px(8)
                         Rectangle {
-                            implicitWidth: cidModeTxt.implicitWidth + px(18); height: px(28); radius: px(6)
+                            implicitWidth: cidModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "cid" ? root.brass : root.raised; border.color: root.line
-                            Text { id: cidModeTxt; anchors.centerIn: parent; text: "Logos Storage CID (P2P)"; color: root.pubMode === "cid" ? root.slate : root.ink; font.bold: root.pubMode === "cid"; font.pixelSize: px(11) }
+                            Text { id: cidModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Logos Storage CID (P2P)"; color: root.pubMode === "cid" ? root.slate : root.ink; font.bold: root.pubMode === "cid"; font.pixelSize: px(11) }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pubMode = "cid" }
                         }
                         Rectangle {
-                            implicitWidth: pageModeTxt.implicitWidth + px(18); height: px(28); radius: px(6)
+                            implicitWidth: pageModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "page" ? root.brass : root.raised; border.color: root.line
-                            Text { id: pageModeTxt; anchors.centerIn: parent; text: "On-Chain HTML (≤ 78 KB)"; color: root.pubMode === "page" ? root.slate : root.ink; font.bold: root.pubMode === "page"; font.pixelSize: px(11) }
+                            Text { id: pageModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "On-Chain HTML (≤ 78 KB)"; color: root.pubMode === "page" ? root.slate : root.ink; font.bold: root.pubMode === "page"; font.pixelSize: px(11) }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pubMode = "page" }
                         }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true; spacing: px(8)
-                        Text { text: "LNS Name:"; color: root.dim; font.pixelSize: px(12); Layout.preferredWidth: px(80) }
+                        Text { textFormat: Text.PlainText; text: "LNS Name:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76) }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(30); radius: px(6); color: root.slate; border.color: root.line
-                            TextInput { anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12); text: root.pubName; onTextEdited: root.pubName = text }
+                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate; border.color: root.line
+                            TextInput { anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11); text: root.pubName; onTextEdited: root.pubName = text }
                         }
                     }
 
                     RowLayout {
                         visible: root.pubMode === "cid"
                         Layout.fillWidth: true; spacing: px(8)
-                        Text { text: "File path:"; color: root.dim; font.pixelSize: px(12); Layout.preferredWidth: px(80) }
+                        Text { textFormat: Text.PlainText; text: "File path:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76) }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(30); radius: px(6); color: root.slate; border.color: root.line
-                            TextInput { anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12); text: root.pubLocalPath; onTextEdited: root.pubLocalPath = text }
+                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate; border.color: root.line
+                            TextInput { anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11); text: root.pubLocalPath; onTextEdited: root.pubLocalPath = text }
                         }
                     }
 
-                    Text {
-                        text: root.pubMode === "cid"
-                            ? "Or paste HTML directly (uploaded to Logos Storage when File path is blank):"
-                            : ("HTML stored directly on LEZ (" + Logic.utf8ToBytes(root.pubHtml).length + " / 79,872 bytes):")
-                        color: root.dim; font.pixelSize: px(11); wrapMode: Text.WordWrap; Layout.fillWidth: true
-                    }
                     Rectangle {
-                        Layout.fillWidth: true; height: px(104); radius: px(6); color: root.slate; border.color: root.line
+                        Layout.fillWidth: true; height: px(92); radius: px(6); color: root.slate; border.color: root.line
                         Flickable {
-                            anchors.fill: parent; anchors.margins: px(6); contentHeight: htmlEdit.implicitHeight; clip: true
+                            anchors.fill: parent; anchors.margins: px(5); contentHeight: htmlEdit.implicitHeight; clip: true
                             TextEdit {
-                                id: htmlEdit
-                                width: parent.width
+                                id: htmlEdit; width: parent.width
                                 color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
                                 text: root.pubHtml; onTextChanged: root.pubHtml = text
                             }
@@ -1849,181 +4784,785 @@ Item {
                     RowLayout {
                         spacing: px(8)
                         Rectangle {
-                            implicitWidth: pubBtnTxt.implicitWidth + px(24); height: px(34); radius: px(7); color: root.brass
+                            implicitWidth: pubBtnTxt.implicitWidth + px(20); height: px(30); radius: px(6); color: root.brass
                             Text {
                                 id: pubBtnTxt; anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: root.loading ? "Publishing..." : (root.pubMode === "cid" ? "Upload to Logos Storage & Publish" : "Publish On-Chain in Names")
-                                color: root.slate; font.bold: true; font.pixelSize: px(12)
+                                color: root.slate; font.bold: true; font.pixelSize: px(11)
                             }
                             MouseArea { anchors.fill: parent; enabled: !root.loading; cursorShape: Qt.PointingHandCursor; onClicked: root.publishAndBind() }
                         }
                         Rectangle {
                             visible: root.lastDeepLink.length > 0
-                            implicitWidth: copyLinkTxt.implicitWidth + px(18); height: px(34); radius: px(7); color: root.raised; border.color: root.line
-                            Text { id: copyLinkTxt; anchors.centerIn: parent; text: "Copy Names Deep Link"; color: root.ink; font.pixelSize: px(11) }
+                            implicitWidth: copyDlTxt.implicitWidth + px(14); height: px(30); radius: px(6); color: root.raised; border.color: root.line
+                            Text { id: copyDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Names Deep Link"; color: root.ink; font.pixelSize: px(11) }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.copyText(root.lastDeepLink) }
+                        }
+                        Rectangle {
+                            width: px(68); height: px(30); radius: px(6); color: root.raised; border.color: root.line
+                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.publishOpen = false }
                         }
                     }
                 }
             }
 
-            // Start Page Main Content: Recently Opened Sites, Bookmarks, History
-            Flickable {
+            // 10. Main Content Viewport (Left Files Drawer + Center Native StaticPage / Start Page + Right Verified Drawer)
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                contentWidth: width
-                contentHeight: startContentCol.implicitHeight
-                clip: true
+                spacing: 0
 
-                ColumnLayout {
-                    id: startContentCol
-                    width: parent.width
-                    spacing: px(18)
+                // Left Docked Drawer: Site Files
+                Rectangle {
+                    visible: root.filesDrawerOpen && root.activeTabFiles.length > 0
+                    Layout.preferredWidth: px(210)
+                    Layout.fillHeight: true
+                    color: root.card; border.color: root.line
 
-                    // Recently Opened Sites (or quick-start suggestions when empty)
                     ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: px(8)
-
-                        Text {
-                            text: root.recentSites.length > 0 ? "Recently Opened Sites" : "Quick Open"
-                            color: root.dim; font.bold: true; font.pixelSize: px(12)
-                        }
-
-                        Flow {
+                        anchors.fill: parent; anchors.margins: px(8); spacing: px(6)
+                        RowLayout {
                             Layout.fillWidth: true
-                            spacing: px(8)
-
-                            Repeater {
-                                model: root.recentSites.length > 0
-                                    ? root.recentSites
-                                    : [
-                                        { siteBase: "lns://nameswallet", title: "Names Wallet" },
-                                        { siteBase: "lns://nameswallet/browser/", title: "Names Wallet / Browser" },
-                                        { siteBase: "lns://helloworld", title: "Hello World" }
-                                    ]
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    implicitWidth: Math.max(px(160), recCardCol.implicitWidth + px(24))
-                                    height: px(54)
-                                    radius: px(10)
-                                    color: root.card
-                                    border.color: root.line
-
-                                    ColumnLayout {
-                                        id: recCardCol
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        anchors.left: parent.left; anchors.right: parent.right
-                                        anchors.margins: px(10)
-                                        spacing: 2
-                                        Text { text: modelData.title || modelData.siteBase; color: root.ink; font.bold: true; font.pixelSize: px(12); elide: Text.ElideRight }
-                                        Text { text: modelData.siteBase; color: root.dim; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle }
+                            Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true }
+                            Rectangle {
+                                width: px(20); height: px(20); radius: px(4); color: root.raised
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.filesDrawerOpen = false }
+                            }
+                        }
+                        ListView {
+                            Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: px(3)
+                            model: root.activeTabFiles
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: ListView.view.width; height: px(26); radius: px(6)
+                                color: (root.activeTab && root.activeTab.path === modelData.path) ? root.raised : "transparent"
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.margins: px(7)
+                                    textFormat: Text.PlainText
+                                    text: modelData.path || modelData.name || ""
+                                    color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.activeTab && root.activeTab.siteBase) {
+                                        root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
 
+                // Center Native Viewport
+                Item {
+                    id: viewportFrame
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    // A. Native Qt Quick Static Profile v1 Renderer
+                    StaticPage {
+                        id: staticPageView
+                        anchors.fill: parent
+                        visible: root.activeTab !== null
+                            && root.activeTab.staticDoc !== null
+                            && !root.activeTab.notFoundState
+                            && !root.activeTab.storageError
+                        doc: root.activeTab ? root.activeTab.staticDoc : null
+                        pageKey: root.activeTab ? (root.activeTab.id + "|" + root.activeTab.navSeq + "|" + root.activeTab.url) : ""
+                        skippedUnverifiedCount: root.activeTab ? (root.activeTab.skippedUnverifiedCount || 0) : 0
+                        zoomPercent: root.activeTab ? root.activeTab.zoomPercent : 100
+                        defaultSans: root.sans
+                        defaultMono: root.mono
+                        fallbackBg: root.slate
+                        fallbackFg: root.ink
+                        chromeCard: root.card
+                        chromeLine: root.line
+                        chromeBrass: root.brass
+                        chromeDim: root.dim
+                        onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
+                        onViewportResized: function(newW) {
+                            if (root.activeTab && root.activeTab.rawHtml) {
+                                root.rerenderTabStatic(root.activeTab.id, root.activeTab.navSeq, newW)
+                            }
+                        }
+                    }
+
+                    // B. Loading Indicator
+                    Rectangle {
+                        visible: root.activeTab !== null
+                            && root.activeTab.loading
+                            && root.activeTab.staticDoc === null
+                            && !root.activeTab.notFoundState
+                            && !root.activeTab.storageError
+                        anchors.fill: parent
+                        color: root.slate
+
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: px(10)
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                textFormat: Text.PlainText
+                                text: "Loading & verifying " + (root.activeTab ? root.activeTab.url : "") + "..."
+                                color: root.ink; font.family: root.mono; font.pixelSize: px(12)
+                            }
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                textFormat: Text.PlainText
+                                text: "Resolving LNS record · Checking CID & SHA-256 · Rendering LNS Static Profile v1"
+                                color: root.dim; font.pixelSize: px(11)
+                            }
+                        }
+                    }
+
+                    // C. 404 Not Found Card
+                    Rectangle {
+                        visible: root.activeTab !== null && !!root.activeTab.notFoundState
+                        anchors.fill: parent
+                        color: root.slate
+
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - px(48), px(520))
+                            implicitHeight: nfCol.implicitHeight + px(32)
+                            radius: px(12); color: root.card; border.color: root.line
+
+                            ColumnLayout {
+                                id: nfCol
+                                anchors.fill: parent; anchors.margins: px(16); spacing: px(10)
+                                Text { textFormat: Text.PlainText; text: "No such page"; color: root.ink; font.pixelSize: px(18); font.bold: true }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.dim; font.family: root.mono; font.pixelSize: px(12)
+                                    text: (root.activeTab && root.activeTab.notFoundState)
+                                        ? (root.activeTab.notFoundState.singlePage
+                                            ? ("Path " + root.activeTab.notFoundState.requestedPath + " does not exist (single-page site).")
+                                            : ("Path " + root.activeTab.notFoundState.requestedPath + " was not found on " + root.activeTab.notFoundState.siteBase + "."))
+                                        : ""
+                                }
+                                Rectangle {
+                                    implicitWidth: nfBackTxt.implicitWidth + px(20); height: px(32); radius: px(7); color: root.brass
+                                    Text {
+                                        id: nfBackTxt; anchors.centerIn: parent
+                                        textFormat: Text.PlainText
+                                        text: (root.activeTab && root.activeTab.notFoundState) ? ("Back to " + root.activeTab.notFoundState.siteBase + "/") : "Back to root"
+                                        color: root.slate; font.bold: true; font.pixelSize: px(12)
+                                    }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.openInBrowserWindow(modelData.siteBase)
+                                        onClicked: if (root.activeTab && root.activeTab.notFoundState) {
+                                            root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Bookmarks & History Two-Column Section
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: px(14)
+                    // D. Storage Error Card
+                    Rectangle {
+                        visible: root.activeTab !== null && !root.activeTab.notFoundState && !!root.activeTab.storageError
+                        anchors.fill: parent
+                        color: root.slate
 
-                        // Bookmarks Card
                         Rectangle {
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignTop
-                            implicitHeight: bmCardCol.implicitHeight + px(24)
-                            radius: px(10); color: root.card; border.color: root.line
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - px(48), px(560))
+                            implicitHeight: seCol.implicitHeight + px(32)
+                            radius: px(12); color: root.card; border.color: root.alarm
 
                             ColumnLayout {
-                                id: bmCardCol
-                                anchors.fill: parent; anchors.margins: px(12); spacing: px(8)
-
-                                Text { text: "Bookmarks (" + root.bookmarks.length + ")"; color: root.ink; font.bold: true; font.pixelSize: px(13) }
+                                id: seCol
+                                anchors.fill: parent; anchors.margins: px(16); spacing: px(10)
+                                Text { textFormat: Text.PlainText; text: "Storage fetch failed"; color: root.alarm; font.pixelSize: px(17); font.bold: true }
                                 Text {
-                                    visible: root.bookmarks.length === 0
-                                    text: "No bookmarks yet. Click the ☆ star in the browser window's address bar to save a site."
-                                    color: root.dim; font.pixelSize: px(11); wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                    Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
+                                    textFormat: Text.PlainText
+                                    color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                                    text: (root.activeTab && root.activeTab.storageError)
+                                        ? ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : ""))
+                                        : ""
                                 }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.dim; font.pixelSize: px(12)
+                                    text: (root.activeTab && root.activeTab.storageError) ? root.activeTab.storageError.message : ""
+                                }
+                                Rectangle {
+                                    implicitWidth: retryTxt.implicitWidth + px(22); height: px(30); radius: px(7); color: root.brass
+                                    Text { id: retryTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Retry"; color: root.slate; font.bold: true; font.pixelSize: px(12) }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (root.activeTab) root.navigateInActiveTab(root.activeTab.url, false) }
+                                }
+                            }
+                        }
+                    }
+
+                    // E. LNS Name Has No Website Published
+                    Rectangle {
+                        visible: root.activeTabNoSite
+                        anchors.fill: parent
+                        color: root.slate
+
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - px(48), px(500))
+                            implicitHeight: nsCol.implicitHeight + px(32)
+                            radius: px(12); color: root.card; border.color: root.line
+                            ColumnLayout {
+                                id: nsCol
+                                anchors.fill: parent; anchors.margins: px(16); spacing: px(8)
+                                Text { textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.display : ""; color: root.ink; font.pixelSize: px(18); font.bold: true }
+                                Text {
+                                    visible: !!(root.activeTab && root.activeTab.siteInfo && root.activeTab.siteInfo.bio)
+                                    textFormat: Text.PlainText
+                                    text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.bio : ""
+                                    color: root.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                }
+                                Text { textFormat: Text.PlainText; text: "This LNS name has no website published yet."; color: root.dim; font.pixelSize: px(12) }
+                            }
+                        }
+                    }
+
+                    // F. Home / New-Tab Page = Favorites only (left-aligned, clean browser tiles)
+                    Flickable {
+                        visible: root.activeTabIsNewTab
+                        anchors.fill: parent
+                        anchors.leftMargin: px(28)
+                        anchors.rightMargin: px(28)
+                        anchors.topMargin: px(24)
+                        anchors.bottomMargin: px(24)
+                        contentWidth: width
+                        contentHeight: favCol.implicitHeight + px(16)
+                        clip: true
+
+                        ColumnLayout {
+                            id: favCol
+                            width: Math.min(parent.width, px(960))
+                            spacing: px(20)
+
+                            Text {
+                                textFormat: Text.PlainText
+                                text: "Favorites"
+                                color: root.ink
+                                font.pixelSize: px(22)
+                                font.bold: true
+                                Layout.alignment: Qt.AlignLeft
+                            }
+
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: px(16)
+
                                 Repeater {
                                     model: root.bookmarks
                                     delegate: Rectangle {
+                                        id: favTile
                                         required property var modelData
-                                        Layout.fillWidth: true; height: px(38); radius: px(7)
-                                        color: root.slate; border.color: root.line
-                                        RowLayout {
-                                            anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(6); spacing: px(6)
-                                            Text { text: "★"; color: root.brass; font.pixelSize: px(12) }
-                                            ColumnLayout {
-                                                Layout.fillWidth: true; spacing: 1
-                                                Text { Layout.fillWidth: true; text: modelData.title || modelData.url; color: root.ink; font.pixelSize: px(11); font.bold: true; elide: Text.ElideRight }
-                                                Text { Layout.fillWidth: true; text: modelData.url; color: root.dim; font.family: root.mono; font.pixelSize: px(10); elide: Text.ElideMiddle }
-                                            }
-                                            Rectangle {
-                                                width: px(22); height: px(22); radius: px(4); color: "transparent"
-                                                Text { anchors.centerIn: parent; text: "✕"; color: root.dim; font.pixelSize: px(10) }
-                                                MouseArea {
-                                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                                    onClicked: function(mouse) { mouse.accepted = true; root.removeBookmarkUrl(modelData.url) }
+                                        required property int index
+                                        readonly property string favAvatarUrl: root.avatarUrlFor(modelData.name || modelData.url)
+                                        readonly property bool menuActive: root.tileMenuTarget !== null && root.tileMenuTarget.url === modelData.url
+                                        width: px(108)
+                                        height: px(116)
+                                        radius: px(12)
+                                        color: (tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || menuActive) ? root.card : "transparent"
+                                        border.color: menuActive ? root.brass : ((tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse) ? root.line : "transparent")
+
+                                        MouseArea {
+                                            id: tileHoverArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: function(mouse) {
+                                                if (mouse.button === Qt.RightButton) {
+                                                    var pt = favTile.mapToItem(root, mouse.x, mouse.y)
+                                                    root.menuOpen = false
+                                                    root.navDropdownMode = ""
+                                                    root.tileMenuTarget = {
+                                                        url: modelData.url,
+                                                        title: modelData.title || modelData.url,
+                                                        index: index,
+                                                        x: pt.x,
+                                                        y: pt.y
+                                                    }
+                                                } else {
+                                                    root.navigateInActiveTab(modelData.url, true)
                                                 }
                                             }
                                         }
-                                        MouseArea {
-                                            anchors.fill: parent; anchors.rightMargin: px(28); cursorShape: Qt.PointingHandCursor
-                                            onClicked: root.openInBrowserWindow(modelData.url)
+
+                                        ColumnLayout {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            anchors.top: parent.top
+                                            anchors.topMargin: px(12)
+                                            width: parent.width - px(12)
+                                            spacing: px(8)
+
+                                            // Rounded square icon (verified avatar or stable-colour first letter)
+                                            Rectangle {
+                                                Layout.alignment: Qt.AlignHCenter
+                                                width: px(64); height: px(64); radius: px(14)
+                                                color: favAvatarImg.visible ? root.card : Logic.siteColorForName(modelData.name || modelData.url)
+                                                border.color: favAvatarImg.visible ? root.line : "transparent"
+                                                clip: true
+
+                                                Image {
+                                                    id: favAvatarImg
+                                                    anchors.fill: parent
+                                                    anchors.margins: px(2)
+                                                    source: favTile.favAvatarUrl
+                                                    visible: favTile.favAvatarUrl !== "" && status === Image.Ready
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    asynchronous: true
+                                                    sourceSize.width: 128
+                                                    sourceSize.height: 128
+                                                }
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    visible: !favAvatarImg.visible
+                                                    textFormat: Text.PlainText
+                                                    text: Logic.siteInitial(modelData.title, modelData.name, modelData.url)
+                                                    color: "#ffffff"
+                                                    font.pixelSize: px(26)
+                                                    font.bold: true
+                                                }
+                                            }
+
+                                            // Single-line elided title
+                                            Text {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: modelData.title || modelData.name || modelData.url
+                                                color: root.ink
+                                                font.pixelSize: px(13)
+                                                horizontalAlignment: Text.AlignHCenter
+                                                elide: Text.ElideRight
+                                                maximumLineCount: 1
+                                            }
                                         }
+
+                                        // Small ⋯ button on hover
+                                        Rectangle {
+                                            visible: tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || favTile.menuActive
+                                            anchors.top: parent.top
+                                            anchors.right: parent.right
+                                            anchors.topMargin: px(6)
+                                            anchors.rightMargin: px(6)
+                                            width: px(22); height: px(22); radius: px(6)
+                                            color: favTile.menuActive ? root.brass : root.raised
+                                            border.color: root.line
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: "⋯"
+                                                color: favTile.menuActive ? root.slate : root.ink
+                                                font.pixelSize: px(12)
+                                                font.bold: true
+                                            }
+
+                                            MouseArea {
+                                                id: tileMenuBtnArea
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(mouse) {
+                                                    mouse.accepted = true
+                                                    var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
+                                                    root.menuOpen = false
+                                                    root.navDropdownMode = ""
+                                                    root.tileMenuTarget = {
+                                                        url: modelData.url,
+                                                        title: modelData.title || modelData.url,
+                                                        index: index,
+                                                        x: pt.x,
+                                                        y: pt.y
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Last "+" tile to add a favorite
+                                Rectangle {
+                                    width: px(108)
+                                    height: px(116)
+                                    radius: px(12)
+                                    color: addTileArea.containsMouse ? root.card : "transparent"
+                                    border.color: addTileArea.containsMouse ? root.line : "transparent"
+
+                                    ColumnLayout {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        anchors.top: parent.top
+                                        anchors.topMargin: px(12)
+                                        width: parent.width - px(12)
+                                        spacing: px(8)
+
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignHCenter
+                                            width: px(64); height: px(64); radius: px(14)
+                                            color: root.card
+                                            border.color: addTileArea.containsMouse ? root.brass : root.line
+                                            Text {
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: "+"
+                                                color: addTileArea.containsMouse ? root.brass : root.dim
+                                                font.pixelSize: px(28)
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: "Add"
+                                            color: root.dim
+                                            font.pixelSize: px(13)
+                                            horizontalAlignment: Text.AlignHCenter
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: addTileArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.openAddFavoriteDialog()
                                     }
                                 }
                             }
                         }
+                    }
 
-                        // History Card
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignTop
-                            implicitHeight: histCardCol.implicitHeight + px(24)
-                            radius: px(10); color: root.card; border.color: root.line
+                    // G. Dedicated History Page (opened from ⋯ → History or ⌘Y, shown in current tab)
+                    Flickable {
+                        visible: root.activeTabIsHistory
+                        anchors.fill: parent
+                        anchors.leftMargin: px(28)
+                        anchors.rightMargin: px(28)
+                        anchors.topMargin: px(24)
+                        anchors.bottomMargin: px(24)
+                        contentWidth: width
+                        contentHeight: historyPageCol.implicitHeight + px(24)
+                        clip: true
 
-                            ColumnLayout {
-                                id: histCardCol
-                                anchors.fill: parent; anchors.margins: px(12); spacing: px(8)
+                        ScrollBar.vertical: ScrollBar {
+                            policy: ScrollBar.AsNeeded
+                        }
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Text { text: "History (" + root.browsingHistory.length + ")"; color: root.ink; font.bold: true; font.pixelSize: px(13); Layout.fillWidth: true }
-                                    Rectangle {
-                                        visible: root.browsingHistory.length > 0
-                                        implicitWidth: spClearTxt.implicitWidth + px(12); height: px(24); radius: px(5)
-                                        color: root.raised; border.color: root.line
-                                        Text { id: spClearTxt; anchors.centerIn: parent; text: "Clear"; color: root.dim; font.pixelSize: px(10) }
-                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.clearBrowsingHistory() }
+                        ColumnLayout {
+                            id: historyPageCol
+                            width: Math.min(parent.width, px(920))
+                            spacing: px(16)
+
+                            // Header row: "History" + "Clear history" with confirm step
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: px(12)
+
+                                Text {
+                                    textFormat: Text.PlainText
+                                    text: "History"
+                                    color: root.ink
+                                    font.pixelSize: px(22)
+                                    font.bold: true
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                Rectangle {
+                                    visible: root.browsingHistory.length > 0 && !root.historyClearConfirm
+                                    implicitWidth: clearHistBtnTxt.implicitWidth + px(20)
+                                    Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32)
+                                    height: px(32); radius: px(7)
+                                    color: root.raised; border.color: root.line
+                                    Text {
+                                        id: clearHistBtnTxt
+                                        anchors.centerIn: parent
+                                        textFormat: Text.PlainText
+                                        text: "Clear history"
+                                        color: root.ink
+                                        font.pixelSize: px(13)
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.historyClearConfirm = true
                                     }
                                 }
-                                Text {
-                                    visible: root.browsingHistory.length === 0
-                                    text: "No browsing history yet. Sites you open appear here automatically."
-                                    color: root.dim; font.pixelSize: px(11); wrapMode: Text.WordWrap; Layout.fillWidth: true
-                                }
-                                Repeater {
-                                    model: root.browsingHistory.slice(0, 15)
-                                    delegate: Rectangle {
-                                        required property var modelData
-                                        Layout.fillWidth: true; height: px(38); radius: px(7)
-                                        color: root.slate; border.color: root.line
-                                        ColumnLayout {
-                                            anchors.fill: parent; anchors.margins: px(6); spacing: 1
-                                            Text { Layout.fillWidth: true; text: modelData.title || modelData.url; color: root.ink; font.pixelSize: px(11); font.bold: true; elide: Text.ElideRight }
-                                            Text { Layout.fillWidth: true; text: modelData.url; color: root.dim; font.family: root.mono; font.pixelSize: px(10); elide: Text.ElideMiddle }
+
+                                RowLayout {
+                                    visible: root.historyClearConfirm
+                                    spacing: px(8)
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: "Clear all history?"
+                                        color: root.dim
+                                        font.pixelSize: px(13)
+                                    }
+                                    Rectangle {
+                                        implicitWidth: confirmClrTxt.implicitWidth + px(18)
+                                        Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
+                                        height: px(30); radius: px(7)
+                                        color: root.alarm
+                                        Text {
+                                            id: confirmClrTxt
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: "Confirm clear"
+                                            color: "#ffffff"
+                                            font.pixelSize: px(12)
+                                            font.bold: true
                                         }
                                         MouseArea {
-                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                            onClicked: root.openInBrowserWindow(modelData.url)
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.clearBrowsingHistory()
+                                        }
+                                    }
+                                    Rectangle {
+                                        implicitWidth: cancelClrTxt.implicitWidth + px(16)
+                                        Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
+                                        height: px(30); radius: px(7)
+                                        color: root.raised; border.color: root.line
+                                        Text {
+                                            id: cancelClrTxt
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: "Cancel"
+                                            color: root.ink
+                                            font.pixelSize: px(12)
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.historyClearConfirm = false
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Search field on top
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: px(460)
+                                Layout.preferredHeight: px(36)
+                                height: px(36); radius: px(8)
+                                color: root.card
+                                border.color: histSearchInput.activeFocus ? root.brass : root.line
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: px(10)
+                                    anchors.rightMargin: px(6)
+                                    spacing: px(6)
+
+                                    TextInput {
+                                        id: histSearchInput
+                                        Layout.fillWidth: true
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        color: root.ink
+                                        font.pixelSize: px(13)
+                                        selectByMouse: true
+                                        text: root.historySearchQuery
+                                        onTextEdited: root.historySearchQuery = text
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            visible: histSearchInput.text.length === 0
+                                            textFormat: Text.PlainText
+                                            text: "Search history..."
+                                            color: root.dim
+                                            font.pixelSize: px(13)
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: root.historySearchQuery.length > 0
+                                        Layout.preferredWidth: px(22); Layout.preferredHeight: px(22)
+                                        width: px(22); height: px(22); radius: px(5)
+                                        color: root.raised
+                                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "×"; color: root.dim; font.pixelSize: px(13) }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.historySearchQuery = "" }
+                                    }
+                                }
+                            }
+
+                            // Empty state
+                            Text {
+                                visible: root.historyGroups.length === 0
+                                textFormat: Text.PlainText
+                                text: root.browsingHistory.length === 0
+                                    ? "No browsing history yet."
+                                    : "No history entries match your search."
+                                color: root.dim
+                                font.pixelSize: px(14)
+                                Layout.topMargin: px(8)
+                            }
+
+                            // Day-grouped history list
+                            Repeater {
+                                model: root.historyGroups
+                                delegate: ColumnLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: px(8)
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: modelData.label
+                                        color: root.dim
+                                        font.pixelSize: px(13)
+                                        font.bold: true
+                                        Layout.topMargin: px(4)
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        implicitHeight: groupRowsCol.implicitHeight
+                                        Layout.preferredHeight: groupRowsCol.implicitHeight
+                                        radius: px(10)
+                                        color: root.card
+                                        border.color: root.line
+                                        clip: true
+
+                                        ColumnLayout {
+                                            id: groupRowsCol
+                                            width: parent.width
+                                            spacing: 0
+
+                                            Repeater {
+                                                model: modelData.items
+                                                delegate: Rectangle {
+                                                    id: histRow
+                                                    required property var modelData
+                                                    required property int index
+                                                    readonly property string rowAvatarUrl: root.avatarUrlFor(modelData.name || modelData.url)
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: px(42)
+                                                    height: px(42)
+                                                    color: (histRowArea.containsMouse || histDelArea.containsMouse) ? root.raised : "transparent"
+
+                                                    Rectangle {
+                                                        visible: index > 0
+                                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                                        height: 1; color: root.line; opacity: 0.6
+                                                    }
+
+                                                    MouseArea {
+                                                        id: histRowArea
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: root.navigateInActiveTab(modelData.url, true)
+                                                    }
+
+                                                    RowLayout {
+                                                        anchors.fill: parent
+                                                        anchors.leftMargin: px(12)
+                                                        anchors.rightMargin: px(10)
+                                                        spacing: px(10)
+
+                                                        // Site icon (avatar or colored letter)
+                                                        Rectangle {
+                                                            Layout.preferredWidth: px(22); Layout.preferredHeight: px(22)
+                                                            width: px(22); height: px(22); radius: px(6)
+                                                            color: histRowAvatarImg.visible ? root.slate : Logic.siteColorForName(modelData.name || modelData.url)
+                                                            clip: true
+
+                                                            Image {
+                                                                id: histRowAvatarImg
+                                                                anchors.fill: parent
+                                                                source: histRow.rowAvatarUrl
+                                                                visible: histRow.rowAvatarUrl !== "" && status === Image.Ready
+                                                                fillMode: Image.PreserveAspectCrop
+                                                                asynchronous: true
+                                                                sourceSize.width: 64
+                                                                sourceSize.height: 64
+                                                            }
+
+                                                            Text {
+                                                                anchors.centerIn: parent
+                                                                visible: !histRowAvatarImg.visible
+                                                                textFormat: Text.PlainText
+                                                                text: Logic.siteInitial(modelData.title, modelData.name, modelData.url)
+                                                                color: "#ffffff"
+                                                                font.pixelSize: px(12)
+                                                                font.bold: true
+                                                            }
+                                                        }
+
+                                                        // Title
+                                                        Text {
+                                                            textFormat: Text.PlainText
+                                                            text: modelData.title || modelData.url
+                                                            color: root.ink
+                                                            font.pixelSize: px(13)
+                                                            elide: Text.ElideRight
+                                                            maximumLineCount: 1
+                                                            Layout.maximumWidth: px(260)
+                                                        }
+
+                                                        // Address in grey, elided in the middle
+                                                        Text {
+                                                            Layout.fillWidth: true
+                                                            textFormat: Text.PlainText
+                                                            text: modelData.url
+                                                            color: root.dim
+                                                            font.family: root.mono
+                                                            font.pixelSize: px(12)
+                                                            elide: Text.ElideMiddle
+                                                            maximumLineCount: 1
+                                                        }
+
+                                                        // Visit time on right
+                                                        Text {
+                                                            visible: (modelData.timeLabel || "").length > 0
+                                                            textFormat: Text.PlainText
+                                                            text: modelData.timeLabel || ""
+                                                            color: root.dim
+                                                            font.family: root.mono
+                                                            font.pixelSize: px(12)
+                                                        }
+
+                                                        // Small × on hover removes that single entry
+                                                        Rectangle {
+                                                            Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
+                                                            width: px(24); height: px(24); radius: px(5)
+                                                            color: histDelArea.containsMouse ? root.card : "transparent"
+                                                            opacity: (histRowArea.containsMouse || histDelArea.containsMouse) ? 1.0 : 0.0
+                                                            Text {
+                                                                anchors.centerIn: parent
+                                                                textFormat: Text.PlainText
+                                                                text: "×"
+                                                                color: root.dim
+                                                                font.pixelSize: px(15)
+                                                            }
+                                                            MouseArea {
+                                                                id: histDelArea
+                                                                anchors.fill: parent
+                                                                hoverEnabled: true
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: function(mouse) {
+                                                                    mouse.accepted = true
+                                                                    root.removeHistoryEntry(modelData.url)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2031,37 +5570,583 @@ Item {
                         }
                     }
                 }
+
+                // Right Docked Drawer: Verified Site Inspector
+                Rectangle {
+                    visible: root.verifiedDrawerOpen && root.activeTabHasSite
+                    Layout.preferredWidth: px(300)
+                    Layout.fillHeight: true
+                    color: root.card; border.color: root.line
+
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: px(10); spacing: px(8)
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { textFormat: Text.PlainText; text: "Verified Site Inspector"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true }
+                            Rectangle {
+                                width: px(20); height: px(20); radius: px(4); color: root.raised
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.verifiedDrawerOpen = false }
+                            }
+                        }
+
+                        Flickable {
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            contentWidth: width; contentHeight: verCol.implicitHeight; clip: true
+
+                            ColumnLayout {
+                                id: verCol
+                                width: parent.width; spacing: px(8)
+
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.dim)
+                                    font.bold: true; font.pixelSize: px(12)
+                                    text: root.activeBadge.verified
+                                        ? "✓ Verified against LNS record SHA-256 commitment"
+                                        : (root.activeBadge.stale
+                                            ? "Showing older version (verified against this name's previous record; current record is still loading or unavailable)"
+                                            : "Unverified (no verified SHA-256 commitment loaded)")
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
+                                    textFormat: Text.PlainText
+                                    color: root.ink; font.family: root.mono; font.pixelSize: px(10)
+                                    text: "Renderer: LNS Static Profile v1 (Qt Quick)\n"
+                                        + "Site:     " + (root.activeTab ? root.activeTab.siteBase : "") + "\n"
+                                        + "Mode:     " + root.activeTabMode + "\n"
+                                        + (root.activeTab && root.activeTab.rootCid ? ("Root CID:\n" + root.activeTab.rootCid + "\n") : "")
+                                        + (root.activeTab && root.activeTab.rootSha256 ? ("Root SHA-256:\n" + root.activeTab.rootSha256) : "")
+                                        + (root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.targetRootCid
+                                            ? ("\nPending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
+                                                + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
+                                            : "")
+                                }
+                                Text { textFormat: Text.PlainText; text: "Security Policy"; color: root.dim; font.bold: true; font.pixelSize: px(11) }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.dim; font.family: root.mono; font.pixelSize: px(10)
+                                    text: "Zero JavaScript · Zero web engine · Zero external subresources · Verified site-local CSS/images/fonts only · Click-to-confirm https:// & downloads"
+                                }
+                                Text {
+                                    visible: root.activeTab && root.activeTab.staticDoc
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.dim; font.family: root.mono; font.pixelSize: px(10)
+                                    text: (root.activeTab && root.activeTab.staticDoc)
+                                        ? ("Stylesheets: " + Logic.toArray(root.activeTab.staticDoc.stylesheets).length
+                                            + "  ·  Images: " + Logic.toArray(root.activeTab.staticDoc.images).length
+                                            + "  ·  Fonts: " + Logic.toArray(root.activeTab.staticDoc.fonts).length)
+                                        : ""
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            // Bottom Status Bar
-            RowLayout {
+            // 11. Bottom Status Bar
+            Rectangle {
                 Layout.fillWidth: true
-                Text {
-                    text: root.storageBackend === "basecamp"
-                        ? (root.basecampStorageRunning
-                            ? ("Logos Storage: Basecamp node online" + (root.basecampPeerId ? (" (" + Logic.shortHash(root.basecampPeerId, 10, 6) + (root.basecampNetwork ? " · " + root.basecampNetwork : "") + ")") : ""))
-                            : (root.basecampStorageStarting ? "Logos Storage: Starting Basecamp Storage node..." : "Logos Storage: Basecamp Storage node stopped (open Settings to start)"))
-                        : root.storageBackend === "http"
-                            ? (root.storageInfo && root.storageInfo.online
-                                ? (root.storageInfo.mock
-                                    ? ("Logos Storage: Stand-in mock (" + root.storageApiInput + ") — publishing blocked")
-                                    : ("Logos Storage: External node online (" + root.storageApiInput + ")"))
-                                : ("Logos Storage: External node unreachable (" + root.storageApiInput + ")"))
-                            : root.storageBackend === "checking"
-                                ? "Logos Storage: Checking Basecamp Storage module..."
-                                : "No Logos Storage module installed — On-Chain HTML (≤ 78 KB) works now; configure Storage in Settings for CIDs"
-                    color: (root.storageBackend === "basecamp" && root.basecampStorageRunning)
-                        || (root.storageBackend === "http" && root.storageInfo && root.storageInfo.online && !root.storageInfo.mock)
-                        ? root.good : root.dim
-                    font.family: root.mono
-                    font.pixelSize: px(11)
+                height: px(26)
+                color: root.card
+
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    height: 1; color: root.line
                 }
-                Item { Layout.fillWidth: true }
-                Text {
-                    text: "Own-window WebKit · Sterilised JS · Loopback CSP · Click-to-confirm https://"
-                    color: root.dim
-                    font.family: root.mono
-                    font.pixelSize: px(11)
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                    Text {
+                        textFormat: Text.PlainText
+                        text: root.storageBackend === "basecamp"
+                            ? (root.basecampStorageRunning
+                                ? ("Logos Storage: Basecamp node online" + (root.basecampPeerId ? (" (" + Logic.shortHash(root.basecampPeerId, 10, 6) + (root.basecampNetwork ? " · " + root.basecampNetwork : "") + ")") : ""))
+                                : (root.basecampStorageStarting ? "Logos Storage: Starting Basecamp Storage node..." : "Logos Storage: Basecamp Storage node stopped (Settings to start)"))
+                            : root.storageBackend === "http"
+                                ? (root.storageInfo && root.storageInfo.online
+                                    ? (root.storageInfo.mock
+                                        ? ("Logos Storage: Stand-in mock (" + root.storageApiInput + ") — publishing blocked")
+                                        : ("Logos Storage: External node online (" + root.storageApiInput + ")"))
+                                    : ("Logos Storage: External node unreachable (" + root.storageApiInput + ")"))
+                                : root.storageBackend === "checking"
+                                    ? "Logos Storage: Checking Basecamp Storage module..."
+                                    : "No Logos Storage module installed — On-Chain HTML (≤ 78 KB) works now"
+                        color: (root.storageBackend === "basecamp" && root.basecampStorageRunning)
+                            || (root.storageBackend === "http" && root.storageInfo && root.storageInfo.online && !root.storageInfo.mock)
+                            ? root.good : root.dim
+                        font.family: root.mono
+                        font.pixelSize: px(10)
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified"
+                        color: root.dim
+                        font.family: root.mono
+                        font.pixelSize: px(10)
+                    }
+                }
+            }
+        }
+
+        // ── Floating Overlays (Menus, Back/Forward List, Favorite Dialogs) ───
+
+        // Click-outside backdrop to dismiss popups
+        MouseArea {
+            anchors.fill: parent
+            visible: root.menuOpen || root.navDropdownMode !== "" || root.tileMenuTarget !== null
+            onClicked: root.closeAllPopups()
+        }
+
+        // A. ⋯ Browser Menu Dropdown
+        Rectangle {
+            visible: root.menuOpen
+            anchors.top: parent.top
+            anchors.topMargin: px(84)
+            anchors.right: parent.right
+            anchors.rightMargin: px(10)
+            width: px(224)
+            implicitHeight: mainMenuCol.implicitHeight + px(12)
+            radius: px(10)
+            color: root.card
+            border.color: root.line
+
+            ColumnLayout {
+                id: mainMenuCol
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.top: parent.top; anchors.margins: px(6)
+                spacing: px(2)
+
+                // History (⌘Y)
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mHistArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "History"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "⌘Y"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                    }
+                    MouseArea { id: mHistArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openHistoryPage() }
+                }
+
+                // Favorites
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mFavArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Favorites"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                    }
+                    MouseArea { id: mFavArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.goHome() }
+                }
+
+                // Downloads
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mDlArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                    }
+                    MouseArea {
+                        id: mDlArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false }
+                    }
+                }
+
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3) }
+
+                // Find (⌘F)
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mFindArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Find in Page"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "⌘F"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                    }
+                    MouseArea {
+                        id: mFindArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.closeAllPopups()
+                            root.findOpen = true
+                            Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() })
+                        }
+                    }
+                }
+
+                // Site Files (when current site has a file list)
+                Rectangle {
+                    visible: root.activeTabFiles.length > 0
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mFilesArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: String(root.activeTabFiles.length); color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                    }
+                    MouseArea {
+                        id: mFilesArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen }
+                    }
+                }
+
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3) }
+
+                // Publish
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mPubArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Publish Site"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                    }
+                    MouseArea {
+                        id: mPubArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false }
+                    }
+                }
+
+                // Settings
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: mCfgArea.containsMouse ? root.raised : "transparent"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Settings"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                    }
+                    MouseArea {
+                        id: mCfgArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false }
+                    }
+                }
+            }
+        }
+
+        // B. Back / Forward Tab History Dropdown (at most 15 entries from current tab's stack)
+        Rectangle {
+            visible: root.navDropdownMode !== "" && root.navDropdownItems.length > 0
+            x: root.navDropdownMode === "forward" ? px(48) : px(10)
+            y: px(84)
+            width: Math.min(root.width - px(24), px(380))
+            height: Math.min(px(420), navDropCol.implicitHeight + px(12))
+            radius: px(10)
+            color: root.card
+            border.color: root.line
+            clip: true
+
+            Flickable {
+                anchors.fill: parent; anchors.margins: px(6)
+                contentWidth: width; contentHeight: navDropCol.implicitHeight
+                clip: true
+
+                ColumnLayout {
+                    id: navDropCol
+                    width: parent.width
+                    spacing: px(2)
+
+                    Repeater {
+                        model: root.navDropdownItems
+                        delegate: Rectangle {
+                            id: navEntryRow
+                            required property var modelData
+                            readonly property string navAvatarUrl: modelData.isInternal ? "" : root.avatarUrlFor(modelData.name || modelData.url)
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: px(36)
+                            height: px(36); radius: px(6)
+                            color: navEntryArea.containsMouse ? root.raised : "transparent"
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: px(8); anchors.rightMargin: px(8)
+                                spacing: px(8)
+
+                                Rectangle {
+                                    Layout.preferredWidth: px(18); Layout.preferredHeight: px(18)
+                                    width: px(18); height: px(18); radius: px(5)
+                                    color: navAvatarImg.visible ? root.slate : Logic.siteColorForName(modelData.name || modelData.url || modelData.title)
+                                    clip: true
+
+                                    Image {
+                                        id: navAvatarImg
+                                        anchors.fill: parent
+                                        source: navEntryRow.navAvatarUrl
+                                        visible: navEntryRow.navAvatarUrl !== "" && status === Image.Ready
+                                        fillMode: Image.PreserveAspectCrop
+                                        asynchronous: true
+                                        sourceSize.width: 64
+                                        sourceSize.height: 64
+                                    }
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        visible: !navAvatarImg.visible
+                                        textFormat: Text.PlainText
+                                        text: Logic.siteInitial(modelData.title, modelData.name, modelData.url)
+                                        color: "#ffffff"
+                                        font.pixelSize: px(10)
+                                        font.bold: true
+                                    }
+                                }
+
+                                Text {
+                                    textFormat: Text.PlainText
+                                    text: modelData.title || modelData.address
+                                    color: root.ink
+                                    font.pixelSize: px(13)
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                    Layout.maximumWidth: px(160)
+                                }
+
+                                Text {
+                                    visible: (modelData.address || "").length > 0
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: modelData.address || ""
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(11)
+                                    elide: Text.ElideMiddle
+                                    maximumLineCount: 1
+                                }
+                            }
+
+                            MouseArea {
+                                id: navEntryArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.jumpToTabHistoryIndex(modelData.index)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // C. Favorite Tile Context Menu (Open in new tab, Rename, Remove)
+        Rectangle {
+            visible: root.tileMenuTarget !== null
+            x: root.tileMenuTarget ? Math.max(px(12), Math.min(root.width - px(196), root.tileMenuTarget.x)) : 0
+            y: root.tileMenuTarget ? Math.max(px(84), Math.min(root.height - px(136), root.tileMenuTarget.y)) : 0
+            width: px(184)
+            implicitHeight: tileMenuCol.implicitHeight + px(12)
+            radius: px(10)
+            color: root.card
+            border.color: root.line
+
+            ColumnLayout {
+                id: tileMenuCol
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.top: parent.top; anchors.margins: px(6)
+                spacing: px(2)
+
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
+                    color: tmNewTabArea.containsMouse ? root.raised : "transparent"
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
+                        textFormat: Text.PlainText; text: "Open in new tab"; color: root.ink; font.pixelSize: px(13)
+                    }
+                    MouseArea {
+                        id: tmNewTabArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var targetUrl = root.tileMenuTarget ? root.tileMenuTarget.url : ""
+                            root.closeAllPopups()
+                            if (targetUrl) root.openNewTab(targetUrl, false)
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
+                    color: tmRenArea.containsMouse ? root.raised : "transparent"
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
+                        textFormat: Text.PlainText; text: "Rename"; color: root.ink; font.pixelSize: px(13)
+                    }
+                    MouseArea {
+                        id: tmRenArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var target = root.tileMenuTarget
+                            root.openRenameFavoriteDialog(target)
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
+                    color: tmRmArea.containsMouse ? root.raised : "transparent"
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
+                        textFormat: Text.PlainText; text: "Remove"; color: root.alarm; font.pixelSize: px(13)
+                    }
+                    MouseArea {
+                        id: tmRmArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var targetUrl = root.tileMenuTarget ? root.tileMenuTarget.url : ""
+                            if (targetUrl) root.removeBookmarkUrl(targetUrl)
+                        }
+                    }
+                }
+            }
+        }
+
+        // D. Add Favorite Dialog
+        Rectangle {
+            visible: root.addFavoriteOpen
+            anchors.fill: parent
+            color: "#80000000"
+
+            MouseArea { anchors.fill: parent; onClicked: root.addFavoriteOpen = false }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - px(48), px(420))
+                implicitHeight: addFavCol.implicitHeight + px(36)
+                radius: px(12)
+                color: root.card
+                border.color: root.line
+
+                MouseArea { anchors.fill: parent }
+
+                ColumnLayout {
+                    id: addFavCol
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.top: parent.top; anchors.margins: px(18)
+                    spacing: px(10)
+
+                    Text { textFormat: Text.PlainText; text: "Add Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true }
+
+                    Text { textFormat: Text.PlainText; text: "Address"; color: root.dim; font.pixelSize: px(12) }
+                    Rectangle {
+                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: addFavUrlField.activeFocus ? root.brass : root.line
+                        TextInput {
+                            id: addFavUrlField
+                            anchors.fill: parent; anchors.margins: px(7)
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: root.ink; font.family: root.mono; font.pixelSize: px(13); selectByMouse: true
+                            text: root.addFavoriteUrlInput
+                            onTextEdited: { root.addFavoriteUrlInput = text; root.addFavoriteError = "" }
+                            onAccepted: root.submitAddFavorite()
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: addFavUrlField.text.length === 0
+                                textFormat: Text.PlainText
+                                text: "lns://nameswallet"
+                                color: root.dim; font.family: root.mono; font.pixelSize: px(12)
+                            }
+                        }
+                    }
+
+                    Text { textFormat: Text.PlainText; text: "Title (optional)"; color: root.dim; font.pixelSize: px(12) }
+                    Rectangle {
+                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: addFavTitleField.activeFocus ? root.brass : root.line
+                        TextInput {
+                            id: addFavTitleField
+                            anchors.fill: parent; anchors.margins: px(7)
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: root.ink; font.pixelSize: px(13); selectByMouse: true
+                            text: root.addFavoriteTitleInput
+                            onTextEdited: root.addFavoriteTitleInput = text
+                            onAccepted: root.submitAddFavorite()
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: addFavTitleField.text.length === 0
+                                textFormat: Text.PlainText
+                                text: "Names Wallet"
+                                color: root.dim; font.pixelSize: px(12)
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: root.addFavoriteError.length > 0
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.addFavoriteError
+                        color: root.alarm; font.pixelSize: px(12)
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
+                        Item { Layout.fillWidth: true }
+                        Rectangle {
+                            implicitWidth: cancelAddFavTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
+                            Text { id: cancelAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.addFavoriteOpen = false }
+                        }
+                        Rectangle {
+                            implicitWidth: saveAddFavTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
+                            Text { id: saveAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Add"; color: root.slate; font.bold: true; font.pixelSize: px(13) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitAddFavorite() }
+                        }
+                    }
+                }
+            }
+        }
+
+        // E. Rename Favorite Dialog
+        Rectangle {
+            visible: root.renameFavoriteTarget !== null
+            anchors.fill: parent
+            color: "#80000000"
+
+            MouseArea { anchors.fill: parent; onClicked: root.renameFavoriteTarget = null }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - px(48), px(380))
+                implicitHeight: renFavCol.implicitHeight + px(36)
+                radius: px(12)
+                color: root.card
+                border.color: root.line
+
+                MouseArea { anchors.fill: parent }
+
+                ColumnLayout {
+                    id: renFavCol
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.top: parent.top; anchors.margins: px(18)
+                    spacing: px(10)
+
+                    Text { textFormat: Text.PlainText; text: "Rename Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true }
+
+                    Rectangle {
+                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: renameFavField.activeFocus ? root.brass : root.line
+                        TextInput {
+                            id: renameFavField
+                            anchors.fill: parent; anchors.margins: px(7)
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: root.ink; font.pixelSize: px(13); selectByMouse: true
+                            text: root.renameFavoriteInput
+                            onTextEdited: root.renameFavoriteInput = text
+                            onAccepted: root.submitRenameFavorite()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
+                        Item { Layout.fillWidth: true }
+                        Rectangle {
+                            implicitWidth: cancelRenTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
+                            Text { id: cancelRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.renameFavoriteTarget = null }
+                        }
+                        Rectangle {
+                            implicitWidth: saveRenTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
+                            Text { id: saveRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(13) }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitRenameFavorite() }
+                        }
+                    }
                 }
             }
         }

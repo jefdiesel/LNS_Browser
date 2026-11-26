@@ -1,0 +1,1120 @@
+import QtQuick
+import QtQuick.Layouts
+import "logic.mjs" as Logic
+
+// Recursive native Qt Quick node renderer for LNS Static Profile v1.
+// Uses only core QtQuick / QtQuick.Layouts (zero WebEngine, zero WebView, zero QtSvg).
+Item {
+    id: nodeItem
+
+    property var node: null
+    property real availableWidth: 800
+    property var pageController: null
+    property bool inFlexRow: false
+    property bool inFlexCol: false
+    property bool isFlexChild: false
+    property bool shrinkInParent: false
+    property real forcedHeight: -1
+    property bool parentMeasureIntrinsic: false
+    property bool parentHovered: false
+
+    readonly property var st: (node && node.style) ? node.style : ({})
+    readonly property string kind: node ? String(node.kind || "box") : "box"
+    readonly property real zoom: pageController ? pageController.zoomScale : 1.0
+
+    readonly property real mTop: Math.max(0, Number(st.margin_top || 0) * zoom)
+    readonly property real mRight: Math.max(0, Number(st.margin_right || 0) * zoom)
+    readonly property real mBottom: Math.max(0, Number(st.margin_bottom || 0) * zoom)
+    readonly property real mLeft: Math.max(0, Number(st.margin_left || 0) * zoom)
+    readonly property bool centerX: !!st.margin_auto_x
+
+    readonly property real pTop: Math.max(0, Number(st.padding_top || 0) * zoom)
+    readonly property real pRight: Math.max(0, Number(st.padding_right || 0) * zoom)
+    readonly property real pBottom: Math.max(0, Number(st.padding_bottom || 0) * zoom)
+    readonly property real pLeft: Math.max(0, Number(st.padding_left || 0) * zoom)
+
+    readonly property real borderW: Math.max(0, Number(st.border_width || 0))
+    readonly property real markerW: (node && node.list_marker) ? Math.round(22 * zoom) : 0
+    readonly property bool isInteractive: Boolean(
+        (node && node.href)
+        || st.hover_color
+        || st.hover_bg_color
+        || st.hover_border_color
+        || st.hover_border_bottom_color
+        || st.hover_text_decoration
+        || (st.hover_opacity !== null && st.hover_opacity !== undefined)
+    )
+    property bool selfHovered: false
+    readonly property bool effectiveHovered: selfHovered || parentHovered
+
+    readonly property string layoutMode: {
+        if (kind !== "box") return "none"
+        var disp = String(st.display || "block")
+        if ((disp === "grid" || disp === "inline-grid") && Logic.toArray(st.grid_cols).length > 0) return "grid"
+        if (disp === "flex" || disp === "inline-flex") {
+            if (String(st.flex_direction || "row") === "column") return "flex-col"
+            return String(st.flex_wrap || "nowrap") === "wrap" ? "flex-wrap" : "flex-row"
+        }
+        return "block"
+    }
+
+    readonly property bool shrinkToFit: (inFlexRow
+        || shrinkInParent
+        || String(st.display || "") === "inline-block"
+        || String(st.display || "") === "inline-flex"
+        || String(st.display || "") === "inline-grid")
+        && !(st.width > 0)
+        && !(st.width_pct > 0)
+        && !(st.flex_grow > 0 && inFlexRow)
+
+    readonly property bool measureIntrinsic: shrinkToFit
+        || parentMeasureIntrinsic
+        || layoutMode === "flex-row"
+        || layoutMode === "flex-wrap"
+
+    readonly property real maxSlotW: Math.max(0, availableWidth - mLeft - mRight)
+    readonly property real targetBoxW: Logic.computeTargetBoxWidth(st, availableWidth, zoom)
+    readonly property real targetOuterW: targetBoxW + mLeft + mRight
+
+    // Strictly bottom-up unconstrained natural width (never reads availableWidth / resolvedBoxW / innerW)
+    readonly property real textNaturalW: {
+        if (kind !== "text" || !measureIntrinsic) return 0
+        var w = Math.max(textMeasure.implicitWidth, textMeasure.contentWidth)
+        return w > 0 ? Math.ceil(w + 4) : 0
+    }
+
+    readonly property real gridNaturalW: {
+        if (layoutMode !== "grid" || !measureIntrinsic) return 0
+        var _rev = gridRepeater.itemsRev
+        var n = gridRepeater.count
+        var cols = Math.max(1, Logic.toArray(st.grid_cols).length)
+        var colMax = []
+        for (var c = 0; c < cols; c++) colMax.push(0)
+        for (var i = 0; i < n; i++) {
+            var d = gridRepeater.itemAt(i)
+            var ci = i % cols
+            if (d && d.naturalOuterW > colMax[ci]) colMax[ci] = d.naturalOuterW
+        }
+        var sum = 0
+        for (var c2 = 0; c2 < cols; c2++) sum += colMax[c2]
+        return sum + (cols > 1 ? colGap * (cols - 1) : 0)
+    }
+
+    readonly property real boxContentNaturalW: {
+        if (kind !== "box" || !measureIntrinsic) return 0
+        if (layoutMode === "flex-row" || layoutMode === "flex-wrap") return flexHorizContainer.naturalWidth
+        if (layoutMode === "flex-col") return flexColContainer.maxChildNaturalW
+        if (layoutMode === "grid") return gridNaturalW
+        return blockColContainer.maxChildNaturalW
+    }
+
+    readonly property real naturalBoxW: {
+        var w = 0
+        if (st.width !== null && st.width !== undefined && Number(st.width) > 0) {
+            w = Number(st.width) * zoom
+        } else if (kind === "box") {
+            w = boxContentNaturalW + pLeft + pRight + borderW * 2 + markerW
+        } else if (kind === "text") {
+            w = textNaturalW
+        } else if (kind === "image") {
+            w = imageFrame.natW > 0 ? imageFrame.natW : Math.round(320 * zoom)
+        } else if (kind === "svg") {
+            w = (svgCanvas.svgNode && svgCanvas.svgNode.natural_width > 0)
+                ? Number(svgCanvas.svgNode.natural_width) * zoom
+                : Math.round(100 * zoom)
+        }
+        if (st.max_width !== null && st.max_width !== undefined && Number(st.max_width) > 0) {
+            w = Math.min(w, Number(st.max_width) * zoom)
+        }
+        if (st.min_width !== null && st.min_width !== undefined && Number(st.min_width) > 0) {
+            w = Math.max(w, Number(st.min_width) * zoom)
+        }
+        return Math.max(0, w)
+    }
+
+    readonly property real naturalOuterW: naturalBoxW + mLeft + mRight
+
+    readonly property real resolvedBoxW: Logic.computeResolvedBoxWidth(targetBoxW, naturalBoxW, shrinkToFit)
+    readonly property real innerW: Math.max(0, resolvedBoxW - pLeft - pRight - borderW * 2 - markerW)
+    readonly property real boxXOffset: {
+        if (isFlexChild) return mLeft
+        if (centerX || (st.margin_left_auto && st.margin_right_auto)) {
+            return Math.max(0, (availableWidth - resolvedBoxW) / 2)
+        }
+        if (st.margin_left_auto) {
+            return Math.max(0, availableWidth - resolvedBoxW - mRight)
+        }
+        return mLeft
+    }
+
+    readonly property real rowGap: Math.max(0, Number(st.row_gap !== undefined ? st.row_gap : (st.gap || 0)) * zoom)
+    readonly property real colGap: Math.max(0, Number(st.column_gap !== undefined ? st.column_gap : (st.gap || 0)) * zoom)
+
+    readonly property var childNodes: node ? Logic.toArray(node.children) : []
+    readonly property var gradMeta: Logic.computeGradientMeta(st.bg_gradient)
+
+    readonly property real computedOpacity: {
+        if (effectiveHovered && st.hover_opacity !== null && st.hover_opacity !== undefined) {
+            return Number(st.hover_opacity)
+        }
+        return st.opacity !== null && st.opacity !== undefined ? Number(st.opacity) : 1.0
+    }
+
+    width: (isFlexChild || inFlexRow || shrinkInParent) ? (resolvedBoxW + mLeft + mRight) : availableWidth
+    implicitWidth: resolvedBoxW + mLeft + mRight
+    implicitHeight: mTop + mBottom + activeVisualHeight
+    height: implicitHeight
+    opacity: computedOpacity
+
+    // Strictly bottom-up natural visual height (NEVER reads forcedHeight or parent y)
+    readonly property real naturalVisualHeight: {
+        if (kind === "box") return boxRect.naturalBoxH
+        if (kind === "text") return textItem.implicitHeight
+        if (kind === "image") return imageFrame.height
+        if (kind === "svg") return svgCanvas.height
+        if (kind === "hr") return hrRect.height
+        if (kind === "details") return detailsCol.implicitHeight
+        if (kind === "table") return tableCol.implicitHeight
+        return 0
+    }
+    readonly property real naturalOuterH: mTop + mBottom + naturalVisualHeight
+
+    readonly property real activeVisualHeight: {
+        if (kind === "box") return boxRect.height
+        return naturalVisualHeight
+    }
+
+    // Strictly bottom-up first-line baseline offset from outer top margin edge
+    readonly property real baselineOffset: {
+        if (kind === "text") {
+            var fs = Math.max(9, Math.round(Number(st.font_size || 16) * zoom))
+            var lh = Logic.computeLineHeightPx(st.font_size, st.line_height, zoom)
+            return mTop + (lh - fs) / 2 + fs * 0.8
+        }
+        if (kind === "box") {
+            var firstBase = 0
+            if (layoutMode === "block") {
+                var _br = blockRepeater.itemsRev
+                if (blockRepeater.count > 0) {
+                    var bd = blockRepeater.itemAt(0)
+                    if (bd) firstBase = bd.baselineOffset
+                }
+            } else if (layoutMode === "flex-row" || layoutMode === "flex-wrap") {
+                var _fr = flexHorizRepeater.itemsRev
+                if (flexHorizRepeater.count > 0) {
+                    var fd = flexHorizRepeater.itemAt(0)
+                    if (fd) firstBase = fd.baselineOffset
+                }
+            } else if (layoutMode === "flex-col") {
+                var _cr = flexColRepeater.itemsRev
+                if (flexColRepeater.count > 0) {
+                    var cd = flexColRepeater.itemAt(0)
+                    if (cd) firstBase = cd.baselineOffset
+                }
+            }
+            if (firstBase > 0) {
+                return mTop + borderW + pTop + firstBase
+            }
+            return naturalOuterH
+        }
+        return naturalOuterH
+    }
+
+    // Hidden unconstrained measure for shrink-to-fit text inside flex/inline-block ancestors
+    Text {
+        id: textMeasure
+        visible: false
+        textFormat: Text.RichText
+        text: (nodeItem.kind === "text" && nodeItem.measureIntrinsic && nodeItem.node && nodeItem.node.rich_html) ? nodeItem.node.rich_html : ""
+        font.family: Logic.resolveQtFontFamily(
+            nodeItem.st.font_family,
+            nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
+            nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
+            nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
+        )
+        font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+        font.weight: Number(nodeItem.st.font_weight || 400)
+        font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
+        font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
+    }
+
+    // ── 1. BOX NODE (block / flex / grid / inline-block) ─────────────────
+    Item {
+        visible: nodeItem.kind === "box"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        height: boxRect.height
+
+        // Simple box-shadow layer behind the box
+        Rectangle {
+            readonly property var sh: nodeItem.st.box_shadow
+            visible: !!sh
+            x: sh ? (Number(sh.x || 0) * nodeItem.zoom - (Number(sh.spread || 0) + Number(sh.blur || 0) * 0.25) * nodeItem.zoom) : 0
+            y: sh ? (Number(sh.y || 0) * nodeItem.zoom - (Number(sh.spread || 0) + Number(sh.blur || 0) * 0.25) * nodeItem.zoom) : 0
+            width: boxRect.width + (sh ? 2 * (Number(sh.spread || 0) + Number(sh.blur || 0) * 0.25) * nodeItem.zoom : 0)
+            height: boxRect.height + (sh ? 2 * (Number(sh.spread || 0) + Number(sh.blur || 0) * 0.25) * nodeItem.zoom : 0)
+            radius: boxRect.radius + (sh ? Math.min(8, Number(sh.blur || 0) * 0.2) : 0)
+            color: sh ? Logic.qtColor(sh.color, "#28000000") : "transparent"
+        }
+
+        Rectangle {
+            id: boxRect
+            width: nodeItem.resolvedBoxW
+            readonly property real contentNaturalH: {
+                if (nodeItem.layoutMode === "grid") return gridContainer.naturalHeight
+                if (nodeItem.layoutMode === "flex-row" || nodeItem.layoutMode === "flex-wrap") return flexHorizContainer.naturalHeight
+                if (nodeItem.layoutMode === "flex-col") return flexColContainer.naturalHeight
+                return blockColContainer.implicitHeight
+            }
+            readonly property real naturalH: contentNaturalH + nodeItem.pTop + nodeItem.pBottom + nodeItem.borderW * 2
+            readonly property real minH: nodeItem.st.min_height ? Number(nodeItem.st.min_height) * nodeItem.zoom : 0
+            readonly property real explicitH: nodeItem.st.height ? Number(nodeItem.st.height) * nodeItem.zoom : 0
+            readonly property real naturalBoxH: Math.max(explicitH > 0 ? explicitH : naturalH, minH)
+            readonly property real forcedBoxH: nodeItem.forcedHeight > 0 ? Math.max(0, nodeItem.forcedHeight - nodeItem.mTop - nodeItem.mBottom) : 0
+            height: Math.max(naturalBoxH, forcedBoxH)
+
+            radius: {
+                var r = Number(nodeItem.st.border_radius || 0)
+                if (r <= 0) return 0
+                if (nodeItem.st.border_radius_pct) {
+                    return Math.min(width, height) * (r / 100.0)
+                }
+                return Math.min(r * nodeItem.zoom, Math.min(width, height) / 2)
+            }
+
+            color: {
+                if (nodeItem.gradMeta) return "transparent"
+                if (nodeItem.effectiveHovered && nodeItem.st.hover_bg_color) {
+                    return Logic.qtColor(nodeItem.st.hover_bg_color, "transparent")
+                }
+                return Logic.qtColor(nodeItem.st.bg_color, "transparent")
+            }
+
+            gradient: nodeItem.gradMeta ? boxGrad : null
+
+            Gradient {
+                id: boxGrad
+                orientation: (nodeItem.gradMeta && nodeItem.gradMeta.horizontal) ? Gradient.Horizontal : Gradient.Vertical
+                GradientStop {
+                    position: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 0) ? nodeItem.gradMeta.stops[0].pos : 0.0
+                    color: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 0) ? nodeItem.gradMeta.stops[0].color : "transparent"
+                }
+                GradientStop {
+                    position: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 2)
+                        ? nodeItem.gradMeta.stops[1].pos
+                        : ((nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].pos : 1.0)
+                    color: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 2)
+                        ? nodeItem.gradMeta.stops[1].color
+                        : ((nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].color : "transparent")
+                }
+                GradientStop {
+                    position: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 3)
+                        ? nodeItem.gradMeta.stops[2].pos
+                        : ((nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].pos : 1.0)
+                    color: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 3)
+                        ? nodeItem.gradMeta.stops[2].color
+                        : ((nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].color : "transparent")
+                }
+                GradientStop {
+                    position: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].pos : 1.0
+                    color: (nodeItem.gradMeta && nodeItem.gradMeta.stops.length > 1) ? nodeItem.gradMeta.stops[nodeItem.gradMeta.stops.length - 1].color : "transparent"
+                }
+            }
+
+            border.width: nodeItem.borderW
+            border.color: {
+                if (nodeItem.borderW <= 0) return "transparent"
+                var rawBc = (nodeItem.effectiveHovered && nodeItem.st.hover_border_color)
+                    ? nodeItem.st.hover_border_color
+                    : nodeItem.st.border_color
+                if (Logic.isTransparentColor(rawBc)) return "transparent"
+                return Logic.qtColor(rawBc, "#94a3b8")
+            }
+
+            // Side-specific border accents (never draw when color is transparent or alpha 0)
+            Rectangle {
+                readonly property var rawC: nodeItem.st.border_top_color
+                visible: Number(nodeItem.st.border_top_width || 0) > 0 && !Logic.isTransparentColor(rawC)
+                anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                height: Number(nodeItem.st.border_top_width || 0)
+                color: Logic.qtColor(rawC, "#94a3b8")
+            }
+            Rectangle {
+                readonly property var rawC: (nodeItem.effectiveHovered && nodeItem.st.hover_border_bottom_color)
+                    ? nodeItem.st.hover_border_bottom_color
+                    : nodeItem.st.border_bottom_color
+                visible: Number(nodeItem.st.border_bottom_width || 0) > 0 && !Logic.isTransparentColor(rawC)
+                anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right
+                height: Number(nodeItem.st.border_bottom_width || 0)
+                color: Logic.qtColor(rawC, "#94a3b8")
+            }
+            Rectangle {
+                readonly property var rawC: nodeItem.st.border_left_color
+                visible: Number(nodeItem.st.border_left_width || 0) > 0 && !Logic.isTransparentColor(rawC)
+                anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.left: parent.left
+                width: Number(nodeItem.st.border_left_width || 0)
+                color: Logic.qtColor(rawC, "#94a3b8")
+            }
+            Rectangle {
+                readonly property var rawC: nodeItem.st.border_right_color
+                visible: Number(nodeItem.st.border_right_width || 0) > 0 && !Logic.isTransparentColor(rawC)
+                anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.right: parent.right
+                width: Number(nodeItem.st.border_right_width || 0)
+                color: Logic.qtColor(rawC, "#94a3b8")
+            }
+
+            // Optional list marker (`•` or `1.`) for <li>
+            Text {
+                visible: !!(nodeItem.node && nodeItem.node.list_marker)
+                x: nodeItem.borderW + nodeItem.pLeft
+                y: nodeItem.borderW + nodeItem.pTop
+                width: nodeItem.markerW
+                textFormat: Text.PlainText
+                text: (nodeItem.node && nodeItem.node.list_marker) ? nodeItem.node.list_marker : ""
+                color: Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
+                font.family: Logic.resolveQtFontFamily(
+                    nodeItem.st.font_family,
+                    nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
+                    nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
+                    nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
+                )
+                font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+            }
+
+            // Box inner content area
+            Item {
+                id: boxInner
+                x: nodeItem.borderW + nodeItem.pLeft + nodeItem.markerW
+                y: nodeItem.borderW + nodeItem.pTop
+                width: nodeItem.innerW
+                height: Math.max(0, boxRect.height - nodeItem.borderW * 2 - nodeItem.pTop - nodeItem.pBottom)
+
+                // A. Block Layout
+                Column {
+                    id: blockColContainer
+                    visible: nodeItem.layoutMode === "block"
+                    width: boxInner.width
+                    spacing: 0
+
+                    readonly property real maxChildNaturalW: {
+                        if (!nodeItem.measureIntrinsic) return 0
+                        var _rev = blockRepeater.itemsRev
+                        var m = 0
+                        var n = blockRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = blockRepeater.itemAt(i)
+                            if (d && d.naturalOuterW > m) m = d.naturalOuterW
+                        }
+                        return m
+                    }
+
+                    Repeater {
+                        id: blockRepeater
+                        property int itemsRev: 0
+                        onItemAdded: itemsRev += 1
+                        onItemRemoved: itemsRev += 1
+                        model: nodeItem.layoutMode === "block" ? nodeItem.childNodes : []
+                        delegate: Loader {
+                            required property var modelData
+                            readonly property real naturalOuterW: item ? item.naturalOuterW : 0
+                            readonly property real baselineOffset: item ? item.baselineOffset : 0
+                            width: blockColContainer.width
+                            source: "StaticNode.qml"
+                            onLoaded: {
+                                item.pageController = nodeItem.pageController
+                                item.parentMeasureIntrinsic = Qt.binding(function() { return nodeItem.measureIntrinsic })
+                                item.isFlexChild = false
+                                item.inFlexRow = false
+                                item.inFlexCol = false
+                                item.shrinkInParent = false
+                                item.forcedHeight = -1
+                                item.availableWidth = Qt.binding(function() { return blockColContainer.width })
+                                item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.node = modelData
+                            }
+                        }
+                    }
+                }
+
+                // B. Flex-Column Layout (`flex-direction: column`: flex-grow, margin-top/bottom: auto, align-items/self, justify-content)
+                Item {
+                    id: flexColContainer
+                    visible: nodeItem.layoutMode === "flex-col"
+                    width: boxInner.width
+                    height: boxInner.height
+
+                    readonly property real maxChildNaturalW: {
+                        if (!nodeItem.measureIntrinsic) return 0
+                        var _rev = flexColRepeater.itemsRev
+                        var m = 0
+                        var n = flexColRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = flexColRepeater.itemAt(i)
+                            if (d && d.naturalOuterW > m) m = d.naturalOuterW
+                        }
+                        return m
+                    }
+
+                    readonly property var colHorizMetrics: {
+                        var _rev = flexColRepeater.itemsRev
+                        var out = []
+                        var n = flexColRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = flexColRepeater.itemAt(i)
+                            var c = (i < nodeItem.childNodes.length) ? nodeItem.childNodes[i] : null
+                            var cst = (c && c.style) ? c.style : ({})
+                            out.push({
+                                naturalW: d ? d.naturalOuterW : 0,
+                                targetOuterW: d ? d.targetOuterW : boxInner.width,
+                                shrink: d ? d.myShrinkX : false,
+                                alignSelf: String(cst.align_self || "auto"),
+                                marginLeftAuto: !!cst.margin_left_auto,
+                                marginRightAuto: !!cst.margin_right_auto,
+                                hasExplicitWidth: (cst.width > 0 || cst.width_pct > 0)
+                            })
+                        }
+                        return out
+                    }
+
+                    readonly property var horizLayout: Logic.computeFlexColHorizPass(
+                        colHorizMetrics,
+                        boxInner.width,
+                        String(nodeItem.st.align_items || "stretch")
+                    )
+
+                    readonly property var colVertMetrics: {
+                        var _rev = flexColRepeater.itemsRev
+                        var out = []
+                        var n = flexColRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = flexColRepeater.itemAt(i)
+                            var c = (i < nodeItem.childNodes.length) ? nodeItem.childNodes[i] : null
+                            var cst = (c && c.style) ? c.style : ({})
+                            out.push({
+                                naturalH: d ? d.naturalOuterH : 0,
+                                grow: Number(cst.flex_grow || 0),
+                                marginTopAuto: !!cst.margin_top_auto,
+                                marginBottomAuto: !!cst.margin_bottom_auto
+                            })
+                        }
+                        return out
+                    }
+
+                    readonly property real naturalHeight: Logic.computeFlexColNaturalHeight(colVertMetrics, nodeItem.rowGap)
+
+                    readonly property var vertLayout: Logic.computeFlexColVertPass(
+                        colVertMetrics,
+                        boxInner.height,
+                        nodeItem.rowGap,
+                        String(nodeItem.st.justify_content || "flex-start")
+                    )
+
+                    Repeater {
+                        id: flexColRepeater
+                        property int itemsRev: 0
+                        onItemAdded: itemsRev += 1
+                        onItemRemoved: itemsRev += 1
+                        model: nodeItem.layoutMode === "flex-col" ? nodeItem.childNodes : []
+                        delegate: Loader {
+                            required property var modelData
+                            required property int index
+                            readonly property bool myShrinkX: Logic.computeFlexColChildShrink(
+                                modelData ? modelData.style : null,
+                                String(nodeItem.st.align_items || "stretch")
+                            )
+                            readonly property real naturalOuterW: item ? item.naturalOuterW : 0
+                            readonly property real targetOuterW: item ? item.targetOuterW : boxInner.width
+                            readonly property real naturalOuterH: item ? item.naturalOuterH : 0
+                            readonly property real baselineOffset: item ? item.baselineOffset : 0
+                            readonly property real myForcedH: (index < flexColContainer.vertLayout.forcedHeights.length)
+                                ? flexColContainer.vertLayout.forcedHeights[index]
+                                : -1
+                            x: (index < flexColContainer.horizLayout.xs.length) ? flexColContainer.horizLayout.xs[index] : 0
+                            y: (index < flexColContainer.vertLayout.ys.length) ? flexColContainer.vertLayout.ys[index] : 0
+                            source: "StaticNode.qml"
+                            onLoaded: {
+                                item.pageController = nodeItem.pageController
+                                item.parentMeasureIntrinsic = Qt.binding(function() { return nodeItem.measureIntrinsic || myShrinkX })
+                                item.isFlexChild = true
+                                item.inFlexRow = false
+                                item.inFlexCol = true
+                                item.shrinkInParent = Qt.binding(function() { return myShrinkX })
+                                item.availableWidth = Qt.binding(function() { return boxInner.width })
+                                item.forcedHeight = Qt.binding(function() { return myForcedH })
+                                item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.node = modelData
+                            }
+                        }
+                    }
+                }
+
+                // C. Horizontal Flex Layout (both `flex-row` nowrap and `flex-wrap` wrap:
+                //    margin-left/right: auto, align-items/self including baseline & stretch,
+                //    align-content: center/etc. with min-height, justify-content, flex-grow)
+                Item {
+                    id: flexHorizContainer
+                    visible: nodeItem.layoutMode === "flex-row" || nodeItem.layoutMode === "flex-wrap"
+                    readonly property bool isWrap: nodeItem.layoutMode === "flex-wrap"
+                    width: boxInner.width
+                    height: boxInner.height
+
+                    readonly property var horizMetrics: {
+                        var _rev = flexHorizRepeater.itemsRev
+                        var out = []
+                        var n = flexHorizRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = flexHorizRepeater.itemAt(i)
+                            var c = (i < nodeItem.childNodes.length) ? nodeItem.childNodes[i] : null
+                            var cst = (c && c.style) ? c.style : ({})
+                            out.push({
+                                naturalW: d ? d.naturalOuterW : 0,
+                                grow: Number(cst.flex_grow || 0),
+                                marginLeftAuto: !!cst.margin_left_auto,
+                                marginRightAuto: !!cst.margin_right_auto
+                            })
+                        }
+                        return out
+                    }
+
+                    readonly property real naturalWidth: Logic.computeFlexNaturalWidth(horizMetrics, nodeItem.colGap)
+
+                    readonly property var horizLayout: Logic.computeFlexHorizPass(
+                        horizMetrics,
+                        boxInner.width,
+                        nodeItem.colGap,
+                        isWrap,
+                        String(nodeItem.st.justify_content || "flex-start")
+                    )
+
+                    readonly property var vertMetrics: {
+                        var _rev = flexHorizRepeater.itemsRev
+                        var out = []
+                        var n = flexHorizRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = flexHorizRepeater.itemAt(i)
+                            var c = (i < nodeItem.childNodes.length) ? nodeItem.childNodes[i] : null
+                            var cst = (c && c.style) ? c.style : ({})
+                            out.push({
+                                naturalH: d ? d.naturalOuterH : 0,
+                                baselineOffset: d ? d.baselineOffset : 0,
+                                alignSelf: String(cst.align_self || "auto"),
+                                marginTopAuto: !!cst.margin_top_auto,
+                                marginBottomAuto: !!cst.margin_bottom_auto,
+                                hasExplicitHeight: (cst.height !== null && cst.height !== undefined && Number(cst.height) > 0)
+                            })
+                        }
+                        return out
+                    }
+
+                    readonly property var naturalLines: Logic.computeFlexNaturalLinesHeight(
+                        horizLayout.lines,
+                        vertMetrics,
+                        nodeItem.rowGap,
+                        String(nodeItem.st.align_items || "stretch")
+                    )
+
+                    readonly property real naturalHeight: naturalLines.totalNaturalHeight
+
+                    readonly property var vertLayout: Logic.computeFlexVertPass(
+                        horizLayout.lines,
+                        vertMetrics,
+                        naturalLines,
+                        boxInner.height,
+                        nodeItem.rowGap,
+                        isWrap,
+                        String(nodeItem.st.align_items || "stretch"),
+                        String(nodeItem.st.align_content || "stretch")
+                    )
+
+                    Repeater {
+                        id: flexHorizRepeater
+                        property int itemsRev: 0
+                        onItemAdded: itemsRev += 1
+                        onItemRemoved: itemsRev += 1
+                        model: (nodeItem.layoutMode === "flex-row" || nodeItem.layoutMode === "flex-wrap") ? nodeItem.childNodes : []
+                        delegate: Loader {
+                            required property var modelData
+                            required property int index
+                            readonly property real naturalOuterW: item ? item.naturalOuterW : 0
+                            readonly property real naturalOuterH: item ? item.naturalOuterH : 0
+                            readonly property real baselineOffset: item ? item.baselineOffset : 0
+                            readonly property real slotWidth: (index < flexHorizContainer.horizLayout.slotWidths.length)
+                                ? flexHorizContainer.horizLayout.slotWidths[index]
+                                : boxInner.width
+                            readonly property bool isGrowing: (index < flexHorizContainer.horizLayout.growFlags.length)
+                                ? !!flexHorizContainer.horizLayout.growFlags[index]
+                                : false
+                            readonly property real myForcedH: (index < flexHorizContainer.vertLayout.forcedHeights.length)
+                                ? flexHorizContainer.vertLayout.forcedHeights[index]
+                                : -1
+                            x: (index < flexHorizContainer.horizLayout.xs.length) ? flexHorizContainer.horizLayout.xs[index] : 0
+                            y: (index < flexHorizContainer.vertLayout.ys.length) ? flexHorizContainer.vertLayout.ys[index] : 0
+                            source: "StaticNode.qml"
+                            onLoaded: {
+                                item.pageController = nodeItem.pageController
+                                item.parentMeasureIntrinsic = true
+                                item.isFlexChild = true
+                                item.inFlexRow = Qt.binding(function() { return !isGrowing })
+                                item.inFlexCol = false
+                                item.shrinkInParent = Qt.binding(function() { return !isGrowing })
+                                item.availableWidth = Qt.binding(function() { return slotWidth })
+                                item.forcedHeight = Qt.binding(function() { return myForcedH })
+                                item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.node = modelData
+                            }
+                        }
+                    }
+                }
+
+                // D. CSS Grid Layout (`grid-template-columns`: px / fr / repeat / auto-fit, equal-height row stretching)
+                Item {
+                    id: gridContainer
+                    visible: nodeItem.layoutMode === "grid"
+                    width: boxInner.width
+                    height: naturalHeight
+
+                    readonly property var trackWidths: Logic.computeGridTrackWidths(
+                        nodeItem.st.grid_cols,
+                        boxInner.width,
+                        nodeItem.colGap
+                    )
+
+                    readonly property var gridMetrics: {
+                        var _rev = gridRepeater.itemsRev
+                        var out = []
+                        var n = gridRepeater.count
+                        for (var i = 0; i < n; i++) {
+                            var d = gridRepeater.itemAt(i)
+                            var c = (i < nodeItem.childNodes.length) ? nodeItem.childNodes[i] : null
+                            var cst = (c && c.style) ? c.style : ({})
+                            out.push({
+                                naturalH: d ? d.naturalOuterH : 0,
+                                alignSelf: String(cst.align_self || "auto"),
+                                hasExplicitHeight: (cst.height !== null && cst.height !== undefined && Number(cst.height) > 0)
+                            })
+                        }
+                        return out
+                    }
+
+                    readonly property var gridLayout: Logic.computeGridLayout(
+                        nodeItem.st.grid_cols,
+                        gridMetrics,
+                        boxInner.width,
+                        nodeItem.colGap,
+                        nodeItem.rowGap,
+                        String(nodeItem.st.align_items || "stretch")
+                    )
+
+                    readonly property real naturalHeight: gridLayout.totalHeight
+
+                    Repeater {
+                        id: gridRepeater
+                        property int itemsRev: 0
+                        onItemAdded: itemsRev += 1
+                        onItemRemoved: itemsRev += 1
+                        model: nodeItem.layoutMode === "grid" ? nodeItem.childNodes : []
+                        delegate: Loader {
+                            required property var modelData
+                            required property int index
+                            readonly property real naturalOuterW: item ? item.naturalOuterW : 0
+                            readonly property real naturalOuterH: item ? item.naturalOuterH : 0
+                            readonly property real colW: {
+                                var tw = gridContainer.trackWidths
+                                if (!tw || tw.length === 0) return boxInner.width
+                                return tw[index % tw.length]
+                            }
+                            readonly property real myForcedH: (index < gridContainer.gridLayout.forcedHeights.length)
+                                ? gridContainer.gridLayout.forcedHeights[index]
+                                : -1
+                            x: (index < gridContainer.gridLayout.xs.length) ? gridContainer.gridLayout.xs[index] : 0
+                            y: (index < gridContainer.gridLayout.ys.length) ? gridContainer.gridLayout.ys[index] : 0
+                            source: "StaticNode.qml"
+                            onLoaded: {
+                                item.pageController = nodeItem.pageController
+                                item.parentMeasureIntrinsic = Qt.binding(function() { return nodeItem.measureIntrinsic })
+                                item.isFlexChild = false
+                                item.inFlexRow = false
+                                item.inFlexCol = false
+                                item.shrinkInParent = false
+                                item.availableWidth = Qt.binding(function() { return colW })
+                                item.forcedHeight = Qt.binding(function() { return myForcedH })
+                                item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.node = modelData
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hover & click support for interactive boxes (e.g., nav link buttons, card links)
+            MouseArea {
+                visible: nodeItem.isInteractive
+                anchors.fill: parent
+                hoverEnabled: true
+                propagateComposedEvents: !(nodeItem.node && nodeItem.node.href)
+                acceptedButtons: (nodeItem.node && nodeItem.node.href) ? Qt.LeftButton : Qt.NoButton
+                cursorShape: (nodeItem.node && nodeItem.node.href) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onEntered: nodeItem.selfHovered = true
+                onExited: nodeItem.selfHovered = false
+                onClicked: {
+                    if (nodeItem.node && nodeItem.node.href && nodeItem.pageController) {
+                        nodeItem.pageController.activateLink(nodeItem.node.href)
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 2. TEXT NODE (Structured inline runs rendered with native Text) ──
+    Text {
+        id: textItem
+        visible: nodeItem.kind === "text"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        textFormat: Text.RichText
+        wrapMode: Text.WordWrap
+        text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html) ? nodeItem.node.rich_html : ""
+
+        color: {
+            if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
+                return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+            }
+            return Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
+        }
+        linkColor: {
+            if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
+                return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+            }
+            return Logic.qtColor(nodeItem.st.color, "#2563eb")
+        }
+
+        font.family: Logic.resolveQtFontFamily(
+            nodeItem.st.font_family,
+            nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
+            nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
+            nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
+        )
+        font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+        font.weight: Number(nodeItem.st.font_weight || 400)
+        font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
+        font.underline: {
+            var dec = (nodeItem.effectiveHovered && nodeItem.st.hover_text_decoration)
+                ? nodeItem.st.hover_text_decoration
+                : String(nodeItem.st.text_decoration || "none")
+            return dec === "underline"
+        }
+        font.strikeout: String(nodeItem.st.text_decoration || "none") === "line-through"
+        font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
+        lineHeightMode: Text.FixedHeight
+        lineHeight: Logic.computeLineHeightPx(nodeItem.st.font_size, nodeItem.st.line_height, nodeItem.zoom)
+
+        horizontalAlignment: {
+            var a = String(nodeItem.st.text_align || "left")
+            if (a === "center") return Text.AlignHCenter
+            if (a === "right") return Text.AlignRight
+            if (a === "justify") return Text.AlignJustify
+            return Text.AlignLeft
+        }
+
+        onLinkActivated: function(link) {
+            if (nodeItem.pageController) {
+                nodeItem.pageController.activateLink(link)
+            }
+        }
+    }
+
+    // ── 3. IMAGE NODE (Strictly verified local `file://` URL + object-fit, never `data:`) ─
+    Rectangle {
+        id: imageFrame
+        visible: nodeItem.kind === "image"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        clip: true
+
+        readonly property string imgFileUrl: (nodeItem.kind === "image"
+            && nodeItem.node
+            && nodeItem.node.file_url
+            && String(nodeItem.node.file_url).indexOf("file://") === 0)
+            ? String(nodeItem.node.file_url)
+            : ""
+
+        readonly property bool imgReady: imgLoader.item !== null && imgLoader.item.status === Image.Ready
+        readonly property var decodeSizeCap: Logic.computeImageSourceSizeCap(nodeItem.resolvedBoxW, nodeItem.st, nodeItem.zoom)
+        readonly property real imgSrcW: imgLoader.item ? imgLoader.item.implicitWidth : 0
+        readonly property real imgSrcH: imgLoader.item ? imgLoader.item.implicitHeight : 0
+
+        readonly property real natW: (nodeItem.node && nodeItem.node.natural_width)
+            ? Number(nodeItem.node.natural_width) * nodeItem.zoom
+            : (imgSrcW > 0 ? imgSrcW * nodeItem.zoom : 0)
+        readonly property real natH: (nodeItem.node && nodeItem.node.natural_height)
+            ? Number(nodeItem.node.natural_height) * nodeItem.zoom
+            : (imgSrcH > 0 ? imgSrcH * nodeItem.zoom : 0)
+
+        width: {
+            var rawW = Math.min(nodeItem.resolvedBoxW, Math.round(320 * nodeItem.zoom))
+            if (nodeItem.st.width > 0) rawW = Math.min(nodeItem.maxSlotW, Number(nodeItem.st.width) * nodeItem.zoom)
+            else if (nodeItem.st.width_pct > 0) rawW = nodeItem.maxSlotW * (Number(nodeItem.st.width_pct) / 100.0)
+            else if (natW > 0) rawW = Math.min(nodeItem.resolvedBoxW, natW)
+            return Logic.clampCanvasDim(rawW, Logic.MAX_IMAGE_DIM)
+        }
+        height: {
+            var rawH = Math.round(140 * nodeItem.zoom)
+            if (nodeItem.st.height > 0) rawH = Number(nodeItem.st.height) * nodeItem.zoom
+            else if (natW > 0 && natH > 0) rawH = Math.max(1, Math.round(width * natH / natW))
+            return Logic.clampCanvasDim(rawH, Logic.MAX_IMAGE_DIM)
+        }
+
+        radius: {
+            var r = Number(nodeItem.st.border_radius || 0)
+            if (r <= 0) return 0
+            if (nodeItem.st.border_radius_pct) return Math.min(width, height) * (r / 100.0)
+            return Math.min(r * nodeItem.zoom, Math.min(width, height) / 2)
+        }
+        color: (imageFrame.imgReady || (width <= 48 && height <= 48))
+            ? "transparent"
+            : Logic.qtColor(nodeItem.st.bg_color, "#1e293b")
+        border.width: nodeItem.borderW
+        border.color: (nodeItem.borderW > 0 && !Logic.isTransparentColor(nodeItem.st.border_color))
+            ? Logic.qtColor(nodeItem.st.border_color, "#94a3b8")
+            : "transparent"
+
+        // Only instantiate QQuickImage once a verified local `file://` URL is available
+        // (avoids empty-URL network probes in Basecamp's sandboxed QML engine).
+        Loader {
+            id: imgLoader
+            anchors.fill: parent
+            anchors.margins: nodeItem.borderW
+            active: nodeItem.kind === "image" && imageFrame.imgFileUrl !== ""
+            sourceComponent: Image {
+                source: imageFrame.imgFileUrl
+                // Security (Round 2 New 4): Cap Qt's decoded RGBA buffer size acyclically
+                // to <= 2048px (2x layout width) so decoded image RAM stays tightly bounded.
+                sourceSize.width: imageFrame.decodeSizeCap.width
+                sourceSize.height: imageFrame.decodeSizeCap.height
+                fillMode: {
+                    var fit = String(nodeItem.st.object_fit || "contain")
+                    if (fit === "cover") return Image.PreserveAspectCrop
+                    if (fit === "fill") return Image.Stretch
+                    if (fit === "none") return Image.Pad
+                    return Image.PreserveAspectFit
+                }
+                smooth: true
+                asynchronous: true
+            }
+        }
+
+        // Only show non-empty alt text when the frame is large enough to prevent overlapping fragments
+        Text {
+            readonly property string altStr: (nodeItem.node && nodeItem.node.alt) ? String(nodeItem.node.alt).trim() : ""
+            visible: !imageFrame.imgReady
+                && altStr.length > 0
+                && imageFrame.width >= 48
+                && imageFrame.height >= 24
+            anchors.centerIn: parent
+            width: Math.max(0, parent.width - 12)
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            maximumLineCount: Math.max(1, Math.floor((parent.height - 8) / Math.max(12, Math.round(14 * nodeItem.zoom))))
+            elide: Text.ElideRight
+            clip: true
+            text: altStr
+            color: "#94a3b8"
+            font.pixelSize: Math.max(10, Math.round(12 * nodeItem.zoom))
+        }
+
+        MouseArea {
+            visible: !!(nodeItem.node && nodeItem.node.href)
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (nodeItem.pageController && nodeItem.node && nodeItem.node.href) {
+                nodeItem.pageController.activateLink(nodeItem.node.href)
+            }
+        }
+    }
+
+    // ── 4. INLINE / SVG-FILE NODE (Zero QtSvg — native Canvas draw ops) ──
+    Canvas {
+        id: svgCanvas
+        visible: nodeItem.kind === "svg"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        property var svgNode: nodeItem.kind === "svg" ? nodeItem.node : null
+        width: {
+            var rawW = nodeItem.resolvedBoxW
+            if (nodeItem.st.width > 0) rawW = Math.min(nodeItem.maxSlotW, Number(nodeItem.st.width) * nodeItem.zoom)
+            else if (svgNode && svgNode.natural_width > 0) rawW = Math.min(nodeItem.resolvedBoxW, Number(svgNode.natural_width) * nodeItem.zoom)
+            return Logic.clampCanvasDim(rawW, Logic.MAX_SVG_CANVAS_DIM)
+        }
+        height: {
+            var rawH = Math.round(100 * nodeItem.zoom)
+            if (nodeItem.st.height > 0) rawH = Number(nodeItem.st.height) * nodeItem.zoom
+            else if (svgNode && svgNode.vb_w > 0 && svgNode.vb_h > 0) {
+                rawH = Math.max(1, Math.round(width * Number(svgNode.vb_h) / Number(svgNode.vb_w)))
+            }
+            return Logic.clampCanvasDim(rawH, Logic.MAX_SVG_CANVAS_DIM)
+        }
+        renderStrategy: Canvas.Cooperative
+        onPaint: {
+            if (!visible || !svgNode) return
+            var ctx = getContext("2d")
+            Logic.drawSvgToCanvas(ctx, svgNode, width, height)
+        }
+        onAvailableChanged: if (available && visible) requestPaint()
+        onSvgNodeChanged: if (visible) requestPaint()
+        onWidthChanged: if (visible) requestPaint()
+        onHeightChanged: if (visible) requestPaint()
+        Component.onCompleted: if (visible) requestPaint()
+
+        MouseArea {
+            visible: !!(nodeItem.node && nodeItem.node.href)
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (nodeItem.pageController && nodeItem.node && nodeItem.node.href) {
+                nodeItem.pageController.activateLink(nodeItem.node.href)
+            }
+        }
+    }
+
+    // ── 5. HORIZONTAL RULE (<hr>) ────────────────────────────────────────
+    Rectangle {
+        id: hrRect
+        visible: nodeItem.kind === "hr"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        height: Math.max(1, Number(nodeItem.st.height || 1))
+        color: Logic.qtColor(nodeItem.st.bg_color || nodeItem.st.border_color, "#94a3b8")
+    }
+
+    // ── 6. COLLAPSIBLE DETAILS (<details>/<summary>, zero JS) ────────────
+    Column {
+        id: detailsCol
+        visible: nodeItem.kind === "details"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        spacing: Math.round(6 * nodeItem.zoom)
+        property bool expanded: !!(nodeItem.node && nodeItem.node.open)
+
+        Rectangle {
+            width: detailsCol.width
+            implicitHeight: sumRow.implicitHeight + Math.round(10 * nodeItem.zoom)
+            height: implicitHeight
+            radius: Math.round(6 * nodeItem.zoom)
+            color: Logic.qtColor(nodeItem.st.bg_color, "transparent")
+            border.width: nodeItem.borderW
+            border.color: (nodeItem.borderW > 0 && !Logic.isTransparentColor(nodeItem.st.border_color)) ? Logic.qtColor(nodeItem.st.border_color, "#94a3b8") : "transparent"
+
+            Row {
+                id: sumRow
+                x: Math.round(8 * nodeItem.zoom)
+                y: Math.round(5 * nodeItem.zoom)
+                width: parent.width - Math.round(16 * nodeItem.zoom)
+                spacing: Math.round(6 * nodeItem.zoom)
+
+                Text {
+                    textFormat: Text.PlainText
+                    text: detailsCol.expanded ? "▾" : "▸"
+                    color: Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
+                    font.pixelSize: Math.max(11, Math.round(Number(nodeItem.st.font_size || 15) * nodeItem.zoom))
+                }
+                Loader {
+                    width: Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom))
+                    source: (nodeItem.kind === "details" && nodeItem.node && nodeItem.node.summary) ? "StaticNode.qml" : ""
+                    onLoaded: {
+                        item.pageController = nodeItem.pageController
+                        item.parentMeasureIntrinsic = false
+                        item.inFlexRow = false
+                        item.availableWidth = Qt.binding(function() { return Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom)) })
+                        item.node = nodeItem.node.summary
+                    }
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: detailsCol.expanded = !detailsCol.expanded
+            }
+        }
+
+        Column {
+            id: detailsBodyCol
+            visible: detailsCol.expanded
+            x: Math.round(16 * nodeItem.zoom)
+            width: Math.max(0, detailsCol.width - Math.round(16 * nodeItem.zoom))
+            spacing: Math.round(4 * nodeItem.zoom)
+
+            Repeater {
+                model: (nodeItem.kind === "details" && detailsCol.expanded) ? nodeItem.childNodes : []
+                delegate: Loader {
+                    required property var modelData
+                    width: detailsBodyCol.width
+                    source: "StaticNode.qml"
+                    onLoaded: {
+                        item.pageController = nodeItem.pageController
+                        item.parentMeasureIntrinsic = false
+                        item.inFlexRow = false
+                        item.availableWidth = Qt.binding(function() { return detailsBodyCol.width })
+                        item.node = modelData
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 7. TABLE NODE (<table> -> <tr> -> <th>/<td>) ─────────────────────
+    Column {
+        id: tableCol
+        visible: nodeItem.kind === "table"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        spacing: 0
+
+        Repeater {
+            model: nodeItem.kind === "table" ? nodeItem.childNodes : []
+            delegate: Rectangle {
+                required property var modelData
+                required property int index
+                readonly property var cells: modelData ? Logic.toArray(modelData.children) : []
+                readonly property var rowStyle: (modelData && modelData.style) ? modelData.style : ({})
+                width: tableCol.width
+                height: tableRow.implicitHeight
+                color: Logic.qtColor(rowStyle.bg_color, "transparent")
+
+                Row {
+                    id: tableRow
+                    width: parent.width
+                    readonly property real cellW: cells.length > 0 ? Math.floor(parent.width / cells.length) : parent.width
+
+                    Repeater {
+                        model: cells
+                        delegate: Loader {
+                            required property var modelData
+                            width: tableRow.cellW
+                            source: "StaticNode.qml"
+                            onLoaded: {
+                                item.pageController = nodeItem.pageController
+                                item.parentMeasureIntrinsic = false
+                                item.inFlexRow = false
+                                item.availableWidth = Qt.binding(function() { return tableRow.cellW })
+                                item.node = modelData
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    height: 1
+                    color: Logic.qtColor(nodeItem.st.border_color, "#334155")
+                    opacity: 0.45
+                }
+            }
+        }
+    }
+}

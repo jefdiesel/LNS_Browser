@@ -20,6 +20,8 @@ pub const MAX_ONCHAIN_LINKS_BYTES: usize = 10 * 1024;
 pub const MAX_LINKS_DEPTH: usize = 32;
 pub const MAX_LINKS_LIST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LINKS_ENTRIES: usize = 10_000;
+pub const MAX_URL_BYTES: usize = 2048;
+pub const MAX_FOLDER_CACHE_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedLinksList {
@@ -112,15 +114,48 @@ pub fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub fn is_bidi_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 pub fn is_valid_segment_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
         return false;
     }
     !name.chars().any(|c| {
-        c.is_control()
+        is_bidi_or_control(c)
             || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '?' | '#')
+            || matches!(c, '/' | '\\' | '?' | '#' | '<' | '>' | '"' | '\'')
     })
+}
+
+pub fn insert_folder_cache_bounded(
+    cache: &mut HashMap<String, CachedLinksList>,
+    key: String,
+    value: CachedLinksList,
+    max_entries: usize,
+) {
+    let cap = max_entries.max(1);
+    if !cache.contains_key(&key) {
+        while cache.len() >= cap {
+            if let Some(evict) = cache.keys().min().cloned() {
+                cache.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
+    cache.insert(key, value);
 }
 
 pub fn is_links_content_type(ct: &str) -> bool {
@@ -186,6 +221,9 @@ pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("Enter an LNS URL (e.g. lns://jef) or CID (cid://...)".to_owned());
+    }
+    if s.len() > MAX_URL_BYTES {
+        return Err(format!("URL exceeds maximum length of {MAX_URL_BYTES} bytes"));
     }
     if s.chars().any(|c| c.is_control()) {
         return Err("URL contains invalid control characters".to_owned());
@@ -493,27 +531,26 @@ where
             if depth > MAX_LINKS_DEPTH {
                 return Err(format!("Folder nesting exceeds limit ({MAX_LINKS_DEPTH})"));
             }
-            let expected_sha = entry.sha256.as_deref().filter(|s| !s.is_empty());
+            let expected_sha = entry.sha256.as_deref().filter(|s| is_valid_sha256(s));
             if expected_sha.is_none() {
                 folders_verified = false;
             }
-            let cached_hit = match cache.get(&entry.cid) {
-                Some(cached) => match expected_sha {
-                    Some(exp) => match cached.sha256.as_deref().filter(|s| !s.is_empty()) {
-                        Some(actual) if actual.eq_ignore_ascii_case(exp) => {
-                            Some(cached.list.clone())
-                        }
-                        Some(actual) => {
-                            return Err(format!(
-                                "SHA-256 mismatch for cached folder CID {}: expected {}, got {}",
-                                entry.cid,
-                                exp.to_ascii_lowercase(),
-                                actual.to_ascii_lowercase()
-                            ));
-                        }
-                        None => None,
-                    },
-                    None => Some(cached.list.clone()),
+            let cache_key = expected_sha.map(|s| s.to_ascii_lowercase());
+            let cached_hit = match cache_key.as_deref() {
+                Some(exp) => match cache.get(exp) {
+                    Some(cached)
+                        if cached
+                            .sha256
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(exp)) =>
+                    {
+                        Some(cached.list.clone())
+                    }
+                    Some(_) => {
+                        cache.remove(exp);
+                        None
+                    }
+                    None => None,
                 },
                 None => None,
             };
@@ -521,13 +558,13 @@ where
                 list
             } else {
                 let loaded = load_folder(&entry.cid, expected_sha)?;
-                if let Some(exp) = expected_sha {
-                    if let Some(actual) = loaded.sha256.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(ref exp) = cache_key {
+                    if let Some(actual) = loaded.sha256.as_deref().filter(|s| is_valid_sha256(s)) {
                         if !actual.eq_ignore_ascii_case(exp) {
                             return Err(format!(
                                 "SHA-256 mismatch for folder CID {}: expected {}, got {}",
                                 entry.cid,
-                                exp.to_ascii_lowercase(),
+                                exp,
                                 actual.to_ascii_lowercase()
                             ));
                         }
@@ -537,10 +574,17 @@ where
                             entry.cid
                         ));
                     }
+                    let list = loaded.list.clone();
+                    insert_folder_cache_bounded(
+                        cache,
+                        exp.clone(),
+                        loaded,
+                        MAX_FOLDER_CACHE_ENTRIES,
+                    );
+                    list
+                } else {
+                    loaded.list
                 }
-                let list = loaded.list.clone();
-                cache.insert(entry.cid.clone(), loaded);
-                list
             };
             current = next_list;
             idx += 1;
@@ -782,7 +826,7 @@ mod tests {
             }
             _ => panic!("expected lgx found"),
         }
-        assert_eq!(fetches, 2); // browser/ came from cache!
+        assert_eq!(fetches, 3); // unpinned browser/ is never cached by CID alone
 
         // 4. Exact file with trailing slash returns NotFound
         let r3 = resolve_links_tree(&root, "/browser/shot.png/", &mut cache, |cid, _| {
@@ -812,21 +856,22 @@ mod tests {
     #[test]
     fn cid_cache_checks_expected_sha256_and_tracks_folders_verified() {
         let good_sha = "a".repeat(64);
-        let bad_sha = "b".repeat(64);
+        let other_sha = "b".repeat(64);
         let sub = parse_links_list(&format!("# lns-links/1\nindex.html {CID_BROWSER_HTML}\n")).unwrap();
+        let sub_other = parse_links_list(&format!("# lns-links/1\nindex.html {CID_HOME}\n")).unwrap();
         let unpinned_root =
             parse_links_list(&format!("# lns-links/1\nsub/ {CID_BROWSER_DIR}\n")).unwrap();
         let pinned_root_good = parse_links_list(&format!(
             "# lns-links/1\nsub/ {CID_BROWSER_DIR} {good_sha}\n"
         ))
         .unwrap();
-        let pinned_root_bad = parse_links_list(&format!(
-            "# lns-links/1\nsub/ {CID_BROWSER_DIR} {bad_sha}\n"
+        let pinned_root_other = parse_links_list(&format!(
+            "# lns-links/1\nsub/ {CID_BROWSER_DIR} {other_sha}\n"
         ))
         .unwrap();
 
         let mut cache: HashMap<String, CachedLinksList> = HashMap::new();
-        // First load without a pinned sha256 populates cache with actual sha256
+        // 1. Unpinned load MUST NOT populate shared cache
         let r1 = resolve_links_tree(&unpinned_root, "/sub/", &mut cache, |_, _| {
             Ok(CachedLinksList {
                 list: sub.clone(),
@@ -835,26 +880,62 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(r1, ResolveOutcome::Found(f) if !f.folders_verified));
+        assert!(cache.is_empty(), "unpinned folder must not be cached");
 
-        // Pinned load with matching sha256 hits cache and marks folders_verified = true
-        let mut hits = 0usize;
+        // 2. Pinned load populates cache keyed by SHA-256 (not CID)
+        let mut fetches = 0usize;
         let r2 = resolve_links_tree(&pinned_root_good, "/sub/", &mut cache, |_, _| {
-            hits += 1;
+            fetches += 1;
             Ok(CachedLinksList {
                 list: sub.clone(),
                 sha256: Some(good_sha.clone()),
             })
         })
         .unwrap();
-        assert_eq!(hits, 0);
+        assert_eq!(fetches, 1);
         assert!(matches!(r2, ResolveOutcome::Found(f) if f.folders_verified));
+        assert!(cache.contains_key(&good_sha));
+        assert!(!cache.contains_key(CID_BROWSER_DIR));
 
-        // Pinned load with mismatched sha256 MUST fail even on cache hit
-        let r3 = resolve_links_tree(&pinned_root_bad, "/sub/", &mut cache, |_, _| {
-            panic!("should fail on cached hash mismatch")
+        // Second pinned load with matching sha256 hits cache without fetching
+        let r2b = resolve_links_tree(&pinned_root_good, "/sub/", &mut cache, |_, _| {
+            fetches += 1;
+            panic!("should hit hash-keyed cache")
+        })
+        .unwrap();
+        assert_eq!(fetches, 1);
+        assert!(matches!(r2b, ResolveOutcome::Found(f) if f.folders_verified));
+
+        // 3. Another site referencing the SAME CID with a different pinned hash is NOT poisoned by good_sha
+        //    and fails cleanly if loader returns mismatched bytes, or succeeds if loader returns matching bytes
+        let r3_mismatch = resolve_links_tree(&pinned_root_other, "/sub/", &mut cache, |_, _| {
+            Ok(CachedLinksList {
+                list: sub.clone(),
+                sha256: Some(good_sha.clone()),
+            })
         });
-        assert!(r3.is_err());
-        assert!(r3.unwrap_err().contains("SHA-256 mismatch"));
+        assert!(r3_mismatch.is_err());
+        assert!(r3_mismatch.unwrap_err().contains("SHA-256 mismatch"));
+
+        let r3_ok = resolve_links_tree(&pinned_root_other, "/sub/", &mut cache, |_, _| {
+            Ok(CachedLinksList {
+                list: sub_other.clone(),
+                sha256: Some(other_sha.clone()),
+            })
+        })
+        .unwrap();
+        assert!(matches!(r3_ok, ResolveOutcome::Found(f) if f.entry.cid == CID_HOME && f.folders_verified));
+    }
+
+    #[test]
+    fn security_finding1_and_16_reject_html_chars_in_segment_names_and_oversized_urls() {
+        for bad in ["<img", "a>b", "a\"b", "a'b", "<script>x</script>"] {
+            assert!(!is_valid_segment_name(bad), "segment `{bad}` must be rejected");
+            let list = format!("# lns-links/1\n{bad} {CID_HOME}\n");
+            assert!(parse_links_list(&list).is_err(), "list entry `{bad}` must be rejected");
+        }
+        let long_url = format!("lns://demo/{}", "a".repeat(MAX_URL_BYTES + 10));
+        assert!(parse_url(&long_url).is_err(), "URL exceeding MAX_URL_BYTES must be rejected");
     }
 
     #[test]
@@ -882,5 +963,46 @@ mod tests {
             many.push_str(&format!("f{i}.txt {CID_HOME}\n"));
         }
         assert!(parse_links_list(&many).is_err());
+    }
+
+    #[test]
+    fn security_round2_folder_cache_is_bounded_and_bidi_segments_rejected() {
+        // New 7: Unicode BiDi / RLO / isolate / zero-width chars are rejected in segment names
+        for bad in [
+            "Report_\u{202E}fdp.command",
+            "name\u{200E}.lgx",
+            "name\u{200F}.lgx",
+            "name\u{202A}x.lgx",
+            "name\u{2066}x\u{2069}.lgx",
+            "\u{FEFF}hidden.lgx",
+            "a\u{061C}b.lgx",
+        ] {
+            assert!(!is_valid_segment_name(bad), "BiDi segment must be rejected: {bad:?}");
+            let list = format!("# lns-links/1\n{bad} {CID_HOME}\n");
+            assert!(parse_links_list(&list).is_err());
+        }
+
+        // New 9: folder_cache stays strictly bounded at MAX_FOLDER_CACHE_ENTRIES (64)
+        let mut cache: HashMap<String, CachedLinksList> = HashMap::new();
+        let leaf_list = parse_links_list(&format!("# lns-links/1\nindex.html {CID_HOME}\n")).unwrap();
+        for i in 0..(MAX_FOLDER_CACHE_ENTRIES + 30) {
+            let sha = format!("{i:064x}");
+            let root = parse_links_list(&format!("# lns-links/1\nsub/ {CID_BROWSER_DIR} {sha}\n")).unwrap();
+            let res = resolve_links_tree(&root, "/sub/", &mut cache, |_, _| {
+                Ok(CachedLinksList {
+                    list: leaf_list.clone(),
+                    sha256: Some(sha.clone()),
+                })
+            })
+            .unwrap();
+            assert!(matches!(res, ResolveOutcome::Found(f) if f.folders_verified));
+            assert!(
+                cache.len() <= MAX_FOLDER_CACHE_ENTRIES,
+                "folder_cache len {} exceeded cap {}",
+                cache.len(),
+                MAX_FOLDER_CACHE_ENTRIES
+            );
+        }
+        assert_eq!(cache.len(), MAX_FOLDER_CACHE_ENTRIES);
     }
 }

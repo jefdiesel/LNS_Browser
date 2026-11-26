@@ -11,20 +11,11 @@ Every `lns://<name>` site uses one of two content-verified hosting modes on **LE
 | Mode | Where bytes live | Size limit | Best for | On-chain fields |
 | --- | --- | --- | --- | --- |
 | **On-Chain `SetPage`** | Encrypted directly inside the LNS name's on-chain Page account (`MAX_SEALED_PAGE_LEN = 80 * 1024` bytes; keep raw HTML **≤ 78 KB**) | ~78 KB raw UTF-8 HTML | Single-page sites, manifestos, announcements, landing pages that need zero storage node | `names page set <name>` / `set_page` |
-| **Per-folder links lists** (`lns-links/1`, recommended for multi-page sites) | Each file and each folder's list is its own Logos Storage CID; the name holds the root list | Unlimited | Real sites: `name/path` addresses, update one file = re-upload it plus its parent lists + one ~250k profile tx | `cid`, `cid.sha256`, `cid.type = links` (publish with `node lns-gateway/publish.mjs <folder> <name> --storage http://<node>/api/storage/v1`) |
 | **Logos Storage CID** | Content-addressed on a Logos Storage node (`single` HTML file or `logos-site` v1 multi-file manifest), pinned by hash on the LNS profile | Unlimited (keep assets lean for fast sync) | Multi-page sites, images, CSS/JS bundles, docs, web apps | `cid`, `cid.sha256`, `cid.type` (`single` or `manifest`) |
 
 > **Rule of thumb:** If a page is a self-contained single HTML document under **78 KB**, it can be published in *either* mode. If it has multiple files or exceeds 78 KB, use **Logos Storage CID**.
 
 ---
-
-> **Basecamp 0.3.0 renders with WebKit** in its own window (full CSS, web fonts, locked-down JS,
-> see README). Engineering rules learned the hard way: never write `WebView.settings.*` after the view
-> is created (it SIGSEGVs Qt's macOS WebView, taking Basecamp down); create the WebView only after its
-> window is shown (otherwise the first URL can be dropped); never put a WebView inside the Basecamp tab
-> or glue a window over it (QQuickWidget host, logos-co/logos-basecamp#574). Tests: `node --test
-> basecamp/logic.test.mjs`, `node --test lns-gateway/test/*.test.mjs` (Node 24+), `cargo test` in
-> `basecamp-module/rust-lib` (needs `logos-rust-sdk-src` from logos-module-builder, Rust >= 1.86).
 
 ## 2. Non-Negotiable Security & Zero-Leak Rules
 
@@ -56,7 +47,7 @@ To ensure your page looks great in **both**:
   a { color: #0055ff; }
   ```
 - **Use semantic HTML tags** from the Basecamp allowlist: `h1`–`h6`, `p`, `ul`, `ol`, `li`, `b`/`strong`, `i`/`em`, `u`, `small`, `code`, `pre`, `blockquote`, `table`/`thead`/`tbody`/`tr`/`th`/`td`, `div`, `span`, `a`, `br`, `hr`.
-- **Inline `<svg>` graphics:** Always include `xmlns="http://www.w3.org/2000/svg"`, explicit `viewBox="0 0 W H"`, `aria-label="..."`, and an explicit hex `fill="#0055ff"` (or class `fill` rule in `<style>`). Basecamp renders inline `<svg>` natively via **SVG-as-Canvas** (`<path>`, `<use href="#id">`, `<rect>`, `<circle>`, `<polygon>`, hex `fill`, and `opacity` — zero QtSvg dependency). Never put `<script>`, `<foreignObject>`, or `on*=` attributes inside `<svg>`.
+- **Inline `<svg>` graphics:** Always include `xmlns="http://www.w3.org/2000/svg"`, explicit `viewBox="0 0 W H"`, `aria-label="..."`, and an explicit hex `fill="#0055ff"` (or class `fill` rule in `<style>`). Never put `<script>` or `on*=` attributes inside `<svg>`.
 - **Accessible fallback heading:** If your hero is an `<svg>` banner, include `<h1 class="sr">Page Title</h1>` with `.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }` — Basecamp automatically hides `.sr` when the `<svg>` renders and keeps it visible if no `<svg>` is present.
 - **No JS required for core content:** Progressive enhancement is fine for the localhost browser, but core text and links must exist in static HTML so Basecamp (which runs zero JS) renders the complete page.
 
@@ -123,16 +114,12 @@ The `names` core module refuses state-mutating calls (`set_profile`, `set_page`)
 
 2. **CLI Publish (Logos Storage + Names CLI):**
    ```bash
-   # 1. Upload file or directory to a REAL Logos Storage node and print CID + SHA-256
-   #    (never port 8080 — port 8080 belongs to the Logos Blockchain node, not Storage)
-   lns-browser publish ./my-site --storage http://127.0.0.1:<STORAGE_PORT>/api/storage/v1 --name helloworld --title "Hello World"
+   # 1. Upload file or directory to local Logos Storage node and print CID + SHA-256
+   lns-browser publish ./my-site --name helloworld --title "Hello World"
 
-   # 2. Commit bare CID + SHA-256 on chain using the Names CLI (uses your wallet; no "cid=" or "cid://" prefix)
+   # 2. Commit CID + SHA-256 on chain using the Names CLI (uses your wallet)
    names profile helloworld --cid <ROOT_CID> --set cid.sha256=<SHA256> --set cid.type=single
    ```
-   - **Real Logos Storage MIME rule:** When posting directly to `POST /api/storage/v1/data`, always send a **bare** `Content-Type` with no `; charset=...` parameters (e.g. `text/html`, `text/css`, `application/json`, `application/vnd.logos.site-manifest+json`). Real Logos Storage nodes reject parameterized types like `text/html; charset=utf-8` with HTTP 422 (`The MIME type '...' is not valid`). Keep `; charset=utf-8` only inside the manifest entry's `contentType` field (`lns-browser` v0.1.8 / v0.2.8 strips parameters automatically on upload).
-   - **Peer discovery workaround (upstream #1556):** If a Basecamp Storage node cannot automatically discover who holds a CID, add `peerId /ip4/…/tcp/…` lines in Basecamp LNS Browser under **Settings → Storage peers** (saved locally in `~/.config/lns-browser/config.json`; never commit peer configs to a repo).
-   - **Busy retries:** Both `names.resolve` and `names.page` can reply with `{"busy": true}` while Names is syncing; retry every 1 s up to 20 s.
 
 3. **Localhost HTTP API (`POST http://127.0.0.1:7777/api/publish`):**
    ```json
@@ -158,6 +145,135 @@ Before handing a page to the user or publishing:
 - [ ] **Only `lns://`, `cid://`, relative paths, or `https://`** in `<a href>`.
 - [ ] **Byte size verified:** `Buffer.byteLength(html, "utf8") <= 78000` if targeting on-chain `SetPage`.
 - [ ] **Explicit colors:** `body { background: #...; color: #...; }` and `a { color: #...; }` set if a light or custom theme is intended.
-- [ ] **Inline SVG validated:** no `<script>`, no `<foreignObject>`, no `on*=` attributes, explicit `viewBox` and hex `fill`, using `<path>` / `<use>` / `<rect>` / `<circle>` / `<polygon>`.
-- [ ] **Real Logos Storage node & bare MIME:** upload only to a real Logos Storage node (never port `8080`, never a local stand-in mock) with bare `Content-Type` on `POST /data` (no `; charset=...`).
-- [ ] **SHA-256 recorded:** when publishing to Logos Storage CID, always set bare `cid` (no `cid=`/`cid://` prefix), `cid.sha256`, and `cid.type` (`single` or `manifest`) so browsers show `SHA-256 ✓`.
+- [ ] **Inline SVG validated:** no `<script>`, no `on*=` attributes, explicit `viewBox` and `fill`.
+- [ ] **SHA-256 recorded:** when publishing to Logos Storage CID, always include both `cid` and `cid.sha256` (plus `cid.type`) so browsers show `SHA-256 ✓`.
+
+---
+
+## 7. Live chain data in LNS pages
+
+Pages hosted on `lns://` run under a strict Content-Security-Policy (`connect-src 'self'`), which intentionally blocks direct `fetch("https://...")` requests to external hosts. To let explorers, dashboards, and app directories read live LEZ 0.4 chain state without weakening CSP, the LNS Browser exposes a **read-only chain door** on the page's own origin.
+
+### The door
+
+- **Endpoint:** `POST /_logos/rpc` (same origin; the browser's `<head>` prelude automatically maps root-relative `fetch()` paths to the page's `/<token>/` session prefix, and `connect-src 'self'` already permits it).
+- **Discovery global:** Every HTML page served by the LNS Browser defines a read-only, non-configurable `window.__LNS_RPC__ = "/_logos/rpc"`.
+- **Protocol:** Standard LEZ 0.4 JSON-RPC 2.0 over HTTP `POST` (`Content-Type: application/json`).
+- **Limits:** Single JSON-RPC 2.0 request or a batch of at most **20** requests; maximum request body **16 KB**; rate-limited per site token (**20 requests/second, burst 40**); **10 s** upstream timeout; **4 MB** response cap. Upstream timeouts or non-200 HTTP failures are returned as standard JSON-RPC error objects.
+- **Upstream URL:** Forwarded to the user's configured HTTPS RPC endpoint in LNS Browser Settings (default `https://lez.nameswallet.app/`, `https://` only). `getBlock` responses are cached by block number because finalized blocks never change.
+
+### One-line pattern for pages
+
+Use this pattern so the exact same build works both inside the LNS Browser and on the HTTPS web:
+
+```js
+const RPC = window.__LNS_RPC__ || 'https://lez.nameswallet.app/';
+
+async function rpcCall(method, params = []) {
+  const res = await fetch(RPC, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message || 'RPC error');
+  return data.result;
+}
+```
+
+### Method allowlist
+
+Only these **7** read-only LEZ 0.4 methods are forwarded:
+
+- `getAccount`
+- `getAccountView`
+- `getBlock`
+- `getBlockRange` (capped at **100** blocks per call)
+- `getLastBlockId`
+- `getTransaction`
+- `getChannelId`
+
+### What is refused and why
+
+- **Any method outside the allowlist** — including `bridge_faucet`, any `send*` or `submit*` method, signing/wallet methods, or unknown method names — is rejected locally with JSON-RPC error `"method not allowed in LNS pages"` and is **never** forwarded to the RPC. Static LNS pages must stay strictly read-only; transactions and signing belong in Basecamp apps behind explicit user approval.
+- **`getBlockRange` spans over 100 blocks**, **batches over 20 requests**, **request bodies over 16 KB**, and **traffic exceeding the per-site rate limit** are refused locally with a JSON-RPC error to prevent abuse and denial-of-service against the user's RPC endpoint.
+- **`POST` on any path other than `/_logos/rpc`** continues to return `405 Method Not Allowed`, and direct calls to external `https://` URLs continue to be blocked by CSP.
+
+### Privacy note
+
+Before forwarding an allowed call to the configured RPC URL, the browser strips all page and browser context: **no cookies, no `Origin`, no `Referer`, no wallet or user identity**, and a fixed generic `User-Agent` (`lns-browser-rpc/1.0`). Only the sanitized JSON-RPC body and `Content-Type: application/json` leave the browser.
+
+As on the open web, **the configured RPC server still sees which blocks, transactions, and accounts a page reads** (along with the requester's network IP); nothing else leaves. Users who want full query privacy can point the RPC URL in LNS Browser Settings to their own HTTPS LEZ node.
+
+---
+
+## 8. Writing sites for the LNS static profile
+
+By design, Basecamp's default LNS Browser renders pages **natively in Qt Quick** using **LNS Static Profile v1** (see [`STATIC-PROFILE.md`](./STATIC-PROFILE.md)) — with **no web engine**, **no JavaScript**, and **zero external network requests**. Every file (HTML, linked CSS, images, fonts) is verified by its Logos Storage CID and SHA-256 hash before a single pixel is drawn.
+
+### What works
+
+- **Semantic HTML:** `html`, `head`, `title`, `meta charset`, `link rel="stylesheet"` (site-local or `cid://`), `style`, `body`, `header`, `nav`, `main`, `section`, `article`, `aside`, `footer`, `div`, `span`, `h1`–`h6`, `p`, `a`, `strong`/`b`, `em`/`i`, `small`, `code`, `pre`, `blockquote`, `ul`/`ol`/`li`, `dl`/`dt`/`dd`, `table`/`thead`/`tbody`/`tr`/`th`/`td`, `img`, `figure`/`figcaption`, `hr`, `br`, `details`/`summary` (native zero-JS disclosure toggle!), and safe inline `<svg>` (paths, rects, circles, polygons, `<defs>`/`<use>`).
+- **Modern CSS layout & theming:**
+  - Selectors: type, `.class`, `#id`, `*`, compound, descendant (`nav a`), child (`nav > a`), `:root`, `:hover` on links/boxes, specificity, `!important`, inline `style=""`, and inheritance.
+  - Layout: `display: block | inline | inline-block | flex | grid | none`, `flex-direction`, `flex-wrap`, `gap` / `row-gap` / `column-gap`, `justify-content`, `align-items`, `flex: <n>`, `grid-template-columns` (`px`, `fr`, `repeat(n, ...)`, `repeat(auto-fit, minmax(..., 1fr))`), `width`, `max-width`, `min-height`, `margin` (including `margin: 0 auto`), `padding`, `border`, `border-radius`.
+  - Visuals & typography: `color`, `background-color`, `background: linear-gradient(...)`, `box-shadow`, `opacity`, `object-fit` on `img`, `font-size`, `font-weight`, `font-style`, `line-height`, `letter-spacing`, `text-align`, `text-decoration`, `text-transform`, and site-local `@font-face` fonts (`.ttf`, `.otf`, `.woff`, `.woff2` from the site's own verified files).
+  - Responsive & dark mode: CSS custom properties (`--*` + `var(--name, fallback)`) and `@media (max-width / min-width / prefers-color-scheme: dark | light)` — automatically re-evaluated on resize and Basecamp theme switches.
+
+### Starter template
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>My LNS Site</title>
+  <style>
+    :root {
+      --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #475569;
+      --border: #cbd5e1; --accent: #1d4ed8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120; --card: #111827; --ink: #f1f5f9; --muted: #94a3b8;
+        --border: #334155; --accent: #60a5fa;
+      }
+    }
+    body { margin: 0; padding: 28px 20px; background: var(--bg); color: var(--ink); font-family: sans-serif; }
+    main { max-width: 880px; margin: 0 auto; }
+    nav { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 24px; }
+    nav > a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    nav > a:hover { text-decoration: underline; }
+    .hero { background: linear-gradient(135deg, #0f172a, #1d4ed8); color: #ffffff; padding: 32px; border-radius: 14px; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <nav>
+      <strong>My LNS Site</strong>
+      <a href="lns://nameswallet">Names Wallet</a>
+    </nav>
+    <section class="hero">
+      <h1>Hello from LNS Static Profile v1</h1>
+      <p>Zero JavaScript. Zero web engine. Verified by SHA-256.</p>
+    </section>
+    <section class="grid">
+      <article class="card"><h3>Fast</h3><p>Native Qt Quick rendering inside Basecamp.</p></article>
+      <article class="card"><h3>Private</h3><p>No external requests or scripts ever run.</p></article>
+      <article class="card"><h3>Verifiable</h3><p>Every asset is pinned to its CID &amp; SHA-256.</p></article>
+    </section>
+  </main>
+</body>
+</html>
+```
+
+### What is ignored and why (no scripts by design)
+
+- **All JavaScript (`<script>`, `on*=` attributes, `javascript:` URLs):** Stripped and never executed. Embedded web engines carry a huge privacy and security attack surface (fingerprinting, JIT/renderer CVEs, covert network beacons). LNS sites are static documents by design; interactive disclosures work via native `<details>`/`<summary>` and multi-page navigation via plain `<a href>`.
+- **External subresources (`https://` stylesheets, images, fonts, CSS `url(https://...)`, `@import`):** Ignored and never fetched, preventing IP/tracking leaks to third-party servers. Bundle all CSS, images, and fonts inside your site CID (or inline `<style>`, `<svg>`, and `data:image/*`).
+- **Forms, embeds, and active media (`<form>`, `<input>`, `<iframe>`, `<object>`, `<embed>`, `<canvas>`, `<video>`, `<audio>`):** Ignored safely.
+- **Unsupported CSS selectors/properties** (e.g. `position: fixed/absolute`, CSS animations/transforms, `::before`/`::after`, `:nth-child()`): Ignored gracefully without breaking surrounding layout.
+

@@ -5,32 +5,45 @@
 //! `cid://`, and click-to-confirm `https://` links plus safe colors and inline SVG graphics, and
 //! publishes local files/folders to Logos Storage CIDs.
 
+#![recursion_limit = "256"]
+mod cache;
 mod links;
 mod sanitize;
-mod server;
+mod static_render;
 mod storage;
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
-use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::cache::{
+    is_svg_bytes, run_bounded_parallel, sniff_image_extension, validate_image_dimensions,
+    AssetKind, CacheReadOutcome, VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES,
+    MAX_CONCURRENT_PREFETCH, MAX_PAGE_IMAGE_PIXELS,
+};
 use crate::links::{
-    is_binary_download_path, is_links_list_text, is_valid_sha256, parse_links_list,
-    resolve_links_tree, CachedLinksList, EntryKind, LinksEntry, LinksList, ResolveOutcome,
+    is_bidi_or_control, is_binary_download_path, is_links_list_text, is_valid_sha256,
+    parse_links_list, resolve_links_tree, CachedLinksList, EntryKind, LinksEntry, LinksList,
+    ResolveOutcome,
 };
 use crate::sanitize::{
-    base64_encode, markdown_to_safe_html, normalize_site_path, sanitize_html, DownloadLink,
-    RenderBlock,
+    base64_encode, markdown_to_safe_html, normalize_site_path, sanitize_html,
+    sanitize_standalone_svg, DownloadLink, RenderBlock,
 };
-use crate::server::{BasecampDownloader, SiteServerManager, SiteSpec};
+use crate::static_render::{
+    base64_decode, extract_stylesheet_refs, render_static_html, render_static_markdown,
+    ColorScheme, RenderNode, RenderOptions, StaticDocument, MAX_PAGE_SVG_OPS,
+    MAX_PAGE_SVG_PATH_BYTES,
+};
 use crate::storage::{
-    mime_for_path, sniff_content_type, try_parse_manifest, StorageClient, DEFAULT_STORAGE_API,
+    mime_for_path, sha256_hex, sniff_content_type, try_parse_manifest, SiteManifest, StorageClient,
+    DEFAULT_STORAGE_API,
 };
 
 /// The trait `logos-module-builder` generates Qt/C++ bindings from.
@@ -48,6 +61,76 @@ pub trait LnsBrowserCoreModule: Send + 'static {
 
     /// Sanitizes raw on-chain HTML (`SetPage`) into the same safe RichText + palette + blocks JSON.
     fn render_html(&mut self, html: String, site_base: String, path: String) -> String;
+
+    /// Parses HTML + verified site stylesheets according to LNS Static Profile v1 and returns a
+    /// native Qt Quick render tree (JSON) resolved for `viewport_width` and `color_scheme`.
+    fn render_static_page(
+        &mut self,
+        html: String,
+        stylesheets_json: String,
+        site_base: String,
+        path: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String;
+
+    /// Fetches a CID/manifest/`lns-links/1` site via HTTP Storage, resolves verified stylesheets,
+    /// images, and fonts, and returns the resolved LNS Static Profile v1 render tree JSON.
+    fn fetch_static_site(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        site_base: String,
+        path: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String;
+
+    /// Validates font magic bytes and SHA-256, writes the verified font into the local cache folder,
+    /// and returns `{ file_url, sha256 }` for Qt Quick `FontLoader`.
+    fn cache_verified_font(&mut self, base64_bytes: String, expected_sha256: String) -> String;
+
+    /// Sets the verified disk cache directory (must be an absolute path ending in the plugin's
+    /// cache folder under an allowed Basecamp/config root; rejects `..` and symlinks).
+    fn cache_set_dir(&mut self, dir_path: String) -> String;
+
+    /// Looks up a verified cached file strictly by `expected_sha256` (never by CID alone),
+    /// re-checks its SHA-256 on disk, deletes it if corrupted, and returns `{ hit, corrupt, file_url, sha256, ext, ... }`.
+    fn cache_get_verified(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String;
+
+    /// Verifies `base64_bytes` against `expected_sha256`, sniffs type for `kind`
+    /// (`image` | `font` | `blob`), writes `<sha256>.<ext>` inside the configured cache folder,
+    /// and returns `{ file_url, sha256, ext }`. Never writes unverified bytes.
+    fn cache_put_verified(
+        &mut self,
+        cid: String,
+        base64_bytes: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String;
+
+    /// Decodes a JSON array of base64 chunks natively in Rust, verifies SHA-256, validates
+    /// image dimensions or isolates font `name` tables, writes to the verified disk cache, and
+    /// returns `{ file_url, sha256, ext, private_family, width, height }`.
+    fn cache_put_verified_chunks(
+        &mut self,
+        chunks_json: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String;
+
+    /// Decodes an on-chain LNS `avatar` `data:image/png|jpeg|gif|webp;base64,...` URL (<= 12 KiB,
+    /// <= 256x256 header dimensions), writes verified bytes to the disk cache by SHA-256,
+    /// remembers the SHA-256 for `name` in `state.json`, and returns `{ file_url, sha256, ext, width, height }`.
+    fn cache_avatar_data_url(&mut self, name: String, data_url: String) -> String;
+
+    /// Sanitizes a standalone `.svg` file into safe Canvas draw ops for `<img src="...svg">`.
+    fn parse_svg_bytes(&mut self, svg_text: String, default_fill: String) -> String;
 
     /// Uploads a local file or directory to Logos Storage (creating a v1 manifest for dirs)
     /// and returns `{mode, root_cid, sha256, size, files}`.
@@ -74,17 +157,12 @@ pub trait LnsBrowserCoreModule: Send + 'static {
         advertise: String,
     ) -> String;
 
-    /// Calls `storage_module.downloadToUrl(cid, filePath, local, chunkSize, isPrivate, advertise)`
-    /// via `logos-rust-sdk` with real Rust bool/integer arguments (QML passes strings).
-    fn storage_download_to_url(
-        &mut self,
-        cid: String,
-        file_path: String,
-        local: String,
-        chunk_size: String,
-        is_private: String,
-        advertise: String,
-    ) -> String;
+    /// Verifies a staged download inside the plugin cache against its pinned SHA-256 and moves
+    /// it into `$HOME/Downloads` ONLY on match; deletes the staging file on mismatch or error.
+    fn finalize_staged_download(&mut self, save_id: String, expected_sha256: String) -> String;
+
+    /// Cancels a staged download and deletes its private staging file inside the plugin cache.
+    fn abort_staged_download(&mut self, save_id: String) -> String;
 
     /// Verifies the SHA-256 of a file saved inside `$HOME/Downloads` and deletes it on mismatch.
     fn verify_saved_file(&mut self, file_path: String, expected_sha256: String) -> String;
@@ -117,32 +195,12 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// them to `~/.config/lns-browser/config.json`.
     fn config_set(&mut self, settings_json: String) -> String;
 
-    /// Opens (or reuses) a per-site loopback HTTP/1.1 server bound to `127.0.0.1:0` with a random
-    /// 128-bit token prefix and strict CSP/security headers. Returns `{origin, port, token, entry_url, ...}`.
-    fn site_open(&mut self, spec_json: String) -> String;
-
-    /// Shuts down the loopback server identified by `token`.
-    fn site_close(&mut self, token: String) -> String;
-
-    /// Shuts down all active loopback servers (called when the Basecamp app unloads).
-    fn site_close_all(&mut self) -> String;
-
-    /// Notifies the loopback server that `storage_module.downloadToUrl` completed for `cid`.
-    fn site_blob_ready(&mut self, cid: String, tmp_path: String, ok: String, err: String)
-        -> String;
-
-    /// Returns verified file list, root CID/SHA-256, CSP, and current status for `token`.
-    fn site_stats(&mut self, token: String) -> String;
-
-    /// Drains queued `/_ext`, `/_lns`, `/_dl`, and error events plus updated `stats` for `token`.
-    fn site_poll_events(&mut self, token: String) -> String;
-
-    /// Downloads a verified file from the active site into `$HOME/Downloads` through the core.
-    fn site_download_file(
+    /// Downloads a SHA-256-pinned file into `$HOME/Downloads` after user confirmation.
+    /// Refuses downloads without a valid 64-hex `expected_sha256`.
+    fn download_verified_file(
         &mut self,
-        token: String,
         cid: String,
-        rel_path: String,
+        expected_sha256: String,
         filename: String,
     ) -> String;
 
@@ -157,6 +215,9 @@ pub trait LnsBrowserCoreModule: Send + 'static {
 
     /// Prepends a visited page entry to `~/.config/lns-browser/history.json`.
     fn history_add(&mut self, entry_json: String) -> String;
+
+    /// Removes a single URL entry from `~/.config/lns-browser/history.json`.
+    fn history_remove(&mut self, url: String) -> String;
 
     /// Clears persisted browsing history.
     fn history_clear(&mut self) -> String;
@@ -177,40 +238,90 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
 #[cfg(test)]
 pub struct RustModuleContext;
 
+struct PendingSave {
+    #[allow(dead_code)]
+    cid: String,
+    expected_sha256: String,
+    staging_path: PathBuf,
+    target_path: PathBuf,
+    filename: String,
+}
+
 struct LnsBrowser {
     storage_api: String,
     storage_peers: Vec<String>,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
-    servers: SiteServerManager,
+    disk_cache: VerifiedDiskCache,
+    allowed_cache_roots: Vec<PathBuf>,
+    pending_saves: HashMap<String, PendingSave>,
+    save_seq: u64,
 }
 
-fn default_basecamp_downloader() -> BasecampDownloader {
-    Arc::new(|cid: &str, tmp_path: &Path| {
-        let target_str = tmp_path.to_string_lossy().into_owned();
-        let args = json!([cid, target_str, false, 65536i64, false, true]);
-        let reply = invoke_storage_module("downloadToUrl", &args)?;
-        if reply["success"].as_bool() == Some(false) {
-            let detail = reply["error"]
-                .as_str()
-                .or_else(|| reply["message"].as_str())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| reply.to_string());
-            return Err(format!("storage_module.downloadToUrl refused: {detail}"));
+impl Drop for LnsBrowser {
+    fn drop(&mut self) {
+        for (_, sv) in self.pending_saves.drain() {
+            let _ = fs::remove_file(&sv.staging_path);
         }
-        Ok(())
-    })
+    }
+}
+
+fn default_allowed_cache_roots(config_path: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(cfg_dir) = config_path.and_then(|p| p.parent()) {
+        roots.push(cfg_dir.to_path_buf());
+        if let Some(cfg_parent) = cfg_dir.parent() {
+            roots.push(cfg_parent.to_path_buf());
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let h = PathBuf::from(home);
+        roots.push(h.join("Library").join("Application Support"));
+        roots.push(h.join(".local").join("share"));
+        roots.push(h.join(".cache"));
+        roots.push(h.join(".config"));
+    }
+    for env_key in ["LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            roots.push(exe_dir.to_path_buf());
+            if let Some(parent) = exe_dir.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    roots
+}
+
+fn default_disk_cache(config_path: Option<&PathBuf>) -> VerifiedDiskCache {
+    // Security (Finding 15): Never fall back to a shared world-writable `/tmp` directory.
+    let Some(dir) = config_path
+        .and_then(|p| p.parent())
+        .map(|d| d.join("asset-cache"))
+    else {
+        return VerifiedDiskCache::unconfigured();
+    };
+    VerifiedDiskCache::new(&dir).unwrap_or_else(|_| VerifiedDiskCache::unconfigured())
 }
 
 impl Default for LnsBrowser {
     fn default() -> Self {
         let config_path = default_config_path();
+        let disk_cache = default_disk_cache(config_path.as_ref());
+        let allowed_cache_roots = default_allowed_cache_roots(config_path.as_ref());
         let mut me = Self {
             storage_api: DEFAULT_STORAGE_API.to_owned(),
             storage_peers: Vec::new(),
             config_path,
             folder_cache: HashMap::new(),
-            servers: SiteServerManager::new(default_basecamp_downloader()),
+            disk_cache,
+            allowed_cache_roots,
+            pending_saves: HashMap::new(),
+            save_seq: 0,
         };
         me.load_config_from_disk();
         me
@@ -245,9 +356,9 @@ fn validate_download_filename(name: &str) -> Result<(), String> {
         return Err("Download filename exceeds 255 bytes".to_owned());
     }
     if name.chars().any(|c| {
-        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        is_bidi_or_control(c) || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
     }) {
-        return Err("Download filename contains forbidden or control characters".to_owned());
+        return Err("Download filename contains forbidden, BiDi, or control characters".to_owned());
     }
     Ok(())
 }
@@ -290,24 +401,19 @@ fn resolve_path_in_downloads(
     Ok(target)
 }
 
-fn verify_saved_file_in_dir(
-    file_path: &str,
-    expected_sha256: &str,
-    downloads_dir: &Path,
-) -> Result<Value, String> {
-    let target = resolve_path_in_downloads(file_path, downloads_dir, false)?;
-    let meta = fs::symlink_metadata(&target)
-        .map_err(|e| format!("Saved file does not exist: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("Saved download target is not a regular file".to_owned());
+fn hash_regular_file_sha256(path: &Path) -> Result<String, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("File does not exist: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Download target is a symlink or not a regular file".to_owned());
     }
-    let mut file = fs::File::open(&target).map_err(|e| format!("Cannot read saved file: {e}"))?;
+    let mut file = fs::File::open(path).map_err(|e| format!("Cannot read file: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("Error hashing saved file: {e}"))?;
+            .map_err(|e| format!("Error hashing file: {e}"))?;
         if n == 0 {
             break;
         }
@@ -318,30 +424,60 @@ fn verify_saved_file_in_dir(
     for b in digest {
         actual.push_str(&format!("{b:02x}"));
     }
+    Ok(actual)
+}
+
+fn move_verified_staging_to_downloads(staging: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() || fs::symlink_metadata(target).is_ok() {
+        return Err("Refused to overwrite existing file in Downloads".to_owned());
+    }
+    if fs::rename(staging, target).is_ok() {
+        return Ok(());
+    }
+    // Cross-device fallback (e.g. plugin cache and ~/Downloads on different filesystems)
+    let mut src = fs::File::open(staging)
+        .map_err(|e| format!("Cannot open verified staged file: {e}"))?;
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| format!("Cannot create verified download in Downloads: {e}"))?;
+    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+        drop(dst);
+        let _ = fs::remove_file(target);
+        return Err(format!("Failed to write verified download into Downloads: {e}"));
+    }
+    drop(dst);
+    drop(src);
+    let _ = fs::remove_file(staging);
+    Ok(())
+}
+
+fn verify_saved_file_in_dir(
+    file_path: &str,
+    expected_sha256: &str,
+    downloads_dir: &Path,
+) -> Result<Value, String> {
+    let target = resolve_path_in_downloads(file_path, downloads_dir, false)?;
+    let actual = hash_regular_file_sha256(&target)?;
 
     let exp = expected_sha256.trim();
-    if !exp.is_empty() {
-        if !is_valid_sha256(exp) {
-            let _ = fs::remove_file(&target);
-            return Err(format!(
-                "Invalid pinned SHA-256 `{exp}`; deleted unverified file"
-            ));
-        }
-        let exp_lower = exp.to_ascii_lowercase();
-        if actual != exp_lower {
-            let _ = fs::remove_file(&target);
-            return Err(format!(
-                "SHA-256 mismatch for saved file: expected {exp_lower}, got {actual} (deleted tampered file)"
-            ));
-        }
-        return Ok(json!({
-            "verified": true,
-            "sha256": actual,
-            "path": target.to_string_lossy(),
-        }));
+    if exp.is_empty() || !is_valid_sha256(exp) {
+        let _ = fs::remove_file(&target);
+        return Err(
+            "Unverified file skipped: saved download requires a pinned 64-hex SHA-256 hash (deleted unverified file)"
+                .to_owned(),
+        );
+    }
+    let exp_lower = exp.to_ascii_lowercase();
+    if actual != exp_lower {
+        let _ = fs::remove_file(&target);
+        return Err(format!(
+            "SHA-256 mismatch for saved file: expected {exp_lower}, got {actual} (deleted tampered file)"
+        ));
     }
     Ok(json!({
-        "verified": false,
+        "verified": true,
         "sha256": actual,
         "path": target.to_string_lossy(),
     }))
@@ -353,6 +489,19 @@ pub(crate) fn escape_html_text(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn is_valid_lns_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 fn is_port_8080_url(url: &str) -> bool {
@@ -368,15 +517,123 @@ pub(crate) fn is_safe_external_https_url(url: &str) -> bool {
     if trimmed.len() < 12 || trimmed.len() > 1024 {
         return false;
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return false;
     }
-    if !trimmed.to_ascii_lowercase().starts_with("https://") {
+    if !trimmed[..8].eq_ignore_ascii_case("https://") {
         return false;
     }
     let rest = &trimmed[8..];
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@') && authority.contains('.')
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|&n| n > 0).is_none()
+        {
+            return false;
+        }
+    }
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host.contains('.')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || !tld.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let tail_bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < tail_bytes.len() {
+        let b = tail_bytes[i];
+        if b == b'%' {
+            if i + 2 >= tail_bytes.len()
+                || !tail_bytes[i + 1].is_ascii_hexdigit()
+                || !tail_bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            let hex = [
+                tail_bytes[i + 1].to_ascii_lowercase(),
+                tail_bytes[i + 2].to_ascii_lowercase(),
+            ];
+            if hex == *b"00" || hex == *b"0a" || hex == *b"0d" {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let ok_byte = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b'/' | b'?' | b'#' | b':' | b'@' | b'!' | b'$'
+                    | b'&' | b'+' | b',' | b';' | b'='
+            );
+        if !ok_byte {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const DEFAULT_STORAGE_SEED_PEER: &str =
+    "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173";
+const STORAGE_CONNECT_TIMEOUT_SECS: u64 = 15;
+const STORAGE_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
+const STORAGE_UPLOAD_TIMEOUT_SECS: u64 = 30;
+
+fn effective_storage_peers(configured: &[String]) -> (Vec<String>, bool) {
+    if configured.is_empty() {
+        (vec![DEFAULT_STORAGE_SEED_PEER.to_owned()], true)
+    } else {
+        (configured.to_vec(), false)
+    }
+}
+
+fn storage_method_timeout_secs(method: &str) -> u64 {
+    match method {
+        "downloadChunks" | "downloadToUrl" => STORAGE_DOWNLOAD_TIMEOUT_SECS,
+        "uploadUrl" | "uploadInit" => STORAGE_UPLOAD_TIMEOUT_SECS,
+        _ => STORAGE_CONNECT_TIMEOUT_SECS,
+    }
 }
 
 fn clean_peer_lines(lines: &[String]) -> Result<Vec<String>, String> {
@@ -455,9 +712,14 @@ fn blocks_to_json(blocks: &[RenderBlock]) -> Vec<Value> {
                         "y": op.y,
                         "w": op.w,
                         "h": op.h,
+                        "rx": op.rx,
                         "r": op.r,
                         "points": op.points,
                         "fill": op.fill,
+                        "stroke": op.stroke,
+                        "stroke_width": op.stroke_width,
+                        "stroke_linecap": op.stroke_linecap,
+                        "stroke_linejoin": op.stroke_linejoin,
                         "opacity": op.opacity,
                     })
                 })
@@ -546,38 +808,61 @@ fn resolve_image_blocks_from_storage(
     folder_cache: &mut HashMap<String, CachedLinksList>,
 ) {
     const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+    let mut page_pixels_used: u64 = 0;
     for block in blocks.iter_mut() {
         if block.kind != "image" || block.data_uri.is_some() {
             continue;
         }
-        let target: Option<(String, Option<String>)> = if let Some(ref cid) = block.src_cid {
-            Some((cid.clone(), None))
-        } else if let (Some(ref img_path), Some(root)) = (&block.src_path, links_root) {
-            let outcome = resolve_links_tree(root, img_path, folder_cache, |dir_cid, dir_sha| {
-                let blob = client.download(dir_cid, dir_sha, None)?;
-                let text = String::from_utf8(blob.bytes)
-                    .map_err(|e| format!("invalid UTF-8 in subfolder {dir_cid}: {e}"))?;
-                let list = parse_links_list(&text)?;
-                Ok(CachedLinksList {
-                    list,
-                    sha256: Some(blob.sha256),
-                })
-            });
-            match outcome {
-                Ok(ResolveOutcome::Found(found)) => Some((found.entry.cid, found.entry.sha256)),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // Security (Findings 6 & 11): Never fetch unpinned `cid://` subresources.
+        if block.src_cid.is_some() {
+            continue;
+        }
+        let target: Option<(String, String)> =
+            if let (Some(ref img_path), Some(root)) = (&block.src_path, links_root) {
+                let outcome = resolve_links_tree(root, img_path, folder_cache, |dir_cid, dir_sha| {
+                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
+                        return Err(format!(
+                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
+                        ));
+                    };
+                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
+                    if !blob.verified {
+                        return Err(format!("Unverified subfolder {dir_cid}"));
+                    }
+                    let text = String::from_utf8(blob.bytes)
+                        .map_err(|e| format!("invalid UTF-8 in subfolder {dir_cid}: {e}"))?;
+                    let list = parse_links_list(&text)?;
+                    Ok(CachedLinksList {
+                        list,
+                        sha256: Some(blob.sha256),
+                    })
+                });
+                match outcome {
+                    Ok(ResolveOutcome::Found(found)) if found.folders_verified => found
+                        .entry
+                        .sha256
+                        .filter(|s| is_valid_sha256(s))
+                        .map(|sha| (found.entry.cid, sha.to_ascii_lowercase())),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
         let Some((cid, expected_sha)) = target else {
             continue;
         };
-        if let Ok(dl) = client.download(&cid, expected_sha.as_deref(), None) {
-            if dl.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
-                if let Some(mime) = sniff_raster_image_mime(&dl.bytes) {
-                    block.data_uri = Some(format!("data:{mime};base64,{}", base64_encode(&dl.bytes)));
+        if let Ok(dl) = client.download(&cid, Some(&expected_sha), None) {
+            if dl.verified && dl.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+                if let Ok((w, h)) = validate_image_dimensions(&dl.bytes) {
+                    let px = (w as u64).saturating_mul(h as u64);
+                    if page_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS {
+                        if let Some(mime) = sniff_raster_image_mime(&dl.bytes) {
+                            page_pixels_used = page_pixels_used.saturating_add(px);
+                            block.data_uri =
+                                Some(format!("data:{mime};base64,{}", base64_encode(&dl.bytes)));
+                        }
+                    }
                 }
             }
         }
@@ -650,6 +935,579 @@ impl LnsBrowser {
             .map_err(|e| format!("cannot serialize {filename}: {e}"))?;
         fs::write(dir.join(filename), body + "\n")
             .map_err(|e| format!("cannot write {filename}: {e}"))
+    }
+
+    fn cache_verified_font_bytes(
+        &mut self,
+        bytes: &[u8],
+        expected_sha256: &str,
+        cid: Option<&str>,
+    ) -> Result<(String, String, String), String> {
+        const MAX_FONT_BYTES: usize = 4 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
+            return Err("Font payload is empty or exceeds 4 MiB limit".to_owned());
+        }
+        let cached = self
+            .disk_cache
+            .put_verified(bytes, expected_sha256, AssetKind::Font, cid)?;
+        let private_family = cached
+            .font_family
+            .ok_or_else(|| "Font isolation did not produce a private family name".to_owned())?;
+        Ok((cached.file_url, cached.sha256, private_family))
+    }
+
+    fn materialize_inline_node_assets(
+        &mut self,
+        root: &mut RenderNode,
+        budget: &mut PageAssetBudget,
+        truncated: &mut bool,
+    ) {
+        let mut stack: Vec<&mut RenderNode> = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind == "image" {
+                if let Some(uri) = node.data_uri.take() {
+                    let low = uri.to_ascii_lowercase();
+                    if let Some((_, b64)) = uri.split_once(";base64,") {
+                        if let Ok(raw) = base64_decode(b64) {
+                            if low.starts_with("data:image/svg+xml") || is_svg_bytes(&raw) {
+                                if raw.len() <= 64 * 1024 {
+                                    if let Ok(svg_str) = String::from_utf8(raw) {
+                                        if let Some(block) =
+                                            sanitize_standalone_svg(&svg_str, &node.style.color)
+                                        {
+                                            if let Some(trimmed) =
+                                                trim_svg_block_to_budget(block, budget, truncated)
+                                            {
+                                                apply_svg_block_to_node(node, trimmed);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if sniff_image_extension(&raw).is_some() {
+                                if let Ok((w, h)) = validate_image_dimensions(&raw) {
+                                    let px = (w as u64).saturating_mul(h as u64);
+                                    if budget.image_pixels_used.saturating_add(px)
+                                        <= MAX_PAGE_IMAGE_PIXELS
+                                    {
+                                        let sha = sha256_hex(&raw);
+                                        if let Ok(cached) = self.disk_cache.put_verified(
+                                            &raw,
+                                            &sha,
+                                            AssetKind::Image,
+                                            None,
+                                        ) {
+                                            budget.image_pixels_used =
+                                                budget.image_pixels_used.saturating_add(px);
+                                            node.file_url = Some(cached.file_url);
+                                            if node.natural_width.is_none() {
+                                                node.natural_width = Some(w);
+                                            }
+                                            if node.natural_height.is_none() {
+                                                node.natural_height = Some(h);
+                                            }
+                                        }
+                                    } else {
+                                        *truncated = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut sum) = node.summary {
+                stack.push(sum.as_mut());
+            }
+            for ch in node.children.iter_mut().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+
+    fn materialize_inline_assets(&mut self, doc: &mut StaticDocument) -> PageAssetBudget {
+        let (init_svg_ops, init_svg_bytes) = count_node_svg_work(&doc.root);
+        let mut budget = PageAssetBudget {
+            image_pixels_used: 0,
+            svg_ops_used: init_svg_ops,
+            svg_path_bytes_used: init_svg_bytes,
+        };
+        self.materialize_inline_node_assets(&mut doc.root, &mut budget, &mut doc.truncated);
+        for ff in &mut doc.fonts {
+            if let Some(uri) = ff.data_uri.take() {
+                if ff.file_url.is_some() {
+                    continue;
+                }
+                if let Some((_, b64)) = uri.split_once(";base64,") {
+                    if let Ok(raw) = base64_decode(b64) {
+                        let sha = sha256_hex(&raw);
+                        if let Ok((file_url, _, private_family)) =
+                            self.cache_verified_font_bytes(&raw, &sha, None)
+                        {
+                            ff.file_url = Some(file_url);
+                            ff.private_family = Some(private_family);
+                        }
+                    }
+                }
+            }
+        }
+        budget
+    }
+
+    fn download_cid_cached(
+        &mut self,
+        client: &StorageClient,
+        cid: &str,
+        expected_sha256: Option<&str>,
+        expected_size: Option<usize>,
+    ) -> Result<crate::storage::Downloaded, String> {
+        let Some(exp) = expected_sha256.filter(|s| is_valid_sha256(s)) else {
+            return Err("Unverified file skipped: missing pinned 64-hex SHA-256 hash".to_owned());
+        };
+        if let CacheReadOutcome::Hit { bytes, sha256, .. } =
+            self.disk_cache.get_verified(exp, None, AssetKind::Blob)
+        {
+            let size_ok = expected_size.map_or(true, |sz| bytes.len() == sz);
+            if size_ok {
+                return Ok(crate::storage::Downloaded {
+                    bytes,
+                    sha256,
+                    content_type: "application/octet-stream".to_owned(),
+                    verified: true,
+                });
+            }
+        }
+        let dl = client.download(cid, Some(exp), expected_size)?;
+        if !dl.verified {
+            return Err(format!("Unverified file skipped for CID {cid}"));
+        }
+        let _ = self
+            .disk_cache
+            .put_verified(&dl.bytes, &dl.sha256, AssetKind::Blob, None);
+        Ok(dl)
+    }
+
+    fn resolve_asset_target(
+        client: &StorageClient,
+        src_cid: Option<&str>,
+        src_path: Option<&str>,
+        links_root: Option<&LinksList>,
+        manifest: Option<&SiteManifest>,
+        folder_cache: &mut HashMap<String, CachedLinksList>,
+        disk_cache: &mut VerifiedDiskCache,
+    ) -> Option<(String, String)> {
+        // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
+        if src_cid.is_some() {
+            return None;
+        }
+        if let (Some(p), Some(root)) = (src_path, links_root) {
+            let outcome = resolve_links_tree(root, p, folder_cache, |dir_cid, dir_sha| {
+                let Some(exp) = dir_sha.filter(|s| is_valid_sha256(s)) else {
+                    return Err(format!(
+                        "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
+                    ));
+                };
+                if let CacheReadOutcome::Hit { bytes, sha256, .. } =
+                    disk_cache.get_verified(exp, None, AssetKind::Blob)
+                {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        if let Ok(list) = parse_links_list(&text) {
+                            return Ok(CachedLinksList {
+                                list,
+                                sha256: Some(sha256),
+                            });
+                        }
+                    }
+                }
+                let blob = client.download(dir_cid, Some(exp), None)?;
+                if !blob.verified {
+                    return Err(format!("Unverified subfolder {dir_cid}"));
+                }
+                let _ = disk_cache.put_verified(&blob.bytes, &blob.sha256, AssetKind::Blob, None);
+                let text = String::from_utf8(blob.bytes)
+                    .map_err(|e| format!("invalid UTF-8 in subfolder {dir_cid}: {e}"))?;
+                let list = parse_links_list(&text)?;
+                Ok(CachedLinksList {
+                    list,
+                    sha256: Some(blob.sha256),
+                })
+            });
+            match outcome {
+                Ok(ResolveOutcome::Found(found)) if found.folders_verified => found
+                    .entry
+                    .sha256
+                    .filter(|s| is_valid_sha256(s))
+                    .map(|sha| (found.entry.cid, sha.to_ascii_lowercase())),
+                _ => None,
+            }
+        } else if let (Some(p), Some(m)) = (src_path, manifest) {
+            let norm = normalize_site_path(p);
+            m.files.get(&norm).and_then(|e| {
+                e.sha256
+                    .as_deref()
+                    .filter(|s| is_valid_sha256(s))
+                    .map(|sha| (e.cid.clone(), sha.to_ascii_lowercase()))
+            })
+        } else {
+            None
+        }
+    }
+
+    fn populate_static_doc_assets(
+        &mut self,
+        doc: &mut StaticDocument,
+        client: &StorageClient,
+        links_root: Option<&LinksList>,
+        manifest: Option<&SiteManifest>,
+    ) {
+        const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_SVG_ASSET_BYTES: usize = 64 * 1024;
+        let mut budget = self.materialize_inline_assets(doc);
+
+        // 1. Resolve image targets & serve verified cache hits immediately
+        let mut img_file_urls: HashMap<String, (String, u32, u32)> = HashMap::new();
+        let mut img_svg_blocks: HashMap<String, RenderBlock> = HashMap::new();
+        let mut pending_imgs: Vec<(String, String, String)> = Vec::new();
+
+        for img_ref in &doc.images {
+            let key = img_ref
+                .src_path
+                .clone()
+                .or_else(|| img_ref.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                .unwrap_or_default();
+            if key.is_empty()
+                || img_file_urls.contains_key(&key)
+                || img_svg_blocks.contains_key(&key)
+            {
+                continue;
+            }
+            let Some((cid, expected_sha)) = Self::resolve_asset_target(
+                client,
+                img_ref.src_cid.as_deref(),
+                img_ref.src_path.as_deref(),
+                links_root,
+                manifest,
+                &mut self.folder_cache,
+                &mut self.disk_cache,
+            ) else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            let is_svg_hint = img_ref
+                .src_path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().ends_with(".svg"))
+                .unwrap_or(false);
+            let kind = if is_svg_hint {
+                AssetKind::Blob
+            } else {
+                AssetKind::Image
+            };
+            if let CacheReadOutcome::Hit {
+                bytes,
+                file_url,
+                width,
+                height,
+                ..
+            } = self.disk_cache.get_verified(&expected_sha, None, kind)
+            {
+                if is_svg_bytes(&bytes) && bytes.len() <= MAX_SVG_ASSET_BYTES {
+                    if let Ok(svg_str) = String::from_utf8(bytes) {
+                        if let Some(block) = sanitize_standalone_svg(&svg_str, &doc.page_color) {
+                            if let Some(trimmed) =
+                                trim_svg_block_to_budget(block, &mut budget, &mut doc.truncated)
+                            {
+                                img_svg_blocks.insert(key, trimmed);
+                            }
+                            continue;
+                        }
+                    }
+                } else if sniff_image_extension(&bytes).is_some() {
+                    let dims = match (width, height) {
+                        (Some(w), Some(h)) => Ok((w, h)),
+                        _ => validate_image_dimensions(&bytes),
+                    };
+                    if let Ok((w, h)) = dims {
+                        let px = (w as u64).saturating_mul(h as u64);
+                        if budget.image_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS {
+                            budget.image_pixels_used = budget.image_pixels_used.saturating_add(px);
+                            img_file_urls.insert(key, (file_url, w, h));
+                        } else {
+                            doc.truncated = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            pending_imgs.push((key, cid, expected_sha));
+        }
+
+        // 2. Resolve font targets & serve verified cache hits immediately
+        let mut pending_fonts: Vec<(usize, String, String)> = Vec::new();
+        let font_refs: Vec<(usize, Option<String>, Option<String>)> = doc
+            .fonts
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.file_url.is_none())
+            .map(|(idx, f)| (idx, f.src_cid.clone(), f.src_path.clone()))
+            .collect();
+        for (idx, src_cid, src_path) in font_refs {
+            let Some((cid, expected_sha)) = Self::resolve_asset_target(
+                client,
+                src_cid.as_deref(),
+                src_path.as_deref(),
+                links_root,
+                manifest,
+                &mut self.folder_cache,
+                &mut self.disk_cache,
+            ) else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            if let CacheReadOutcome::Hit {
+                file_url,
+                font_family,
+                ..
+            } = self.disk_cache.get_verified(&expected_sha, None, AssetKind::Font)
+            {
+                if font_family.is_some() {
+                    doc.fonts[idx].file_url = Some(file_url);
+                    doc.fonts[idx].private_family = font_family;
+                    continue;
+                }
+            }
+            pending_fonts.push((idx, cid, expected_sha));
+        }
+
+        // 3. Fetch missing images & fonts in bounded parallel (max 6 concurrent)
+        enum PendingAsset {
+            Img(String, String, String),
+            Font(usize, String, String),
+        }
+        let mut batch: Vec<PendingAsset> =
+            Vec::with_capacity(pending_imgs.len() + pending_fonts.len());
+        for (k, cid, sha) in pending_imgs {
+            batch.push(PendingAsset::Img(k, cid, sha));
+        }
+        for (idx, cid, sha) in pending_fonts {
+            batch.push(PendingAsset::Font(idx, cid, sha));
+        }
+        let storage_api = self.storage_api.clone();
+        let fetched = run_bounded_parallel(batch, MAX_CONCURRENT_PREFETCH, |item| {
+            let cl = StorageClient::new(&storage_api);
+            match item {
+                PendingAsset::Img(key, cid, sha) => {
+                    let res = cl.download(&cid, Some(&sha), None).ok();
+                    (Some(key), None, res)
+                }
+                PendingAsset::Font(idx, cid, sha) => {
+                    let res = cl.download(&cid, Some(&sha), None).ok();
+                    (None, Some(idx), res)
+                }
+            }
+        });
+
+        for (img_key_opt, font_idx_opt, dl_opt) in fetched {
+            let Some(dl) = dl_opt else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            if !dl.verified {
+                doc.skipped_unverified += 1;
+                continue;
+            }
+            if let Some(key) = img_key_opt {
+                if dl.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+                    if is_svg_bytes(&dl.bytes) {
+                        if dl.bytes.len() <= MAX_SVG_ASSET_BYTES {
+                            let _ = self.disk_cache.put_verified(
+                                &dl.bytes,
+                                &dl.sha256,
+                                AssetKind::Blob,
+                                None,
+                            );
+                            if let Ok(svg_str) = String::from_utf8(dl.bytes) {
+                                if let Some(block) =
+                                    sanitize_standalone_svg(&svg_str, &doc.page_color)
+                                {
+                                    if let Some(trimmed) = trim_svg_block_to_budget(
+                                        block,
+                                        &mut budget,
+                                        &mut doc.truncated,
+                                    ) {
+                                        img_svg_blocks.insert(key, trimmed);
+                                    }
+                                }
+                            }
+                        }
+                    } else if sniff_image_extension(&dl.bytes).is_some() {
+                        if let Ok((w, h)) = validate_image_dimensions(&dl.bytes) {
+                            let px = (w as u64).saturating_mul(h as u64);
+                            if budget.image_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS
+                            {
+                                if let Ok(cached) = self.disk_cache.put_verified(
+                                    &dl.bytes,
+                                    &dl.sha256,
+                                    AssetKind::Image,
+                                    None,
+                                ) {
+                                    budget.image_pixels_used =
+                                        budget.image_pixels_used.saturating_add(px);
+                                    img_file_urls.insert(key, (cached.file_url, w, h));
+                                }
+                            } else {
+                                doc.truncated = true;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(idx) = font_idx_opt {
+                if let Ok((file_url, _, private_family)) =
+                    self.cache_verified_font_bytes(&dl.bytes, &dl.sha256, None)
+                {
+                    doc.fonts[idx].file_url = Some(file_url);
+                    doc.fonts[idx].private_family = Some(private_family);
+                }
+            }
+        }
+
+        if !img_file_urls.is_empty() || !img_svg_blocks.is_empty() {
+            apply_image_assets_to_node(&mut doc.root, &img_file_urls, &img_svg_blocks);
+        }
+    }
+
+    fn render_static_bytes(
+        &mut self,
+        bytes: &[u8],
+        content_type: &str,
+        site_base: &str,
+        current_path: &str,
+        viewport_width: f64,
+        scheme: ColorScheme,
+        client: Option<&StorageClient>,
+        links_root: Option<&LinksList>,
+        manifest: Option<&SiteManifest>,
+    ) -> (String, String, HashMap<String, String>, StaticDocument) {
+        let lower = content_type.to_ascii_lowercase();
+        let opts = RenderOptions {
+            site_base: site_base.to_owned(),
+            current_path: current_path.to_owned(),
+            viewport_width,
+            color_scheme: scheme,
+        };
+        let mut stylesheets_map: HashMap<String, String> = HashMap::new();
+        let mut skipped_css: usize = 0;
+
+        if lower.contains("html") {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            if let Some(cl) = client {
+                let mut pending_sheets: Vec<(String, String, String)> = Vec::new();
+                for sref in extract_stylesheet_refs(&text, site_base, current_path) {
+                    let key = sref
+                        .src_path
+                        .clone()
+                        .or_else(|| sref.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                        .unwrap_or_default();
+                    if key.is_empty() || stylesheets_map.contains_key(&key) {
+                        continue;
+                    }
+                    let Some((cid, expected_sha)) = Self::resolve_asset_target(
+                        cl,
+                        sref.src_cid.as_deref(),
+                        sref.src_path.as_deref(),
+                        links_root,
+                        manifest,
+                        &mut self.folder_cache,
+                        &mut self.disk_cache,
+                    ) else {
+                        skipped_css += 1;
+                        continue;
+                    };
+                    if let CacheReadOutcome::Hit { bytes, .. } =
+                        self.disk_cache.get_verified(&expected_sha, None, AssetKind::Blob)
+                    {
+                        if bytes.len() <= crate::static_render::MAX_CSS_BYTES {
+                            if let Ok(css_str) = String::from_utf8(bytes) {
+                                stylesheets_map.insert(key, css_str);
+                                continue;
+                            }
+                        }
+                    }
+                    pending_sheets.push((key, cid, expected_sha));
+                }
+                if !pending_sheets.is_empty() {
+                    let storage_api = self.storage_api.clone();
+                    let fetched_sheets = run_bounded_parallel(
+                        pending_sheets,
+                        MAX_CONCURRENT_PREFETCH,
+                        |(key, cid, sha)| {
+                            let c = StorageClient::new(&storage_api);
+                            let dl = c.download(&cid, Some(&sha), None).ok();
+                            (key, dl)
+                        },
+                    );
+                    for (key, dl_opt) in fetched_sheets {
+                        let Some(dl) = dl_opt else {
+                            skipped_css += 1;
+                            continue;
+                        };
+                        if !dl.verified {
+                            skipped_css += 1;
+                            continue;
+                        }
+                        let _ = self.disk_cache.put_verified(
+                            &dl.bytes,
+                            &dl.sha256,
+                            AssetKind::Blob,
+                            None,
+                        );
+                        if dl.bytes.len() <= crate::static_render::MAX_CSS_BYTES {
+                            if let Ok(css_str) = String::from_utf8(dl.bytes) {
+                                stylesheets_map.insert(key, css_str);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut doc = render_static_html(&text, &stylesheets_map, &opts);
+            doc.skipped_unverified += skipped_css;
+            if let Some(cl) = client {
+                self.populate_static_doc_assets(&mut doc, cl, links_root, manifest);
+            } else {
+                self.materialize_inline_assets(&mut doc);
+            }
+            return ("html".to_owned(), text, stylesheets_map, doc);
+        }
+
+        if lower.contains("markdown") {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let mut doc = render_static_markdown(&text, &opts);
+            if let Some(cl) = client {
+                self.populate_static_doc_assets(&mut doc, cl, links_root, manifest);
+            } else {
+                self.materialize_inline_assets(&mut doc);
+            }
+            return ("markdown".to_owned(), text, stylesheets_map, doc);
+        }
+
+        let (kind, wrapped_html) = if lower.starts_with("text/") || lower.contains("json") {
+            let text = String::from_utf8_lossy(bytes);
+            let escaped = escape_html_text(&text);
+            (
+                "text".to_owned(),
+                format!("<!doctype html><html><body><pre><code>{escaped}</code></pre></body></html>"),
+            )
+        } else {
+            let safe_ct = escape_html_text(content_type);
+            (
+                "binary".to_owned(),
+                format!(
+                    "<!doctype html><html><body><p>Binary asset ({} bytes, <code>{safe_ct}</code>) — verified by SHA-256.</p></body></html>",
+                    bytes.len()
+                ),
+            )
+        };
+        let doc = render_static_html(&wrapped_html, &stylesheets_map, &opts);
+        (kind, wrapped_html, stylesheets_map, doc)
     }
 
     fn render_bytes(
@@ -764,12 +1622,13 @@ impl LnsBrowserCoreModule for LnsBrowser {
         path: String,
     ) -> String {
         let client = self.client();
-        let exp = if expected_sha256.trim().is_empty() {
-            None
-        } else {
-            Some(expected_sha256.trim())
-        };
-        let root = match client.download(cid.trim(), exp, None) {
+        let exp = expected_sha256.trim();
+        if !is_valid_sha256(exp) {
+            return err(
+                "Unverified file skipped: root CID requires a pinned 64-hex SHA-256 hash",
+            );
+        }
+        let root = match self.download_cid_cached(&client, cid.trim(), Some(exp), None) {
             Ok(d) => d,
             Err(e) => return err(e),
         };
@@ -787,7 +1646,15 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 req_path,
                 &mut self.folder_cache,
                 |dir_cid, dir_sha| {
-                    let blob = client.download(dir_cid, dir_sha, None)?;
+                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
+                        return Err(format!(
+                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
+                        ));
+                    };
+                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
+                    if !blob.verified {
+                        return Err(format!("Unverified subfolder {dir_cid}"));
+                    }
                     let txt = String::from_utf8(blob.bytes)
                         .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
                     let list = parse_links_list(&txt)?;
@@ -826,6 +1693,24 @@ impl LnsBrowserCoreModule for LnsBrowser {
                     }));
                 }
                 ResolveOutcome::Found(resolved) => {
+                    let Some(entry_sha) = resolved
+                        .entry
+                        .sha256
+                        .as_deref()
+                        .filter(|s| is_valid_sha256(s))
+                        .map(|s| s.to_ascii_lowercase())
+                    else {
+                        return err(format!(
+                            "Unverified file skipped: {} has no pinned SHA-256 hash",
+                            resolved.resolved_path
+                        ));
+                    };
+                    if !resolved.folders_verified {
+                        return err(format!(
+                            "Unverified file skipped: folder path to {} is not SHA-256 pinned",
+                            resolved.resolved_path
+                        ));
+                    }
                     let files_list =
                         folder_entries_to_json(&resolved.canonical_dir, &resolved.folder_entries);
                     if is_binary_download_path(&resolved.resolved_path) {
@@ -840,15 +1725,16 @@ impl LnsBrowserCoreModule for LnsBrowser {
                             "canonical_path": resolved.canonical_url_path,
                             "cid": resolved.entry.cid,
                             "root_cid": cid.trim(),
-                            "sha256": resolved.entry.sha256.clone().unwrap_or_default(),
+                            "sha256": entry_sha,
                             "root_sha256": root.sha256,
-                            "verified": root.verified && resolved.folders_verified && resolved.entry.sha256.is_some(),
+                            "verified": root.verified && resolved.folders_verified,
                             "content_type": mime_for_path(&resolved.resolved_path),
                             "html": "",
                             "blocks": [],
                             "downloads": [{
                                 "href": format!("cid://{}", resolved.entry.cid),
                                 "cid": resolved.entry.cid,
+                                "sha256": entry_sha,
                                 "path": resolved.resolved_path,
                                 "filename": resolved.entry.name,
                                 "label": resolved.entry.name,
@@ -858,9 +1744,10 @@ impl LnsBrowserCoreModule for LnsBrowser {
                         }));
                     }
 
-                    let asset = match client.download(
+                    let asset = match self.download_cid_cached(
+                        &client,
                         &resolved.entry.cid,
-                        resolved.entry.sha256.as_deref(),
+                        Some(&entry_sha),
                         None,
                     ) {
                         Ok(d) => d,
@@ -942,7 +1829,17 @@ impl LnsBrowserCoreModule for LnsBrowser {
                     "files": files_list,
                 }));
             };
-            let asset = match client.download(&entry.cid, entry.sha256.as_deref(), entry.size) {
+            let Some(entry_sha) = entry.sha256.as_deref().filter(|s| is_valid_sha256(s)) else {
+                return err(format!(
+                    "Unverified file skipped: manifest entry {resolved_path} has no pinned SHA-256 hash"
+                ));
+            };
+            let asset = match self.download_cid_cached(
+                &client,
+                &entry.cid,
+                Some(entry_sha),
+                entry.size,
+            ) {
                 Ok(d) => d,
                 Err(e) => return err(e),
             };
@@ -1042,6 +1939,624 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }))
     }
 
+    fn render_static_page(
+        &mut self,
+        html: String,
+        stylesheets_json: String,
+        site_base: String,
+        path: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String {
+        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
+        let vp_w = viewport_width
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(960.0)
+            .clamp(320.0, 3840.0);
+        let scheme = ColorScheme::from_str_lossy(&color_scheme);
+        let mut sheets: HashMap<String, String> = HashMap::new();
+        let trimmed_sheets = stylesheets_json.trim();
+        if !trimmed_sheets.is_empty() {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed_sheets) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        sheets.insert(k, s.to_owned());
+                    }
+                }
+            }
+        }
+        let ct = sniff_content_type(html.as_bytes(), "text/html; charset=utf-8");
+        let opts = RenderOptions {
+            site_base: site_base.clone(),
+            current_path: req_path.clone(),
+            viewport_width: vp_w,
+            color_scheme: scheme,
+        };
+        let mut doc = if ct.contains("markdown") {
+            render_static_markdown(&html, &opts)
+        } else {
+            render_static_html(&html, &sheets, &opts)
+        };
+        self.materialize_inline_assets(&mut doc);
+        ok(doc.to_json())
+    }
+
+    fn fetch_static_site(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        site_base: String,
+        path: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String {
+        let vp_w = viewport_width
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(960.0)
+            .clamp(320.0, 3840.0);
+        let scheme = ColorScheme::from_str_lossy(&color_scheme);
+        let client = self.client();
+        let exp = expected_sha256.trim();
+        if !is_valid_sha256(exp) {
+            return err(
+                "Unverified file skipped: root CID requires a pinned 64-hex SHA-256 hash",
+            );
+        }
+        let root = match self.download_cid_cached(&client, cid.trim(), Some(exp), None) {
+            Ok(d) => d,
+            Err(e) => return err(e),
+        };
+
+        // 1. Per-folder `lns-links/1`
+        let root_text = String::from_utf8_lossy(&root.bytes);
+        if is_links_list_text(&root_text) {
+            let root_list = match parse_links_list(&root_text) {
+                Ok(l) => l,
+                Err(e) => return err(format!("invalid lns-links/1 list: {e}")),
+            };
+            let req_path = if path.trim().is_empty() { "/" } else { path.trim() };
+            let disk_cache = &mut self.disk_cache;
+            let outcome = match resolve_links_tree(
+                &root_list,
+                req_path,
+                &mut self.folder_cache,
+                |dir_cid, dir_sha| {
+                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
+                        return Err(format!(
+                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
+                        ));
+                    };
+                    if let CacheReadOutcome::Hit { bytes, sha256, .. } =
+                        disk_cache.get_verified(exp_dir, None, AssetKind::Blob)
+                    {
+                        if let Ok(txt) = String::from_utf8(bytes) {
+                            if let Ok(list) = parse_links_list(&txt) {
+                                return Ok(CachedLinksList {
+                                    list,
+                                    sha256: Some(sha256),
+                                });
+                            }
+                        }
+                    }
+                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
+                    if !blob.verified {
+                        return Err(format!("Unverified subfolder {dir_cid}"));
+                    }
+                    let _ = disk_cache.put_verified(
+                        &blob.bytes,
+                        &blob.sha256,
+                        AssetKind::Blob,
+                        None,
+                    );
+                    let txt = String::from_utf8(blob.bytes)
+                        .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
+                    let list = parse_links_list(&txt)?;
+                    Ok(CachedLinksList {
+                        list,
+                        sha256: Some(blob.sha256),
+                    })
+                },
+            ) {
+                Ok(o) => o,
+                Err(e) => return err(e),
+            };
+            match outcome {
+                ResolveOutcome::NotFound {
+                    requested_path,
+                    is_directory,
+                    canonical_url_path,
+                    folder_entries,
+                } => {
+                    let dir_prefix = canonical_url_path.as_deref().unwrap_or("/");
+                    return ok(json!({
+                        "mode": "links",
+                        "kind": "not_found",
+                        "not_found": true,
+                        "single_page": false,
+                        "is_directory": is_directory,
+                        "path": requested_path,
+                        "site_base": site_base,
+                        "root_cid": cid.trim(),
+                        "root_sha256": root.sha256,
+                        "verified": root.verified,
+                        "files": folder_entries_to_json(dir_prefix, &folder_entries),
+                    }));
+                }
+                ResolveOutcome::Found(resolved) => {
+                    let Some(entry_sha) = resolved
+                        .entry
+                        .sha256
+                        .as_deref()
+                        .filter(|s| is_valid_sha256(s))
+                        .map(|s| s.to_ascii_lowercase())
+                    else {
+                        return err(format!(
+                            "Unverified file skipped: {} has no pinned SHA-256 hash",
+                            resolved.resolved_path
+                        ));
+                    };
+                    if !resolved.folders_verified {
+                        return err(format!(
+                            "Unverified file skipped: folder path to {} is not SHA-256 pinned",
+                            resolved.resolved_path
+                        ));
+                    }
+                    let files_list =
+                        folder_entries_to_json(&resolved.canonical_dir, &resolved.folder_entries);
+                    if is_binary_download_path(&resolved.resolved_path) {
+                        let filename = resolved.entry.name.clone();
+                        return ok(json!({
+                            "mode": "links",
+                            "kind": "binary",
+                            "can_save": true,
+                            "filename": filename,
+                            "title": filename,
+                            "path": resolved.resolved_path,
+                            "canonical_path": resolved.canonical_url_path,
+                            "cid": resolved.entry.cid,
+                            "root_cid": cid.trim(),
+                            "sha256": entry_sha,
+                            "root_sha256": root.sha256,
+                            "verified": root.verified && resolved.folders_verified,
+                            "downloads": [{
+                                "href": format!("cid://{}", resolved.entry.cid),
+                                "cid": resolved.entry.cid,
+                                "sha256": entry_sha,
+                                "path": resolved.resolved_path,
+                                "filename": resolved.entry.name,
+                                "label": resolved.entry.name,
+                            }],
+                            "files": files_list,
+                        }));
+                    }
+                    let asset = match self.download_cid_cached(
+                        &client,
+                        &resolved.entry.cid,
+                        Some(&entry_sha),
+                        None,
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => return err(e),
+                    };
+                    let ct = sniff_content_type(&asset.bytes, mime_for_path(&resolved.resolved_path));
+                    let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
+                        &asset.bytes,
+                        &ct,
+                        &site_base,
+                        &resolved.resolved_path,
+                        vp_w,
+                        scheme,
+                        Some(&client),
+                        Some(&root_list),
+                        None,
+                    );
+                    return ok(json!({
+                        "mode": "links",
+                        "kind": kind,
+                        "title": doc.title.clone().or(resolved.folder_title),
+                        "path": resolved.resolved_path,
+                        "canonical_path": resolved.canonical_url_path,
+                        "cid": resolved.entry.cid,
+                        "root_cid": cid.trim(),
+                        "sha256": asset.sha256,
+                        "root_sha256": root.sha256,
+                        "verified": root.verified && resolved.folders_verified && asset.verified,
+                        "skipped_unverified": doc.skipped_unverified,
+                        "content_type": ct,
+                        "raw_html": raw_html,
+                        "stylesheets_map": sheets_map,
+                        "render_tree": doc.to_json(),
+                        "downloads": downloads_to_json(&doc.downloads),
+                        "files": files_list,
+                    }));
+                }
+            }
+        }
+
+        // 2. Legacy v1 JSON manifest
+        let manifest = match try_parse_manifest(&root.bytes) {
+            Ok(m) => m,
+            Err(e) => return err(e),
+        };
+        if let Some(manifest) = manifest {
+            let files_list: Vec<Value> = manifest
+                .files
+                .iter()
+                .map(|(p, entry)| {
+                    json!({
+                        "path": p,
+                        "cid": entry.cid,
+                        "sha256": entry.sha256,
+                        "size": entry.size,
+                        "content_type": entry.content_type,
+                    })
+                })
+                .collect();
+            let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
+            let Some((resolved_path, entry)) = manifest.resolve(&req_path) else {
+                return ok(json!({
+                    "mode": "manifest",
+                    "kind": "not_found",
+                    "not_found": true,
+                    "single_page": false,
+                    "path": req_path,
+                    "site_base": site_base,
+                    "root_cid": cid.trim(),
+                    "root_sha256": root.sha256,
+                    "verified": root.verified,
+                    "files": files_list,
+                }));
+            };
+            let Some(entry_sha) = entry.sha256.as_deref().filter(|s| is_valid_sha256(s)) else {
+                return err(format!(
+                    "Unverified file skipped: manifest entry {resolved_path} has no pinned SHA-256 hash"
+                ));
+            };
+            let asset = match self.download_cid_cached(
+                &client,
+                &entry.cid,
+                Some(entry_sha),
+                entry.size,
+            ) {
+                Ok(d) => d,
+                Err(e) => return err(e),
+            };
+            let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
+                &asset.bytes,
+                &entry.content_type,
+                &site_base,
+                resolved_path,
+                vp_w,
+                scheme,
+                Some(&client),
+                None,
+                Some(&manifest),
+            );
+            return ok(json!({
+                "mode": "manifest",
+                "kind": kind,
+                "title": doc.title.clone().or(manifest.title.clone()),
+                "path": resolved_path,
+                "cid": entry.cid,
+                "root_cid": cid.trim(),
+                "sha256": asset.sha256,
+                "root_sha256": root.sha256,
+                "verified": root.verified && asset.verified,
+                "skipped_unverified": doc.skipped_unverified,
+                "content_type": entry.content_type,
+                "raw_html": raw_html,
+                "stylesheets_map": sheets_map,
+                "render_tree": doc.to_json(),
+                "downloads": downloads_to_json(&doc.downloads),
+                "files": files_list,
+            }));
+        }
+
+        // 3. Single-file CID
+        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
+        if req_path != "/" && req_path != "/index.html" {
+            return ok(json!({
+                "mode": "single",
+                "kind": "not_found",
+                "not_found": true,
+                "single_page": true,
+                "path": req_path,
+                "site_base": site_base,
+                "root_cid": cid.trim(),
+                "root_sha256": root.sha256,
+                "verified": root.verified,
+                "files": [],
+            }));
+        }
+        let ct = sniff_content_type(&root.bytes, &root.content_type);
+        let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
+            &root.bytes,
+            &ct,
+            &site_base,
+            "/",
+            vp_w,
+            scheme,
+            Some(&client),
+            None,
+            None,
+        );
+        ok(json!({
+            "mode": "single",
+            "kind": kind,
+            "title": doc.title.clone(),
+            "path": "/",
+            "cid": cid.trim(),
+            "root_cid": cid.trim(),
+            "sha256": root.sha256,
+            "root_sha256": root.sha256,
+            "verified": root.verified,
+            "content_type": ct,
+            "raw_html": raw_html,
+            "stylesheets_map": sheets_map,
+            "render_tree": doc.to_json(),
+            "downloads": downloads_to_json(&doc.downloads),
+            "files": [],
+        }))
+    }
+
+    fn cache_verified_font(&mut self, base64_bytes: String, expected_sha256: String) -> String {
+        let bytes = match base64_decode(&base64_bytes) {
+            Ok(b) => b,
+            Err(e) => return err(format!("invalid font base64: {e}")),
+        };
+        match self.cache_verified_font_bytes(&bytes, &expected_sha256, None) {
+            Ok((file_url, actual_sha, private_family)) => ok(json!({
+                "file_url": file_url,
+                "sha256": actual_sha,
+                "private_family": private_family,
+            })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn cache_set_dir(&mut self, dir_path: String) -> String {
+        match self
+            .disk_cache
+            .set_dir_confined(&dir_path, &self.allowed_cache_roots)
+        {
+            Ok(canon) => ok(json!({
+                "cache_dir": canon.to_string_lossy(),
+                "max_bytes": self.disk_cache.max_bytes(),
+            })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn cache_get_verified(
+        &mut self,
+        _cid: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String {
+        // Security (Finding 10): Cache is strictly content-addressed by SHA-256, never by CID alone.
+        let exp = expected_sha256.trim();
+        if !is_valid_sha256(exp) {
+            return ok(json!({ "hit": false, "corrupt": false }));
+        }
+        let asset_kind = AssetKind::from_str_lossy(&kind);
+        match self.disk_cache.get_verified(exp, None, asset_kind) {
+            CacheReadOutcome::Hit {
+                bytes,
+                sha256,
+                ext,
+                file_url,
+                font_family,
+                width,
+                height,
+            } => {
+                if matches!(asset_kind, AssetKind::Image | AssetKind::Font) {
+                    ok(json!({
+                        "hit": true,
+                        "corrupt": false,
+                        "file_url": file_url,
+                        "sha256": sha256,
+                        "ext": ext,
+                        "private_family": font_family,
+                        "width": width,
+                        "height": height,
+                    }))
+                } else {
+                    let b64 = base64_encode(&bytes);
+                    let text = String::from_utf8(bytes).ok();
+                    ok(json!({
+                        "hit": true,
+                        "corrupt": false,
+                        "file_url": file_url,
+                        "sha256": sha256,
+                        "ext": ext,
+                        "base64": b64,
+                        "text": text,
+                    }))
+                }
+            }
+            CacheReadOutcome::Miss => ok(json!({ "hit": false, "corrupt": false })),
+            CacheReadOutcome::Corrupt => ok(json!({ "hit": false, "corrupt": true })),
+        }
+    }
+
+    fn cache_put_verified(
+        &mut self,
+        _cid: String,
+        base64_bytes: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String {
+        let bytes = match base64_decode(&base64_bytes) {
+            Ok(b) => b,
+            Err(e) => return err(format!("invalid base64 payload: {e}")),
+        };
+        let asset_kind = AssetKind::from_str_lossy(&kind);
+        // Security (Finding 10): Key strictly by verified SHA-256 (pass None for CID).
+        match self
+            .disk_cache
+            .put_verified(&bytes, &expected_sha256, asset_kind, None)
+        {
+            Ok(cached) => ok(json!({
+                "file_url": cached.file_url,
+                "sha256": cached.sha256,
+                "ext": cached.ext,
+                "private_family": cached.font_family,
+                "width": cached.width,
+                "height": cached.height,
+            })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn cache_put_verified_chunks(
+        &mut self,
+        chunks_json: String,
+        expected_sha256: String,
+        kind: String,
+    ) -> String {
+        let chunks: Vec<String> = match serde_json::from_str::<Vec<String>>(&chunks_json) {
+            Ok(v) => v,
+            Err(e) => return err(format!("invalid chunks_json: {e}")),
+        };
+        let mut all_bytes: Vec<u8> = Vec::new();
+        for ch in &chunks {
+            let part = match base64_decode(ch) {
+                Ok(b) => b,
+                Err(e) => return err(format!("invalid base64 chunk: {e}")),
+            };
+            if all_bytes.len().saturating_add(part.len()) > MAX_CACHED_FILE_BYTES {
+                return err("Payload exceeds maximum cached file size".to_owned());
+            }
+            all_bytes.extend_from_slice(&part);
+        }
+        let asset_kind = AssetKind::from_str_lossy(&kind);
+        match self
+            .disk_cache
+            .put_verified(&all_bytes, &expected_sha256, asset_kind, None)
+        {
+            Ok(cached) => ok(json!({
+                "file_url": cached.file_url,
+                "sha256": cached.sha256,
+                "ext": cached.ext,
+                "private_family": cached.font_family,
+                "width": cached.width,
+                "height": cached.height,
+            })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn cache_avatar_data_url(&mut self, name: String, data_url: String) -> String {
+        let cached = match self.disk_cache.put_verified_avatar_data_url(&data_url) {
+            Ok(c) => c,
+            Err(e) => return err(e),
+        };
+        let clean_name = name.trim().to_ascii_lowercase();
+        if is_valid_lns_name(&clean_name) {
+            let mut state = self.read_persisted_json("state.json").unwrap_or_else(|| {
+                json!({
+                    "window": { "x": 120, "y": 80, "width": 1120, "height": 760 },
+                })
+            });
+            if !state.is_object() {
+                state = json!({
+                    "window": { "x": 120, "y": 80, "width": 1120, "height": 760 },
+                });
+            }
+            if let Some(obj) = state.as_object_mut() {
+                obj.remove("experimental_webkit");
+                obj.remove("reader_mode");
+                let avatars = obj
+                    .entry("avatars")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !avatars.is_object() {
+                    *avatars = Value::Object(serde_json::Map::new());
+                }
+                if let Some(map) = avatars.as_object_mut() {
+                    map.insert(clean_name.clone(), Value::String(cached.sha256.clone()));
+                    while map.len() > 256 {
+                        let Some(first_key) = map.keys().next().cloned() else {
+                            break;
+                        };
+                        if first_key == clean_name {
+                            if let Some(other_key) = map
+                                .keys()
+                                .find(|k| k.as_str() != clean_name.as_str())
+                                .cloned()
+                            {
+                                map.remove(&other_key);
+                            } else {
+                                break;
+                            }
+                        } else {
+                            map.remove(&first_key);
+                        }
+                    }
+                }
+            }
+            let _ = self.write_persisted_json("state.json", &state);
+        }
+        ok(json!({
+            "file_url": cached.file_url,
+            "sha256": cached.sha256,
+            "ext": cached.ext,
+            "width": cached.width,
+            "height": cached.height,
+            "name": if is_valid_lns_name(&clean_name) { clean_name } else { String::new() },
+        }))
+    }
+
+    fn parse_svg_bytes(&mut self, svg_text: String, default_fill: String) -> String {
+        let fill = if default_fill.trim().is_empty() {
+            "#18202c"
+        } else {
+            default_fill.trim()
+        };
+        let Some(block) = sanitize_standalone_svg(&svg_text, fill) else {
+            return err("Invalid or unsafe SVG payload");
+        };
+        let ops: Vec<Value> = block
+            .ops
+            .iter()
+            .map(|op| {
+                json!({
+                    "op": op.op,
+                    "d": op.d,
+                    "x": op.x,
+                    "y": op.y,
+                    "w": op.w,
+                    "h": op.h,
+                    "rx": op.rx,
+                    "r": op.r,
+                    "points": op.points,
+                    "fill": op.fill,
+                    "stroke": op.stroke,
+                    "stroke_width": op.stroke_width,
+                    "stroke_linecap": op.stroke_linecap,
+                    "stroke_linejoin": op.stroke_linejoin,
+                    "opacity": op.opacity,
+                })
+            })
+            .collect();
+        ok(json!({
+            "kind": "svg",
+            "alt": block.alt,
+            "natural_width": block.width,
+            "natural_height": block.height,
+            "vb_x": block.vb_x,
+            "vb_y": block.vb_y,
+            "vb_w": block.vb_w,
+            "vb_h": block.vb_h,
+            "ops": ops,
+        }))
+    }
+
     fn publish_path(&mut self, local_path: String, title: String) -> String {
         let p = local_path.trim();
         if p.is_empty() {
@@ -1078,13 +2593,23 @@ impl LnsBrowserCoreModule for LnsBrowser {
             return err("Only well-formed https:// URLs without credentials can be opened.");
         }
         #[cfg(target_os = "macos")]
-        let res = Command::new("/usr/bin/open").arg(&trimmed).spawn();
+        let res = Command::new("/usr/bin/open")
+            .arg(&trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
         #[cfg(target_os = "linux")]
-        let res = Command::new("xdg-open").arg(&trimmed).spawn();
+        let res = Command::new("xdg-open")
+            .arg(&trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
         #[cfg(target_os = "windows")]
-        let res = Command::new("cmd").args(["/C", "start", "", &trimmed]).spawn();
+        let res = open_url_windows(&trimmed);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let res: Result<(), String> = Err("Unsupported platform for opening external URLs".to_owned());
         match res {
-            Ok(_) => ok(json!({ "opened": true, "url": trimmed })),
+            Ok(()) => ok(json!({ "opened": true, "url": trimmed })),
             Err(e) => err(format!("Could not launch system browser: {e}")),
         }
     }
@@ -1114,9 +2639,6 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         match invoke_storage_module("connect", &json!([clean_id, addrs])) {
             Ok(reply) => {
-                eprintln!(
-                    "lns_browser_core: storage_module.connect({clean_id}, {addrs:?}) -> {reply}"
-                );
                 if reply["success"].as_bool() == Some(false) {
                     let detail = reply["error"]
                         .as_str()
@@ -1132,12 +2654,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
                     "reply": reply,
                 }))
             }
-            Err(e) => {
-                eprintln!(
-                    "lns_browser_core: storage_module.connect({clean_id}, {addrs:?}) FAILED: {e}"
-                );
-                err(e)
-            }
+            Err(e) => err(e),
         }
     }
 
@@ -1147,7 +2664,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
         local: String,
         chunk_size: String,
         is_private: String,
-        advertise: String,
+        _advertise: String,
     ) -> String {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
@@ -1155,40 +2672,32 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         let local_b = parse_bool_arg(&local, false);
         let chunk_i = parse_chunk_size_arg(&chunk_size, 65536);
-        let priv_b = parse_bool_arg(&is_private, false);
-        let adv_b = parse_bool_arg(&advertise, true);
+        // Security (Finding 11): Reader downloads are private by default and NEVER advertise to DHT.
+        let priv_b = parse_bool_arg(&is_private, true);
+        let adv_b = false;
         let args = json!([clean_cid, local_b, chunk_i, priv_b, adv_b]);
         relay_storage_result("downloadChunks", &args)
     }
 
-    fn storage_download_to_url(
-        &mut self,
-        cid: String,
-        file_path: String,
-        local: String,
-        chunk_size: String,
-        is_private: String,
-        advertise: String,
-    ) -> String {
-        let clean_cid = cid.trim().to_owned();
-        if !crate::storage::is_valid_cid(&clean_cid) {
-            return err(format!("invalid CID `{clean_cid}`"));
-        }
+    fn finalize_staged_download(&mut self, save_id: String, expected_sha256: String) -> String {
         let downloads_dir = match default_downloads_dir() {
             Ok(d) => d,
-            Err(e) => return err(e),
+            Err(e) => {
+                let _ = self.abort_staged_download_inner(&save_id);
+                return err(e);
+            }
         };
-        let target = match resolve_path_in_downloads(&file_path, &downloads_dir, true) {
-            Ok(p) => p,
-            Err(e) => return err(e),
-        };
-        let target_str = target.to_string_lossy().into_owned();
-        let local_b = parse_bool_arg(&local, false);
-        let chunk_i = parse_chunk_size_arg(&chunk_size, 65536);
-        let priv_b = parse_bool_arg(&is_private, false);
-        let adv_b = parse_bool_arg(&advertise, true);
-        let args = json!([clean_cid, target_str, local_b, chunk_i, priv_b, adv_b]);
-        relay_storage_result("downloadToUrl", &args)
+        match self.finalize_staged_download_in_dir(&save_id, &expected_sha256, &downloads_dir) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn abort_staged_download(&mut self, save_id: String) -> String {
+        match self.abort_staged_download_inner(&save_id) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
     }
 
     fn verify_saved_file(&mut self, file_path: String, expected_sha256: String) -> String {
@@ -1236,6 +2745,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn storage_status(&mut self) -> String {
+        let (eff_peers, using_default) = effective_storage_peers(&self.storage_peers);
         if self.storage_api.trim().is_empty() {
             return ok(json!({
                 "online": false,
@@ -1243,6 +2753,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 "storage_api": "",
                 "storage_peers": self.storage_peers,
                 "storage_peers_text": self.storage_peers.join("\n"),
+                "default_storage_peers": [DEFAULT_STORAGE_SEED_PEER],
+                "effective_storage_peers": eff_peers,
+                "using_default_storage_peers": using_default,
                 "reason": "No external Logos Storage API URL configured (use Basecamp's built-in Storage module or set one in Settings).",
             }));
         }
@@ -1253,6 +2766,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 "storage_api": self.storage_api,
                 "storage_peers": self.storage_peers,
                 "storage_peers_text": self.storage_peers.join("\n"),
+                "default_storage_peers": [DEFAULT_STORAGE_SEED_PEER],
+                "effective_storage_peers": eff_peers,
+                "using_default_storage_peers": using_default,
                 "peer_id": info["id"],
                 "mock": info["mock"].as_bool().unwrap_or(false) || info["id"].as_str() == Some("16Uiu2HAmLocalLogosStorageSeed"),
             })),
@@ -1262,6 +2778,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 "storage_api": self.storage_api,
                 "storage_peers": self.storage_peers,
                 "storage_peers_text": self.storage_peers.join("\n"),
+                "default_storage_peers": [DEFAULT_STORAGE_SEED_PEER],
+                "effective_storage_peers": eff_peers,
+                "using_default_storage_peers": using_default,
                 "reason": e,
             })),
         }
@@ -1271,10 +2790,14 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let downloads_dir = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join("Downloads").to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (eff_peers, using_default) = effective_storage_peers(&self.storage_peers);
         ok(json!({
             "storage_api": self.storage_api,
             "storage_peers": self.storage_peers,
             "storage_peers_text": self.storage_peers.join("\n"),
+            "default_storage_peers": [DEFAULT_STORAGE_SEED_PEER],
+            "effective_storage_peers": eff_peers,
+            "using_default_storage_peers": using_default,
             "downloads_dir": downloads_dir,
         }))
     }
@@ -1283,10 +2806,11 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let Ok(parsed) = serde_json::from_str::<Value>(&settings_json) else {
             return err("settings_json must be valid JSON");
         };
+        let mut next_storage_api: Option<String> = None;
         if let Some(api) = parsed["storage_api"].as_str() {
             let trimmed = api.trim();
             if trimmed.is_empty() {
-                self.storage_api.clear();
+                next_storage_api = Some(String::new());
             } else {
                 if is_port_8080_url(trimmed) {
                     return err("Port 8080 is used by the Logos Blockchain node, not Logos Storage.");
@@ -1294,13 +2818,14 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 if !is_allowed_storage_url(trimmed) {
                     return err("storage_api must start with http://127.0.0.1, http://localhost, or https://");
                 }
-                self.storage_api = trimmed.trim_end_matches('/').to_owned();
+                next_storage_api = Some(trimmed.trim_end_matches('/').to_owned());
             }
         }
+        let mut next_storage_peers: Option<Vec<String>> = None;
         if let Some(peers_text) = parsed["storage_peers_text"].as_str() {
             let lines: Vec<String> = peers_text.lines().map(ToOwned::to_owned).collect();
             match clean_peer_lines(&lines) {
-                Ok(clean) => self.storage_peers = clean,
+                Ok(clean) => next_storage_peers = Some(clean),
                 Err(e) => return err(e),
             }
         } else if let Some(arr) = parsed["storage_peers"].as_array() {
@@ -1309,9 +2834,15 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                 .collect();
             match clean_peer_lines(&lines) {
-                Ok(clean) => self.storage_peers = clean,
+                Ok(clean) => next_storage_peers = Some(clean),
                 Err(e) => return err(e),
             }
+        }
+        if let Some(api) = next_storage_api {
+            self.storage_api = api;
+        }
+        if let Some(peers) = next_storage_peers {
+            self.storage_peers = peers;
         }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
@@ -1319,226 +2850,19 @@ impl LnsBrowserCoreModule for LnsBrowser {
         self.config_get()
     }
 
-    fn site_open(&mut self, spec_json: String) -> String {
-        let Ok(v) = serde_json::from_str::<Value>(&spec_json) else {
-            return err("spec_json must be valid JSON");
-        };
-        let kind = v["kind"].as_str().unwrap_or("lns").trim().to_owned();
-        let host = v["host"].as_str().unwrap_or("").trim().to_owned();
-        let site_base = v["site_base"]
-            .as_str()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if kind == "cid" {
-                    format!("cid://{host}")
-                } else {
-                    format!("lns://{host}")
-                }
-            });
-        let onchain_html = v["html"].as_str().map(ToOwned::to_owned);
-        let onchain_links = v["links_text"].as_str().map(ToOwned::to_owned);
-        let root_cid = v["root_cid"].as_str().unwrap_or("").trim().to_owned();
-        let root_sha256 = v["root_sha256"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let site_type = v["site_type"].as_str().unwrap_or("").trim().to_owned();
-        let mode = v["mode"]
-            .as_str()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if onchain_html.is_some() {
-                    "onchain-page".to_owned()
-                } else if onchain_links.is_some() {
-                    "onchain-links".to_owned()
-                } else {
-                    "cid".to_owned()
-                }
-            });
-
-        let storage_api = v["storage_api"]
-            .as_str()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty() && is_allowed_storage_url(s) && !is_port_8080_url(s))
-            .unwrap_or_else(|| self.storage_api.clone());
-
-        let backend = v["backend"]
-            .as_str()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| matches!(s.as_str(), "basecamp" | "http" | "memory"))
-            .unwrap_or_else(|| {
-                if mode == "onchain-page" {
-                    "memory".to_owned()
-                } else if !storage_api.is_empty() {
-                    "http".to_owned()
-                } else {
-                    "basecamp".to_owned()
-                }
-            });
-
-        let initial_path = v["path"].as_str().unwrap_or("/").trim().to_owned();
-        let title = v["title"]
-            .as_str()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        let spec = SiteSpec {
-            kind,
-            host,
-            site_base,
-            mode,
-            root_cid,
-            root_sha256,
-            site_type,
-            backend,
-            storage_api,
-            onchain_html,
-            onchain_links,
-            title,
-            initial_path,
-        };
-        match self.servers.site_open(spec) {
-            Ok(info) => ok(info),
-            Err(e) => err(e),
-        }
-    }
-
-    fn site_close(&mut self, token: String) -> String {
-        let closed = self.servers.site_close(&token);
-        ok(json!({ "closed": closed, "token": token.trim() }))
-    }
-
-    fn site_close_all(&mut self) -> String {
-        let count = self.servers.site_close_all();
-        ok(json!({ "closed_count": count }))
-    }
-
-    fn site_blob_ready(
+    fn download_verified_file(
         &mut self,
         cid: String,
-        tmp_path: String,
-        ok_flag: String,
-        err_msg: String,
-    ) -> String {
-        let is_ok = parse_bool_arg(&ok_flag, false);
-        let matched = self
-            .servers
-            .site_blob_ready(cid.trim(), tmp_path.trim(), is_ok, err_msg.trim());
-        ok(json!({ "matched": matched, "cid": cid.trim() }))
-    }
-
-    fn site_stats(&mut self, token: String) -> String {
-        match self.servers.site_stats(&token) {
-            Ok(v) => ok(v),
-            Err(e) => err(e),
-        }
-    }
-
-    fn site_poll_events(&mut self, token: String) -> String {
-        match self.servers.site_poll_events(&token) {
-            Ok(v) => ok(v),
-            Err(e) => err(e),
-        }
-    }
-
-    fn site_download_file(
-        &mut self,
-        token: String,
-        cid: String,
-        rel_path: String,
+        expected_sha256: String,
         filename: String,
     ) -> String {
-        let (resolved_cid, expected_sha, final_name, backend, storage_api) =
-            if !token.trim().is_empty() {
-                match self
-                    .servers
-                    .resolve_site_download(&token, &cid, &rel_path, &filename)
-                {
-                    Ok(t) => t,
-                    Err(e) => return err(e),
-                }
-            } else {
-                let clean_cid = cid.trim().to_owned();
-                if !crate::storage::is_valid_cid(&clean_cid) {
-                    return err(format!("invalid CID `{clean_cid}`"));
-                }
-                let fname = if filename.trim().is_empty() {
-                    format!("{}.bin", &clean_cid[..clean_cid.len().min(12)])
-                } else {
-                    filename.trim().to_owned()
-                };
-                let b = if !self.storage_api.is_empty() {
-                    "http".to_owned()
-                } else {
-                    "basecamp".to_owned()
-                };
-                (clean_cid, String::new(), fname, b, self.storage_api.clone())
-            };
-
         let downloads_dir = match default_downloads_dir() {
             Ok(d) => d,
             Err(e) => return err(e),
         };
-        if let Err(e) = validate_download_filename(&final_name) {
-            return err(e);
-        }
-        let candidate = downloads_dir.join(&final_name);
-        let target = match resolve_path_in_downloads(&candidate.to_string_lossy(), &downloads_dir, true) {
-            Ok(p) => p,
-            Err(e) => return err(e),
-        };
-        let target_str = target.to_string_lossy().into_owned();
-
-        if backend == "http" && !storage_api.is_empty() {
-            let client = StorageClient::new(&storage_api);
-            let exp_opt = if expected_sha.is_empty() {
-                None
-            } else {
-                Some(expected_sha.as_str())
-            };
-            let dl = match client.download(&resolved_cid, exp_opt, None) {
-                Ok(d) => d,
-                Err(e) => return err(e),
-            };
-            if let Err(e) = fs::write(&target, &dl.bytes) {
-                return err(format!("Failed to write download to {target_str}: {e}"));
-            }
-            return ok(json!({
-                "mode": "http",
-                "done": true,
-                "cid": resolved_cid,
-                "sha256": dl.sha256,
-                "verified": dl.verified,
-                "path": target_str,
-                "filename": final_name,
-                "size": dl.bytes.len(),
-            }));
-        }
-
-        // Basecamp storage_module mode: invoke downloadToUrl directly from Rust core
-        let args = json!([resolved_cid, target_str, false, 65536i64, false, true]);
-        match invoke_storage_module("downloadToUrl", &args) {
-            Ok(reply) => {
-                if reply["success"].as_bool() == Some(false) {
-                    let detail = reply["error"]
-                        .as_str()
-                        .or_else(|| reply["message"].as_str())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| reply.to_string());
-                    return err(format!("storage_module.downloadToUrl refused: {detail}"));
-                }
-                ok(json!({
-                    "mode": "basecamp",
-                    "done": false,
-                    "cid": resolved_cid,
-                    "sha256": expected_sha,
-                    "path": target_str,
-                    "filename": final_name,
-                }))
-            }
+        match self.download_verified_file_in_dir(&cid, &expected_sha256, &filename, &downloads_dir)
+        {
+            Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
@@ -1663,6 +2987,23 @@ impl LnsBrowserCoreModule for LnsBrowser {
         ok(val)
     }
 
+    fn history_remove(&mut self, url: String) -> String {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return err("history_remove requires non-empty `url`");
+        }
+        let mut existing = self
+            .read_persisted_json("history.json")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        existing.retain(|e| e["url"].as_str() != Some(clean_url));
+        let val = Value::Array(existing);
+        if let Err(e) = self.write_persisted_json("history.json", &val) {
+            return err(e);
+        }
+        ok(val)
+    }
+
     fn history_clear(&mut self) -> String {
         let empty = Value::Array(Vec::new());
         if let Err(e) = self.write_persisted_json("history.json", &empty) {
@@ -1672,12 +3013,60 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn browser_state_get(&mut self) -> String {
-        let state = self.read_persisted_json("state.json").unwrap_or_else(|| {
+        let mut state = self.read_persisted_json("state.json").unwrap_or_else(|| {
             json!({
                 "window": { "x": 120, "y": 80, "width": 1120, "height": 760 },
-                "reader_mode": false,
             })
         });
+        let mut resolved_avatars = serde_json::Map::new();
+        let mut clean_verified_sites = serde_json::Map::new();
+        if let Some(obj) = state.as_object_mut() {
+            obj.remove("experimental_webkit");
+            obj.remove("reader_mode");
+            let seeded = obj
+                .get("favorites_seeded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            obj.insert("favorites_seeded".to_owned(), Value::Bool(seeded));
+            if let Some(av_map) = obj.get("avatars").and_then(Value::as_object) {
+                for (name, sha_val) in av_map {
+                    if !is_valid_lns_name(name) {
+                        continue;
+                    }
+                    let Some(sha) = sha_val.as_str().filter(|s| is_valid_sha256(s)) else {
+                        continue;
+                    };
+                    if let CacheReadOutcome::Hit {
+                        file_url,
+                        width,
+                        height,
+                        ..
+                    } = self.disk_cache.get_verified(sha, None, AssetKind::Image)
+                    {
+                        let dims_ok = matches!(
+                            (width, height),
+                            (Some(w), Some(h)) if w > 0 && h > 0 && w <= MAX_AVATAR_DIM && h <= MAX_AVATAR_DIM
+                        );
+                        if dims_ok && file_url.starts_with("file://") {
+                            resolved_avatars.insert(name.clone(), Value::String(file_url));
+                        }
+                    }
+                }
+            }
+            obj.insert("avatar_urls".to_owned(), Value::Object(resolved_avatars));
+
+            if let Some(vs_map) = obj.get("last_verified_sites").and_then(Value::as_object) {
+                for (name, entry) in vs_map {
+                    if let Some(clean_rec) = sanitize_verified_site_record(name, entry) {
+                        clean_verified_sites.insert(name.to_ascii_lowercase(), clean_rec);
+                    }
+                }
+            }
+            obj.insert(
+                "last_verified_sites".to_owned(),
+                Value::Object(clean_verified_sites),
+            );
+        }
         ok(state)
     }
 
@@ -1688,9 +3077,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let mut current = self.read_persisted_json("state.json").unwrap_or_else(|| {
             json!({
                 "window": { "x": 120, "y": 80, "width": 1120, "height": 760 },
-                "reader_mode": false,
             })
         });
+        if let Some(obj) = current.as_object_mut() {
+            obj.remove("experimental_webkit");
+            obj.remove("reader_mode");
+        }
         if let Some(win) = parsed.get("window").and_then(Value::as_object) {
             let x = win
                 .get("x")
@@ -1714,13 +3106,475 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 .clamp(480, 2560);
             current["window"] = json!({ "x": x, "y": y, "width": w, "height": h });
         }
-        if let Some(rm) = parsed.get("reader_mode").and_then(Value::as_bool) {
-            current["reader_mode"] = Value::Bool(rm);
+        if let Some(seeded) = parsed.get("favorites_seeded").and_then(Value::as_bool) {
+            current["favorites_seeded"] = Value::Bool(seeded);
+        }
+        if let Some(clear_name) = parsed.get("clear_avatar_name").and_then(Value::as_str) {
+            let clean = clear_name.trim().to_ascii_lowercase();
+            if is_valid_lns_name(&clean) {
+                if let Some(map) = current.get_mut("avatars").and_then(Value::as_object_mut) {
+                    map.remove(&clean);
+                }
+            }
+        }
+        if let Some(rec) = parsed.get("record_verified_site").filter(|v| v.is_object()) {
+            let raw_name = rec["name"].as_str().unwrap_or("");
+            if let Some(clean_rec) = sanitize_verified_site_record(raw_name, rec) {
+                let clean_name = clean_rec["name"].as_str().unwrap_or("").to_owned();
+                if let Some(obj) = current.as_object_mut() {
+                    let sites = obj
+                        .entry("last_verified_sites")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if !sites.is_object() {
+                        *sites = Value::Object(serde_json::Map::new());
+                    }
+                    if let Some(map) = sites.as_object_mut() {
+                        map.insert(clean_name.clone(), clean_rec);
+                        while map.len() > 256 {
+                            let Some(oldest_key) = map
+                                .iter()
+                                .filter(|(k, _)| k.as_str() != clean_name.as_str())
+                                .min_by_key(|(_, v)| v["verified_at"].as_u64().unwrap_or(0))
+                                .map(|(k, _)| k.clone())
+                            else {
+                                break;
+                            };
+                            map.remove(&oldest_key);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(clear_site) = parsed
+            .get("clear_verified_site_name")
+            .and_then(Value::as_str)
+        {
+            let clean = clear_site.trim().to_ascii_lowercase();
+            if is_valid_lns_name(&clean) {
+                if let Some(map) = current
+                    .get_mut("last_verified_sites")
+                    .and_then(Value::as_object_mut)
+                {
+                    map.remove(&clean);
+                }
+            }
         }
         if let Err(e) = self.write_persisted_json("state.json", &current) {
             return err(e);
         }
         ok(current)
+    }
+}
+
+fn sanitize_verified_site_record(raw_name: &str, entry: &Value) -> Option<Value> {
+    let clean_name = raw_name.trim().to_ascii_lowercase();
+    if !is_valid_lns_name(&clean_name) {
+        return None;
+    }
+    let root_cid = entry["root_cid"]
+        .as_str()
+        .or_else(|| entry["rootCid"].as_str())
+        .map(str::trim)?;
+    if !crate::storage::is_valid_cid(root_cid) {
+        return None;
+    }
+    let root_sha = entry["root_sha256"]
+        .as_str()
+        .or_else(|| entry["rootSha256"].as_str())
+        .map(str::trim)?;
+    if !is_valid_sha256(root_sha) {
+        return None;
+    }
+    let mode_raw = entry["mode"].as_str().unwrap_or("single").trim().to_ascii_lowercase();
+    let mode = match mode_raw.as_str() {
+        "links" => "links",
+        "manifest" => "manifest",
+        _ => "single",
+    };
+    let site_type: String = entry["site_type"]
+        .as_str()
+        .or_else(|| entry["siteType"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let verified_at = entry["verified_at"]
+        .as_u64()
+        .or_else(|| entry["verifiedAt"].as_u64())
+        .unwrap_or(0);
+    Some(json!({
+        "name": clean_name,
+        "root_cid": root_cid,
+        "root_sha256": root_sha.to_ascii_lowercase(),
+        "mode": mode,
+        "site_type": site_type,
+        "verified_at": verified_at,
+    }))
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_windows(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed with code {ret}"))
+    }
+}
+
+impl LnsBrowser {
+    fn download_verified_file_in_dir(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        filename: &str,
+        downloads_dir: &Path,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim().to_owned();
+        if !crate::storage::is_valid_cid(&clean_cid) {
+            return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        let exp_sha = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp_sha) {
+            return Err(
+                "Unverified file skipped: download requires a pinned 64-hex SHA-256 hash"
+                    .to_owned(),
+            );
+        }
+        let final_name = filename.trim().to_owned();
+        validate_download_filename(&final_name)?;
+        let candidate = downloads_dir.join(&final_name);
+        let target = resolve_path_in_downloads(&candidate.to_string_lossy(), downloads_dir, true)?;
+        let target_str = target.to_string_lossy().into_owned();
+
+        if !self.storage_api.is_empty() {
+            let client = StorageClient::new(&self.storage_api);
+            let dl = client.download(&clean_cid, Some(&exp_sha), None)?;
+            if !dl.verified || dl.sha256 != exp_sha {
+                return Err("Unverified file skipped: download could not be verified".to_owned());
+            }
+            // Write into private cache staging file, re-check SHA-256, then move to ~/Downloads
+            if let Ok(staging_path) = self.disk_cache.allocate_download_staging_path() {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staging_path)
+                    .map_err(|e| format!("Failed to create staging file: {e}"))?;
+                if let Err(e) = f.write_all(&dl.bytes).and_then(|_| f.flush()) {
+                    drop(f);
+                    let _ = fs::remove_file(&staging_path);
+                    return Err(format!("Failed to write staging file: {e}"));
+                }
+                drop(f);
+                let staged_sha = match hash_regular_file_sha256(&staging_path) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = fs::remove_file(&staging_path);
+                        return Err(e);
+                    }
+                };
+                if staged_sha != exp_sha {
+                    let _ = fs::remove_file(&staging_path);
+                    return Err("SHA-256 mismatch on staged download".to_owned());
+                }
+                if let Err(e) = move_verified_staging_to_downloads(&staging_path, &target) {
+                    let _ = fs::remove_file(&staging_path);
+                    return Err(e);
+                }
+            } else {
+                // Disk cache unconfigured: bytes are ALREADY verified in memory by StorageClient
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map_err(|e| format!("Failed to write download to {target_str}: {e}"))?;
+                if let Err(e) = f.write_all(&dl.bytes).and_then(|_| f.flush()) {
+                    drop(f);
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("Failed to write download to {target_str}: {e}"));
+                }
+            }
+            return Ok(json!({
+                "mode": "http",
+                "done": true,
+                "cid": clean_cid,
+                "sha256": dl.sha256,
+                "verified": true,
+                "path": target_str,
+                "filename": final_name,
+                "size": dl.bytes.len(),
+            }));
+        }
+
+        // Security (New 1 / Finding 6): Basecamp storage_module writes ONLY into a private temp
+        // staging file inside the plugin cache directory — NEVER into ~/Downloads before SHA-256 verification.
+        if self.pending_saves.len() >= 32 {
+            return Err("Too many concurrent downloads in progress".to_owned());
+        }
+        let staging_path = self.disk_cache.allocate_download_staging_path()?;
+        let staging_str = staging_path.to_string_lossy().into_owned();
+        let args = json!([clean_cid, staging_str, false, 65536i64, true, false]);
+        match invoke_storage_module("downloadToUrl", &args) {
+            Ok(reply) => {
+                if reply["success"].as_bool() == Some(false) {
+                    let _ = fs::remove_file(&staging_path);
+                    let detail = reply["error"]
+                        .as_str()
+                        .or_else(|| reply["message"].as_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| reply.to_string());
+                    return Err(format!("storage_module.downloadToUrl refused: {detail}"));
+                }
+                self.save_seq = self.save_seq.wrapping_add(1);
+                let save_id = format!("save-{}-{}", std::process::id(), self.save_seq);
+                let session_id = reply["value"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&clean_cid)
+                    .to_owned();
+                self.pending_saves.insert(
+                    save_id.clone(),
+                    PendingSave {
+                        cid: clean_cid.clone(),
+                        expected_sha256: exp_sha.clone(),
+                        staging_path,
+                        target_path: target,
+                        filename: final_name.clone(),
+                    },
+                );
+                Ok(json!({
+                    "mode": "basecamp",
+                    "done": false,
+                    "save_id": save_id,
+                    "session_id": session_id,
+                    "cid": clean_cid,
+                    "sha256": exp_sha,
+                    "path": target_str,
+                    "filename": final_name,
+                }))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staging_path);
+                Err(e)
+            }
+        }
+    }
+
+    fn finalize_staged_download_in_dir(
+        &mut self,
+        save_id: &str,
+        expected_sha256: &str,
+        downloads_dir: &Path,
+    ) -> Result<Value, String> {
+        let key = save_id.trim();
+        let Some(sv) = self.pending_saves.remove(key) else {
+            return Err("Unknown or expired staged download".to_owned());
+        };
+        let exp = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp) || exp != sv.expected_sha256 {
+            let _ = fs::remove_file(&sv.staging_path);
+            return Err(
+                "Unverified file skipped: staged download SHA-256 pin mismatch (deleted staging file)"
+                    .to_owned(),
+            );
+        }
+        let resolved_staging = match self.disk_cache.validate_staging_path(&sv.staging_path) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&sv.staging_path);
+                return Err(e);
+            }
+        };
+        let actual = match hash_regular_file_sha256(&resolved_staging) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&resolved_staging);
+                return Err(e);
+            }
+        };
+        if actual != sv.expected_sha256 {
+            let _ = fs::remove_file(&resolved_staging);
+            return Err(format!(
+                "SHA-256 mismatch for staged download: expected {}, got {actual} (deleted tampered staging file; nothing written to Downloads)",
+                sv.expected_sha256
+            ));
+        }
+        let target = match resolve_path_in_downloads(
+            &sv.target_path.to_string_lossy(),
+            downloads_dir,
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&resolved_staging);
+                return Err(e);
+            }
+        };
+        if let Err(e) = move_verified_staging_to_downloads(&resolved_staging, &target) {
+            let _ = fs::remove_file(&resolved_staging);
+            return Err(e);
+        }
+        Ok(json!({
+            "verified": true,
+            "sha256": actual,
+            "path": target.to_string_lossy(),
+            "filename": sv.filename,
+        }))
+    }
+
+    fn abort_staged_download_inner(&mut self, save_id: &str) -> Result<Value, String> {
+        let key = save_id.trim();
+        if let Some(sv) = self.pending_saves.remove(key) {
+            let _ = fs::remove_file(&sv.staging_path);
+            return Ok(json!({ "aborted": true, "save_id": key }));
+        }
+        Ok(json!({ "aborted": false, "save_id": key }))
+    }
+}
+
+struct PageAssetBudget {
+    image_pixels_used: u64,
+    svg_ops_used: usize,
+    svg_path_bytes_used: usize,
+}
+
+fn count_node_svg_work(root: &RenderNode) -> (usize, usize) {
+    let mut ops = 0usize;
+    let mut path_bytes = 0usize;
+    let mut stack: Vec<&RenderNode> = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == "svg" {
+            for op in &node.ops {
+                ops = ops.saturating_add(1);
+                let b = op.d.as_deref().map(str::len).unwrap_or(0)
+                    + op.points.as_deref().map(str::len).unwrap_or(0);
+                path_bytes = path_bytes.saturating_add(b);
+            }
+        }
+        if let Some(ref sum) = node.summary {
+            stack.push(sum.as_ref());
+        }
+        for ch in &node.children {
+            stack.push(ch);
+        }
+    }
+    (ops, path_bytes)
+}
+
+fn trim_svg_block_to_budget(
+    mut block: RenderBlock,
+    budget: &mut PageAssetBudget,
+    truncated: &mut bool,
+) -> Option<RenderBlock> {
+    if budget.svg_ops_used >= MAX_PAGE_SVG_OPS
+        || budget.svg_path_bytes_used >= MAX_PAGE_SVG_PATH_BYTES
+    {
+        *truncated = true;
+        return None;
+    }
+    let mut kept = Vec::new();
+    for op in block.ops {
+        if budget.svg_ops_used >= MAX_PAGE_SVG_OPS {
+            *truncated = true;
+            break;
+        }
+        let op_bytes = op.d.as_deref().map(str::len).unwrap_or(0)
+            + op.points.as_deref().map(str::len).unwrap_or(0);
+        if budget.svg_path_bytes_used.saturating_add(op_bytes) > MAX_PAGE_SVG_PATH_BYTES {
+            *truncated = true;
+            break;
+        }
+        budget.svg_ops_used += 1;
+        budget.svg_path_bytes_used = budget.svg_path_bytes_used.saturating_add(op_bytes);
+        kept.push(op);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    block.ops = kept;
+    Some(block)
+}
+
+fn apply_svg_block_to_node(node: &mut RenderNode, block: RenderBlock) {
+    node.kind = "svg".to_owned();
+    node.file_url = None;
+    node.data_uri = None;
+    if node.natural_width.is_none() {
+        node.natural_width = block.width;
+    }
+    if node.natural_height.is_none() {
+        node.natural_height = block.height;
+    }
+    node.vb_x = block.vb_x;
+    node.vb_y = block.vb_y;
+    node.vb_w = block.vb_w;
+    node.vb_h = block.vb_h;
+    node.ops = block.ops;
+}
+
+fn apply_image_assets_to_node(
+    root: &mut RenderNode,
+    file_urls: &HashMap<String, (String, u32, u32)>,
+    svg_blocks: &HashMap<String, RenderBlock>,
+) {
+    let mut stack: Vec<&mut RenderNode> = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == "image" && node.file_url.is_none() {
+            let key = node
+                .src_path
+                .clone()
+                .or_else(|| node.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                .unwrap_or_default();
+            if let Some(block) = svg_blocks.get(&key) {
+                apply_svg_block_to_node(node, block.clone());
+            } else if let Some((url, w, h)) = file_urls.get(&key) {
+                node.file_url = Some(url.clone());
+                node.data_uri = None;
+                if node.natural_width.is_none() {
+                    node.natural_width = Some(*w);
+                }
+                if node.natural_height.is_none() {
+                    node.natural_height = Some(*h);
+                }
+            }
+        }
+        if let Some(ref mut sum) = node.summary {
+            stack.push(sum.as_mut());
+        }
+        for ch in node.children.iter_mut().rev() {
+            stack.push(ch);
+        }
     }
 }
 
@@ -1743,7 +3597,6 @@ fn parse_chunk_size_arg(raw: &str, default: i64) -> i64 {
 fn relay_storage_result(method: &str, args: &Value) -> String {
     match invoke_storage_module(method, args) {
         Ok(reply) => {
-            eprintln!("lns_browser_core: storage_module.{method}({args}) -> {reply}");
             if reply["success"].as_bool() == Some(false) {
                 let detail = reply["error"]
                     .as_str()
@@ -1759,10 +3612,7 @@ fn relay_storage_result(method: &str, args: &Value) -> String {
                 ok(reply)
             }
         }
-        Err(e) => {
-            eprintln!("lns_browser_core: storage_module.{method}({args}) FAILED: {e}");
-            err(e)
-        }
+        Err(e) => err(e),
     }
 }
 
@@ -1787,13 +3637,23 @@ fn invoke_storage_module(method: &str, args: &Value) -> Result<Value, String> {
         }
     });
 
+    let timeout = Duration::from_secs(storage_method_timeout_secs(method));
     proxy
-        .call_json_with_timeout(method, args, Duration::from_secs(15))
+        .call_json_with_timeout(method, args, timeout)
         .map_err(|e| format!("storage_module.{method} SDK error: {e}"))
 }
 
 #[cfg(test)]
+thread_local! {
+    static TEST_LAST_STORAGE_CALL: std::cell::RefCell<Option<(String, Value)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 fn invoke_storage_module(method: &str, args: &Value) -> Result<Value, String> {
+    TEST_LAST_STORAGE_CALL.with(|cell| {
+        *cell.borrow_mut() = Some((method.to_owned(), args.clone()));
+    });
     Ok(json!({ "success": true, "value": format!("mock-{method}"), "args": args }))
 }
 
@@ -1925,11 +3785,18 @@ mod tests {
         assert!(bad_res.unwrap_err().contains("SHA-256 mismatch"));
         assert!(!ok_path.exists());
 
+        // Missing SHA-256 also fails AND deletes the unverified file (Finding 6)
+        fs::write(&ok_path, payload).unwrap();
+        let unpinned_res = verify_saved_file_in_dir(&ok_path.to_string_lossy(), "", &dl_dir);
+        assert!(unpinned_res.is_err());
+        assert!(unpinned_res.unwrap_err().contains("Unverified file skipped"));
+        assert!(!ok_path.exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn round6_site_api_and_persistence_bookmarks_history_window_state() {
+    fn persistence_bookmarks_history_window_state() {
         let unique = format!(
             "lns-r6-core-test-{}-{}",
             std::process::id(),
@@ -1944,44 +3811,13 @@ mod tests {
             storage_peers: Vec::new(),
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
-            servers: SiteServerManager::with_cache_dir(
-                cfg_dir.join("cache"),
-                default_basecamp_downloader(),
-            ),
+            disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
+            allowed_cache_roots: vec![cfg_dir.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
         };
 
-        // 1. site_open / site_stats / site_poll_events / site_close
-        let open_raw = m.site_open(
-            json!({
-                "kind": "lns",
-                "host": "helloworld",
-                "site_base": "lns://helloworld",
-                "mode": "onchain-page",
-                "html": "<html><head><title>Hello</title></head><body><h1>World</h1></body></html>",
-                "path": "/"
-            })
-            .to_string(),
-        );
-        let open_v: Value = serde_json::from_str(&open_raw).unwrap();
-        assert_eq!(open_v["success"], true);
-        let tok = open_v["value"]["token"].as_str().unwrap().to_owned();
-        assert_eq!(tok.len(), 32);
-        assert!(open_v["value"]["entry_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://127.0.0.1:"));
-
-        let stats_v: Value = serde_json::from_str(&m.site_stats(tok.clone())).unwrap();
-        assert_eq!(stats_v["success"], true);
-        assert_eq!(stats_v["value"]["mode"], "onchain-page");
-        assert_eq!(stats_v["value"]["verified"], true);
-
-        let close_v: Value = serde_json::from_str(&m.site_close(tok.clone())).unwrap();
-        assert_eq!(close_v["success"], true);
-        assert_eq!(close_v["value"]["closed"], true);
-        assert_eq!(m.servers.active_count(), 0);
-
-        // 2. Bookmarks persistence
+        // 1. Bookmarks persistence
         let bm_set: Value = serde_json::from_str(&m.bookmarks_set(
             json!([
                 { "url": "lns://nameswallet", "title": "Names Wallet", "name": "nameswallet", "added_at": 1700000000 }
@@ -1994,7 +3830,7 @@ mod tests {
         assert_eq!(bm_get["value"].as_array().unwrap().len(), 1);
         assert_eq!(bm_get["value"][0]["url"], "lns://nameswallet");
 
-        // 3. History persistence + deduplication + clear
+        // 2. History persistence + deduplication + clear
         let _ = m.history_add(
             json!({ "url": "lns://nameswallet", "title": "Home", "name": "nameswallet", "visited_at": 100 }).to_string(),
         );
@@ -2012,10 +3848,11 @@ mod tests {
         let cleared: Value = serde_json::from_str(&m.history_clear()).unwrap();
         assert_eq!(cleared["value"].as_array().unwrap().len(), 0);
 
-        // 4. Browser window geometry & reader_mode persistence + clamping
+        // 3. Browser window geometry persistence + clamping (no webkit/reader_mode flags)
         let st_set: Value = serde_json::from_str(&m.browser_state_set(
             json!({
                 "window": { "x": 240, "y": 90, "width": 1280, "height": 840 },
+                "experimental_webkit": true,
                 "reader_mode": true
             })
             .to_string(),
@@ -2025,8 +3862,886 @@ mod tests {
         let st_get: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
         assert_eq!(st_get["value"]["window"]["width"], 1280);
         assert_eq!(st_get["value"]["window"]["height"], 840);
-        assert_eq!(st_get["value"]["reader_mode"], true);
+        assert!(st_get["value"].get("experimental_webkit").is_none());
+        assert!(st_get["value"].get("reader_mode").is_none());
 
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn native_static_profile_core_methods_render_and_cache_font() {
+        let unique = format!(
+            "lns-native-static-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cfg_dir = std::env::temp_dir().join(unique);
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(cfg_dir.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
+            allowed_cache_roots: vec![cfg_dir.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. render_static_page resolves linked CSS + media query + dark scheme
+        let html = r#"<!doctype html><html><head><title>Native</title><link rel="stylesheet" href="./s.css"></head><body><div class="box"><p>Hello</p></div></body></html>"#;
+        let sheets = json!({
+            "/s.css": ":root { --c: #111111; } @media (prefers-color-scheme: dark) { :root { --c: #f8fafc; } } body { color: var(--c); } .box { padding: 12px; }"
+        })
+        .to_string();
+        let raw = m.render_static_page(
+            html.to_owned(),
+            sheets,
+            "lns://demo".to_owned(),
+            "/index.html".to_owned(),
+            "900".to_owned(),
+            "dark".to_owned(),
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["value"]["title"], "Native");
+        assert_eq!(parsed["value"]["color_scheme"], "dark");
+        assert_eq!(parsed["value"]["page_color"], "#f8fafc");
+        assert_eq!(parsed["value"]["root"]["children"][0]["style"]["padding_top"], 12.0);
+
+        // 2. cache_verified_font accepts valid SFNT TTF + matching SHA-256 (returning isolated private_family) and rejects bad magic or hash
+        let valid_ttf = crate::cache::build_minimal_sfnt_ttf_for_test("NativeSiteDisplay");
+        let good_sha = sha256_hex(&valid_ttf);
+        let b64 = base64_encode(&valid_ttf);
+        let ok_font: Value =
+            serde_json::from_str(&m.cache_verified_font(b64.clone(), good_sha.clone())).unwrap();
+        assert_eq!(ok_font["success"], true);
+        assert!(ok_font["value"]["file_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(".ttf"));
+        assert_eq!(
+            ok_font["value"]["private_family"].as_str(),
+            Some(format!("lns-{}", &good_sha[..12]).as_str())
+        );
+
+        let bad_hash: Value =
+            serde_json::from_str(&m.cache_verified_font(b64, "0".repeat(64))).unwrap();
+        assert_eq!(bad_hash["success"], false);
+
+        let bad_magic: Value =
+            serde_json::from_str(&m.cache_verified_font(base64_encode(b"<script>"), String::new()))
+                .unwrap();
+        assert_eq!(bad_magic["success"], false);
+
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn round_native_2_image_nodes_use_file_urls_never_data_urls_and_svg_bytes_parse_cleanly() {
+        let unique = format!(
+            "lns-native-2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let plugin_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let cache_dir = plugin_dir.join("lns_browser").join("cache");
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(plugin_dir.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::unconfigured(),
+            allowed_cache_roots: vec![plugin_dir.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. cache_set_dir rejects traversal and creates valid cache dir inside plugin folder
+        let bad_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(format!("{}/../escape", cache_dir.display())),
+        )
+        .unwrap();
+        assert_eq!(bad_dir["success"], false);
+
+        let ok_dir: Value =
+            serde_json::from_str(&m.cache_set_dir(cache_dir.to_string_lossy().into_owned()))
+                .unwrap();
+        assert_eq!(ok_dir["success"], true);
+        assert!(cache_dir.is_dir());
+
+        // 2. render_static_page turns inline data:image/gif into a verified file:// URL (NEVER a data: URL!)
+        let html = include_str!("../../../../examples/static-profile/index.html");
+        let raw = m.render_static_page(
+            html.to_owned(),
+            "{}".to_owned(),
+            "lns://demo".to_owned(),
+            "/index.html".to_owned(),
+            "1024".to_owned(),
+            "light".to_owned(),
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["success"], true);
+
+        fn find_first_image(node: &Value) -> Option<&Value> {
+            if node["kind"].as_str() == Some("image") {
+                return Some(node);
+            }
+            if let Some(arr) = node["children"].as_array() {
+                for ch in arr {
+                    if let Some(found) = find_first_image(ch) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        let img_node = find_first_image(&parsed["value"]["root"]).expect("image node in demo page");
+        let file_url = img_node["file_url"].as_str().expect("file_url on image node");
+        assert!(file_url.starts_with("file://"), "expected file:// URL, got {file_url}");
+        assert!(file_url.ends_with(".gif"), "expected sniffed .gif extension, got {file_url}");
+        assert!(img_node["data_uri"].is_null(), "image node JSON must NOT carry a data: URL");
+        assert!(
+            !raw.contains("data:image/"),
+            "rendered static document JSON must never contain data:image/ URLs"
+        );
+
+        // 3. cache_put_verified rejects unverified bytes and caches verified PNG by sha256
+        let png = [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let png_b64 = base64_encode(&png);
+        let png_sha = sha256_hex(&png);
+        let cid = "z4W2jVerifiedPng00000000000000000000000000000000";
+
+        let unverified: Value = serde_json::from_str(&m.cache_put_verified(
+            cid.to_owned(),
+            png_b64.clone(),
+            String::new(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(unverified["success"], false);
+
+        let wrong_sha: Value = serde_json::from_str(&m.cache_put_verified(
+            cid.to_owned(),
+            png_b64.clone(),
+            "0".repeat(64),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(wrong_sha["success"], false);
+
+        let put_ok: Value = serde_json::from_str(&m.cache_put_verified(
+            cid.to_owned(),
+            png_b64,
+            png_sha.clone(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(put_ok["success"], true);
+        let put_url = put_ok["value"]["file_url"].as_str().unwrap();
+        assert!(put_url.starts_with("file://"));
+        assert!(put_url.ends_with(&format!("{png_sha}.png")));
+
+        // cache_get_verified hits strictly by sha256 and misses when sha256 is empty
+        let miss_by_cid_only: Value = serde_json::from_str(&m.cache_get_verified(
+            cid.to_owned(),
+            String::new(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(miss_by_cid_only["value"]["hit"], false);
+
+        let hit: Value = serde_json::from_str(&m.cache_get_verified(
+            cid.to_owned(),
+            png_sha.clone(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(hit["success"], true);
+        assert_eq!(hit["value"]["hit"], true);
+        assert_eq!(hit["value"]["file_url"], put_url);
+
+        // Tamper with cached file -> cache_get_verified reports corrupt and deletes file
+        let cached_file = cache_dir.join(format!("{png_sha}.png"));
+        fs::write(&cached_file, b"\x89PNG\r\n\x1a\nTAMPERED").unwrap();
+        let corrupt: Value = serde_json::from_str(&m.cache_get_verified(
+            cid.to_owned(),
+            png_sha,
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(corrupt["success"], true);
+        assert_eq!(corrupt["value"]["hit"], false);
+        assert_eq!(corrupt["value"]["corrupt"], true);
+        assert!(!cached_file.exists());
+
+        // 4. parse_svg_bytes parses examples/static-profile/mark.svg cleanly
+        let svg_src = include_str!("../../../../examples/static-profile/mark.svg");
+        let svg_res: Value =
+            serde_json::from_str(&m.parse_svg_bytes(svg_src.to_owned(), "#1b1a17".to_owned()))
+                .unwrap();
+        assert_eq!(svg_res["success"], true);
+        assert_eq!(svg_res["value"]["kind"], "svg");
+        assert_eq!(svg_res["value"]["natural_width"], 28);
+        assert_eq!(svg_res["value"]["natural_height"], 28);
+        assert!(svg_res["value"]["ops"].as_array().unwrap().len() >= 2);
+
+        let _ = fs::remove_dir_all(&plugin_dir);
+    }
+
+    #[test]
+    fn security_finding6_unverified_root_subresources_and_downloads_are_refused() {
+        let mut m = LnsBrowser {
+            storage_api: "http://127.0.0.1:9".to_owned(),
+            storage_peers: Vec::new(),
+            config_path: None,
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::unconfigured(),
+            allowed_cache_roots: Vec::new(),
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+        let cid = "z4W2jUnverifiedTest000000000000000000000000000000".to_owned();
+
+        let r1: Value = serde_json::from_str(&m.fetch_site(
+            cid.clone(),
+            String::new(),
+            "lns://demo".to_owned(),
+            "/".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r1["success"], false);
+        assert!(r1["error"].as_str().unwrap().contains("Unverified file skipped"));
+
+        let r2: Value = serde_json::from_str(&m.fetch_static_site(
+            cid.clone(),
+            "not-a-sha256".to_owned(),
+            "lns://demo".to_owned(),
+            "/".to_owned(),
+            "960".to_owned(),
+            "light".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r2["success"], false);
+        assert!(r2["error"].as_str().unwrap().contains("Unverified file skipped"));
+
+        let r3: Value = serde_json::from_str(&m.download_verified_file(
+            cid.clone(),
+            String::new(),
+            "app.lgx".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r3["success"], false);
+        assert!(r3["error"].as_str().unwrap().contains("Unverified file skipped"));
+
+        // resolve_asset_target refuses unpinned cid:// subresources and unpinned links entries
+        let client = m.client();
+        let unpinned_links = parse_links_list("# lns-links/1\nlogo.png z4W2jLogo0000000000000000000000000000000000000000\n").unwrap();
+        assert!(LnsBrowser::resolve_asset_target(
+            &client,
+            Some(&cid),
+            None,
+            Some(&unpinned_links),
+            None,
+            &mut m.folder_cache,
+            &mut m.disk_cache,
+        )
+        .is_none());
+        assert!(LnsBrowser::resolve_asset_target(
+            &client,
+            None,
+            Some("/logo.png"),
+            Some(&unpinned_links),
+            None,
+            &mut m.folder_cache,
+            &mut m.disk_cache,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn security_finding8_external_https_validation_rejects_metachars_and_no_cmd_shell() {
+        assert!(is_safe_external_https_url("https://nameswallet.app/browser"));
+        assert!(is_safe_external_https_url("https://example.org:8443/path?a=1&b=2#top"));
+
+        for bad in [
+            "https://evil.com&calc.exe",
+            "https://evil.com/a\"b",
+            "https://evil.com/a'b",
+            "https://evil.com/a`whoami`",
+            "https://evil.com/a|calc",
+            "https://evil.com/a%0d%0aSet-Cookie:x",
+            "https://evil.com/a%00b",
+            "https://evil.com/a>b",
+            "https://user:pass@example.com/",
+            "http://example.com/",
+            "file:///etc/passwd",
+            "https://-bad.example.com/",
+            "https://a..b.com/",
+            "https://example.com/a b",
+        ] {
+            assert!(
+                !is_safe_external_https_url(bad),
+                "expected rejection for external URL: {bad}"
+            );
+        }
+
+        let mut m = LnsBrowser::default();
+        let rejected: Value = serde_json::from_str(
+            &m.open_external_url("https://evil.com&calc.exe".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(rejected["success"], false);
+
+        // Verify production source code never shells out to `cmd` / `/C`
+        let prod = include_str!("lib.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or("");
+        assert!(!prod.contains(concat!("Command::new(", "\"cmd\")")));
+    }
+
+    #[test]
+    fn security_finding11_storage_downloads_force_private_and_never_advertise() {
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: None,
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::unconfigured(),
+            allowed_cache_roots: Vec::new(),
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+        let cid = "z4W2jPrivacyTest00000000000000000000000000000000".to_owned();
+
+        // Even if caller passes advertise="true", Rust forces advertise=false and defaults isPrivate=true
+        let res: Value = serde_json::from_str(&m.storage_download_chunks(
+            cid.clone(),
+            "false".to_owned(),
+            "65536".to_owned(),
+            String::new(),
+            "true".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(res["success"], true);
+
+        let last = TEST_LAST_STORAGE_CALL.with(|cell| cell.borrow().clone()).unwrap();
+        assert_eq!(last.0, "downloadChunks");
+        assert_eq!(last.1[3], true, "isPrivate must default to true");
+        assert_eq!(last.1[4], false, "advertise must always be false for reader downloads");
+    }
+
+    #[test]
+    fn security_finding14_and_15_no_rpc_config_no_tmp_cache_and_confined_cache_dir() {
+        // Finding 15: default_disk_cache(None) must NOT fall back to /tmp
+        let mut unconf = default_disk_cache(None);
+        let sample = b"hello";
+        let sha = sha256_hex(sample);
+        assert!(unconf.put_verified(sample, &sha, AssetKind::Blob, None).is_err());
+
+        let unique = format!(
+            "lns-f15-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(root.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::unconfigured(),
+            allowed_cache_roots: vec![root.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // Finding 14: config_get has no rpc_url
+        let cfg: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert!(cfg["value"].get("rpc_url").is_none());
+
+        // Finding 15: cache_set_dir rejects arbitrary directories outside plugin cache folder
+        let evil_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(std::env::temp_dir().join("arbitrary-dir").to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(evil_dir["success"], false);
+
+        let good_cache = root.join("lns_browser").join("cache");
+        let ok_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(good_cache.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(ok_dir["success"], true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn security_round2_staged_downloads_never_touch_downloads_before_sha256_and_bidi_rejected() {
+        let unique = format!(
+            "lns-r2-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let dl_dir = base.join("Downloads");
+        let cache_dir = base.join("lns_browser").join("cache");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
+            allowed_cache_roots: vec![base.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. New 7: BiDi/RLO filenames are strictly rejected & storage_download_to_url is gone
+        assert!(validate_download_filename("Report_\u{202E}fdp.command").is_err());
+        assert!(validate_download_filename("file\u{2066}pdf\u{2069}.exe").is_err());
+        assert!(validate_download_filename("\u{FEFF}a.lgx").is_err());
+        let prod = include_str!("lib.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or("");
+        assert!(!prod.contains("fn storage_download_to_url"));
+
+        // 2. New 1: Basecamp download stages inside plugin cache, NOT ~/Downloads
+        let payload1 = b"VERIFIED-PAYLOAD-ONE";
+        let sha1 = sha256_hex(payload1);
+        let payload2 = b"VERIFIED-PAYLOAD-TWO";
+        let sha2 = sha256_hex(payload2);
+        let cid1 = "z4W2jStagedOne0000000000000000000000000000000000";
+        let cid2 = "z4W2jStagedTwo0000000000000000000000000000000000";
+
+        let s1 = m
+            .download_verified_file_in_dir(cid1, &sha1, "one.lgx", &dl_dir)
+            .unwrap();
+        let save_id_1 = s1["save_id"].as_str().unwrap().to_owned();
+        let call1 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        assert_eq!(call1.0, "downloadToUrl");
+        let staged_path_1 = PathBuf::from(call1.1[1].as_str().unwrap());
+        assert!(staged_path_1.starts_with(fs::canonicalize(&cache_dir).unwrap()));
+        assert!(!staged_path_1.starts_with(fs::canonicalize(&dl_dir).unwrap()));
+
+        // Starting a second concurrent download creates a second save_id without overwriting save_id_1
+        let s2 = m
+            .download_verified_file_in_dir(cid2, &sha2, "two.lgx", &dl_dir)
+            .unwrap();
+        let save_id_2 = s2["save_id"].as_str().unwrap().to_owned();
+        assert_ne!(save_id_1, save_id_2);
+        let call2 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let staged_path_2 = PathBuf::from(call2.1[1].as_str().unwrap());
+        assert_ne!(staged_path_1, staged_path_2);
+
+        // Downloads folder is STILL completely empty!
+        assert_eq!(fs::read_dir(&dl_dir).unwrap().count(), 0);
+
+        // 3. Tampered bytes in staging_1 fail verification, delete staging_1, and leave ~/Downloads empty
+        fs::write(&staged_path_1, b"TAMPERED-MALWARE").unwrap();
+        let mismatch = m.finalize_staged_download_in_dir(&save_id_1, &sha1, &dl_dir);
+        assert!(mismatch.is_err());
+        assert!(mismatch.unwrap_err().contains("SHA-256 mismatch"));
+        assert!(!staged_path_1.exists(), "tampered staging file must be deleted");
+        assert!(!dl_dir.join("one.lgx").exists(), "nothing left in Downloads on mismatch");
+
+        // 4. Valid bytes in staging_2 pass verification and move cleanly into ~/Downloads
+        fs::write(&staged_path_2, payload2).unwrap();
+        let ok2 = m
+            .finalize_staged_download_in_dir(&save_id_2, &sha2, &dl_dir)
+            .unwrap();
+        assert_eq!(ok2["verified"], true);
+        assert_eq!(ok2["sha256"], sha2);
+        assert!(!staged_path_2.exists(), "staging file must be moved/removed");
+        assert_eq!(fs::read(dl_dir.join("two.lgx")).unwrap(), payload2);
+
+        // 5. Aborting a staged download (timeout/error) deletes staging file and leaves nothing in Downloads
+        let s3 = m
+            .download_verified_file_in_dir(cid1, &sha1, "three.lgx", &dl_dir)
+            .unwrap();
+        let save_id_3 = s3["save_id"].as_str().unwrap().to_owned();
+        let call3 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let staged_path_3 = PathBuf::from(call3.1[1].as_str().unwrap());
+        fs::write(&staged_path_3, b"PARTIAL-BYTES").unwrap();
+        m.abort_staged_download_inner(&save_id_3).unwrap();
+        assert!(!staged_path_3.exists());
+        assert!(!dl_dir.join("three.lgx").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_round2_page_image_pixel_cap_svg_budget_chunks_and_no_stderr_logging() {
+        let unique = format!(
+            "lns-r2-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let cache_dir = base.join("lns_browser").join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
+            allowed_cache_roots: vec![base.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. New 4: 8 distinct 4096x4096 PNGs (16 MP each = 128 MP > 64 MP page cap)
+        // Only at most 4 (64 MP) may be materialized with file_url; doc.truncated must be true.
+        let mut html = String::from("<!doctype html><html><body>");
+        for i in 0u8..8 {
+            let mut png = vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+                0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            ];
+            png.extend_from_slice(&4096u32.to_be_bytes());
+            png.extend_from_slice(&4096u32.to_be_bytes());
+            png.push(i); // distinct bytes & SHA-256
+            let uri = format!("data:image/png;base64,{}", base64_encode(&png));
+            html.push_str(&format!(r#"<img src="{uri}">"#));
+        }
+        html.push_str("</body></html>");
+
+        let raw = m.render_static_page(
+            html,
+            "{}".to_owned(),
+            "lns://demo".to_owned(),
+            "/".to_owned(),
+            "960".to_owned(),
+            "light".to_owned(),
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["value"]["truncated"], true);
+        let mut materialized = 0usize;
+        for ch in parsed["value"]["root"]["children"].as_array().unwrap() {
+            if ch["kind"] == "image" && ch["file_url"].is_string() {
+                materialized += 1;
+            }
+        }
+        assert_eq!(
+            materialized, 4,
+            "page image pixel budget (64 MP) must allow at most 4x 16 MP images, got {materialized}"
+        );
+
+        // 2. Native chunked base64 verification (`cache_put_verified_chunks`) verifies split chunks & rejects hostile font
+        let ok_ttf = crate::cache::build_minimal_sfnt_ttf_for_test("ChunkedSiteFont");
+        let mid = ok_ttf.len() / 2;
+        let chunks = json!([base64_encode(&ok_ttf[..mid]), base64_encode(&ok_ttf[mid..])]).to_string();
+        let sha_ok = sha256_hex(&ok_ttf);
+        let put_font: Value = serde_json::from_str(
+            &m.cache_put_verified_chunks(chunks, sha_ok.clone(), "font".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(put_font["success"], true);
+        assert_eq!(
+            put_font["value"]["private_family"].as_str(),
+            Some(format!("lns-{}", &sha_ok[..12]).as_str())
+        );
+
+        let evil_ttf = crate::cache::build_minimal_sfnt_ttf_for_test("Menlo");
+        let evil_chunks = json!([base64_encode(&evil_ttf)]).to_string();
+        let put_evil: Value = serde_json::from_str(
+            &m.cache_put_verified_chunks(evil_chunks, sha256_hex(&evil_ttf), "font".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(put_evil["success"], false);
+
+        // 3. New 6: Full render_static_page (render + materialize + to_json + serde_json::to_string) at MAX_DEPTH on a 1 MiB stack
+        let cache_dir2 = cache_dir.clone();
+        let base2 = base.clone();
+        let handle = std::thread::Builder::new()
+            .name("r2-small-stack-core".to_owned())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let mut m2 = LnsBrowser {
+                    storage_api: String::new(),
+                    storage_peers: Vec::new(),
+                    config_path: Some(base2.join("config.json")),
+                    folder_cache: HashMap::new(),
+                    disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
+                    allowed_cache_roots: vec![base2],
+                    pending_saves: HashMap::new(),
+                    save_seq: 0,
+                };
+                let deep = format!(
+                    "<!doctype html><html><body>{}<p>deep-ok</p>{}</body></html>",
+                    "<div>".repeat(70),
+                    "</div>".repeat(70)
+                );
+                let out = m2.render_static_page(
+                    deep,
+                    "{}".to_owned(),
+                    "lns://demo".to_owned(),
+                    "/".to_owned(),
+                    "960".to_owned(),
+                    "light".to_owned(),
+                );
+                // Not re-parsed with serde_json: its default 128-level recursion limit is below
+                // the nesting of this tree. QML reads it with JSON.parse, which has no such limit.
+                assert!(out.contains("\"success\":true"), "render failed: {}", &out[..out.len().min(300)]);
+                assert!(out.contains("deep-ok"));
+            })
+            .unwrap();
+        handle.join().expect("render_static_page must not overflow small stack at MAX_DEPTH");
+
+        // 4. Item 9: Zero `eprintln!` calls anywhere in production Rust source files
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("cache.rs", include_str!("cache.rs")),
+            ("links.rs", include_str!("links.rs")),
+            ("sanitize.rs", include_str!("sanitize.rs")),
+            ("static_render.rs", include_str!("static_render.rs")),
+            ("storage.rs", include_str!("storage.rs")),
+        ] {
+            let prod_part = src.split("mod tests {").next().unwrap_or(src);
+            assert!(
+                !prod_part.contains("eprintln!"),
+                "production file {name} must not log to stderr via eprintln!"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_round_avatar_cache_history_remove_and_favorites_seeded_persistence() {
+        let unique = format!(
+            "lns-ui-round-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let cache_dir = base.join("lns_browser").join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
+            allowed_cache_roots: vec![base.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. Valid small PNG avatar caches to file:// URL and is remembered per name
+        let small_png = [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10,
+        ];
+        let png_uri = format!("data:image/png;base64,{}", base64_encode(&small_png));
+        let ok_av: Value = serde_json::from_str(
+            &m.cache_avatar_data_url("nameswallet".to_owned(), png_uri),
+        )
+        .unwrap();
+        assert_eq!(ok_av["success"], true);
+        let file_url = ok_av["value"]["file_url"].as_str().unwrap();
+        assert!(file_url.starts_with("file://"));
+        assert!(file_url.ends_with(".png"));
+
+        // Remembered across reads in browser_state_get (without another lookup)
+        let st1: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st1["value"]["avatar_urls"]["nameswallet"], file_url);
+        assert_eq!(st1["value"]["favorites_seeded"], false);
+
+        // 2. Oversize, wrong type, bad base64, and >256x256 dimensions are refused
+        let mut oversize = small_png.to_vec();
+        oversize.resize(10 * 1024, 1);
+        let oversize_uri = format!("data:image/png;base64,{}", base64_encode(&oversize));
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.cache_avatar_data_url("big".to_owned(), oversize_uri))
+                .unwrap()["success"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.cache_avatar_data_url(
+                "svg".to_owned(),
+                format!("data:image/svg+xml;base64,{}", base64_encode(b"<svg/>"))
+            ))
+            .unwrap()["success"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.cache_avatar_data_url(
+                "badb64".to_owned(),
+                "data:image/png;base64,not-valid!!!".to_owned()
+            ))
+            .unwrap()["success"],
+            false
+        );
+        let mut huge_dims = vec![
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+        ];
+        huge_dims.extend_from_slice(&512u32.to_be_bytes());
+        huge_dims.extend_from_slice(&512u32.to_be_bytes());
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.cache_avatar_data_url(
+                "huge".to_owned(),
+                format!("data:image/png;base64,{}", base64_encode(&huge_dims))
+            ))
+            .unwrap()["success"],
+            false
+        );
+
+        // 3. Clearing an avatar removes it from remembered avatar_urls
+        let _ = m.browser_state_set(json!({ "clear_avatar_name": "nameswallet", "favorites_seeded": true }).to_string());
+        let st2: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st2["value"]["favorites_seeded"], true);
+        assert!(st2["value"]["avatar_urls"].get("nameswallet").is_none());
+
+        // 4. history_remove deletes only the requested entry
+        let _ = m.history_add(json!({ "url": "lns://nameswallet", "title": "NW", "name": "nameswallet", "visited_at": 1000 }).to_string());
+        let _ = m.history_add(json!({ "url": "lns://helloworld", "title": "HW", "name": "helloworld", "visited_at": 2000 }).to_string());
+        let after_rm: Value = serde_json::from_str(&m.history_remove("lns://nameswallet".to_owned())).unwrap();
+        assert_eq!(after_rm["success"], true);
+        let arr = after_rm["value"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "lns://helloworld");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn storage_round_default_seed_peer_timeouts_and_last_verified_sites_persistence() {
+        let unique = format!(
+            "lns-storage-round-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let cache_dir = base.join("lns_browser").join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
+            allowed_cache_roots: vec![base.clone()],
+            pending_saves: HashMap::new(),
+            save_seq: 0,
+        };
+
+        // 1. Default seed peer is used when storage_peers setting is empty
+        let cfg1: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg1["success"], true);
+        assert_eq!(cfg1["value"]["storage_peers_text"], "");
+        assert_eq!(cfg1["value"]["using_default_storage_peers"], true);
+        assert_eq!(
+            cfg1["value"]["effective_storage_peers"],
+            json!([DEFAULT_STORAGE_SEED_PEER])
+        );
+        assert!(DEFAULT_STORAGE_SEED_PEER.contains("16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio"));
+        assert!(DEFAULT_STORAGE_SEED_PEER.contains("/dns4/seed.lnsweb.online/tcp/8173"));
+
+        // 2. User's own peer list completely replaces the default seed peer
+        let custom_peer =
+            "16Uiu2HAmCustomPeer000000000000000000000000000000000 /ip4/10.0.0.5/tcp/8070";
+        let cfg2: Value = serde_json::from_str(&m.config_set(
+            json!({ "storage_peers_text": custom_peer }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(cfg2["success"], true);
+        assert_eq!(cfg2["value"]["using_default_storage_peers"], false);
+        assert_eq!(cfg2["value"]["effective_storage_peers"], json!([custom_peer]));
+
+        // Clearing the user's list reverts to the built-in default seed peer
+        let cfg3: Value = serde_json::from_str(&m.config_set(
+            json!({ "storage_peers_text": "" }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(cfg3["value"]["using_default_storage_peers"], true);
+        assert_eq!(
+            cfg3["value"]["effective_storage_peers"],
+            json!([DEFAULT_STORAGE_SEED_PEER])
+        );
+
+        // 3. Storage download calls use 60s timeout (not 15s)
+        assert_eq!(storage_method_timeout_secs("downloadChunks"), 60);
+        assert_eq!(storage_method_timeout_secs("downloadToUrl"), 60);
+        assert_eq!(storage_method_timeout_secs("connect"), 15);
+
+        // 4. last_verified_sites persists valid SHA-256-pinned site roots and rejects unpinned/invalid records
+        let valid_sha = "a".repeat(64);
+        let valid_cid = "z4W2jVerifiedRoot0000000000000000000000000000000";
+        let _ = m.browser_state_set(
+            json!({
+                "record_verified_site": {
+                    "name": "nameswallet",
+                    "root_cid": valid_cid,
+                    "root_sha256": valid_sha.to_uppercase(),
+                    "mode": "links",
+                    "site_type": "links",
+                    "verified_at": 1700001234
+                }
+            })
+            .to_string(),
+        );
+        // Unpinned (missing/invalid SHA-256) record must be rejected
+        let _ = m.browser_state_set(
+            json!({
+                "record_verified_site": {
+                    "name": "unpinned",
+                    "root_cid": valid_cid,
+                    "root_sha256": "",
+                    "mode": "links",
+                    "verified_at": 1700001235
+                }
+            })
+            .to_string(),
+        );
+        let st: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st["value"]["last_verified_sites"]["nameswallet"]["root_cid"], valid_cid);
+        assert_eq!(st["value"]["last_verified_sites"]["nameswallet"]["root_sha256"], valid_sha);
+        assert_eq!(st["value"]["last_verified_sites"]["nameswallet"]["mode"], "links");
+        assert_eq!(st["value"]["last_verified_sites"]["nameswallet"]["verified_at"], 1700001234);
+        assert!(st["value"]["last_verified_sites"].get("unpinned").is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
