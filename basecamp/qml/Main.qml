@@ -4702,6 +4702,9 @@ Item {
                                 text: root.urlInput
                                 onTextEdited: root.urlInput = text
                                 onAccepted: root.navigateInActiveTab(text, true)
+                                // Select the whole address when the bar gains focus (click, Tab or Ctrl+L),
+                                // so it can be copied at once with Cmd+C
+                                onActiveFocusChanged: if (activeFocus) Qt.callLater(function() { if (urlEdit.activeFocus) urlEdit.selectAll() })
                                 Keys.onEscapePressed: function(event) {
                                     root.leaveAddressBar()
                                     event.accepted = true
@@ -5909,6 +5912,7 @@ Item {
                         isDarkTheme: Theme.isDark
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
+                        onTextCopied: function(what) { root.notice = what === "link" ? "Link address copied to clipboard." : "Copied to clipboard." }
                         onViewportResized: function(newW) {
                             if (root.activeTab && root.activeTab.rawHtml) {
                                 root.rerenderTabStatic(root.activeTab.id, root.activeTab.navSeq, newW)

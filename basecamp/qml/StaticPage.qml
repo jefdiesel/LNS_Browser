@@ -74,6 +74,8 @@ Rectangle {
         linkRequested(s)
     }
     onDocChanged: {
+        clearSelection()
+        closeMenu(false)
         if (refocusOnNextDoc) {
             refocusOnNextDoc = false
             Qt.callLater(focusViewport)
@@ -109,6 +111,327 @@ Rectangle {
             scrollView.contentY = nextY
         }
     }
+
+    // ── Selectable, copyable page text ──────────────────────────────────
+    // Every drawn text block registers here; a selection runs from an anchor (block, position)
+    // to a focus (block, position) in reading order. Blocks fully inside the selection only
+    // show a highlight; the two end blocks use a read-only TextEdit overlay for exact ranges.
+    // A focused, invisible read-only TextEdit (selProxy) holds the selected text as one plain
+    // string, so Cmd+C and the macOS accessibility "selected text" read the whole selection.
+    signal textCopied(string what)
+    readonly property color selectionColor: Logic.selectionHighlightColor(isDarkTheme)
+    property bool hasSelection: false
+    property var _textReg: ({})
+    property int _textRegSeq: 0
+    property bool _textOrderDirty: true
+    property var _textOrder: []
+    property var _selAnchor: null
+    property var _selFocus: null
+    property var _selItems: []
+    property var _hitItems: []
+    property var _dragRects: []
+    property bool _dragActive: false
+    property real _dragVX: 0
+    property real _dragVY: 0
+    property var _lastDblItem: null
+    property real _lastDblTime: 0
+
+    function registerTextNode(item) {
+        if (!item) return
+        if (item.selRegId > 0 && _textReg[item.selRegId] === item) {
+            _textOrderDirty = true
+            return
+        }
+        _textRegSeq += 1
+        item.selRegId = _textRegSeq
+        _textReg[_textRegSeq] = item
+        _textOrderDirty = true
+    }
+    function unregisterTextNode(item) {
+        if (!item || !(item.selRegId > 0)) return
+        var id = item.selRegId
+        if (_textReg[id] === item) {
+            delete _textReg[id]
+            _textOrderDirty = true
+        }
+        item.selRegId = 0
+        if (hasSelection || _dragActive) {
+            for (var i = 0; i < _selItems.length; i++) {
+                if (_selItems[i] === item) { Qt.callLater(clearSelection); break }
+            }
+            if ((_selAnchor && _selAnchor.item === item) || (_selFocus && _selFocus.item === item)) Qt.callLater(clearSelection)
+        }
+    }
+    function orderedTextNodes() {
+        if (!_textOrderDirty) return _textOrder
+        var arr = []
+        for (var k in _textReg) {
+            var it = _textReg[k]
+            if (it) arr.push(it)
+        }
+        arr.sort(function(a, b) {
+            if (a.orderKey < b.orderKey) return -1
+            if (a.orderKey > b.orderKey) return 1
+            return a.selRegId - b.selRegId
+        })
+        for (var i = 0; i < arr.length; i++) arr[i].selOrder = i
+        _textOrder = arr
+        _textOrderDirty = false
+        return arr
+    }
+
+    function setSelection(aItem, aPos, fItem, fPos) {
+        if (!aItem || !fItem) { clearSelection(); return }
+        var list = orderedTextNodes()
+        _selAnchor = { item: aItem, pos: aPos }
+        _selFocus = { item: fItem, pos: fPos }
+        var plan = Logic.computeSelectionPlan(aItem.selOrder, aPos, fItem.selOrder, fPos)
+        var next = []
+        var inNext = {}
+        for (var i = 0; i < plan.length; i++) {
+            var it = list[plan[i].index]
+            if (!it) continue
+            var keep = _dragActive && (it === aItem || it === fItem)
+            it.applySelection(plan[i].mode, plan[i].start, plan[i].end, keep)
+            next.push(it)
+            inNext[it.selRegId] = true
+        }
+        for (var j = 0; j < _selItems.length; j++) {
+            var old = _selItems[j]
+            if (old && !inNext[old.selRegId]) old.applySelection("none", 0, 0, _dragActive && (old === aItem || old === fItem))
+        }
+        // Blocks hit-tested earlier in a drag but now neither selected nor under the pointer
+        var hits = []
+        for (var h = 0; h < _hitItems.length; h++) {
+            var hi = _hitItems[h]
+            if (!hi) continue
+            if (hi === aItem || hi === fItem) { hits.push(hi); continue }
+            if (!inNext[hi.selRegId] || hi.selStart < 0) {
+                if (hi.selStart < 0) hi.selOverlayOn = false
+            }
+        }
+        _hitItems = hits
+        _selItems = next
+        hasSelection = next.length > 0
+    }
+    function _noteHit(item) {
+        for (var i = 0; i < _hitItems.length; i++) if (_hitItems[i] === item) return
+        var h = _hitItems.slice()
+        h.push(item)
+        _hitItems = h
+    }
+    function clearSelection() {
+        for (var i = 0; i < _selItems.length; i++) if (_selItems[i]) _selItems[i].applySelection("none", 0, 0, false)
+        for (var h = 0; h < _hitItems.length; h++) if (_hitItems[h]) _hitItems[h].selOverlayOn = false
+        _selItems = []
+        _hitItems = []
+        _selAnchor = null
+        _selFocus = null
+        _dragActive = false
+        dragScroll.stop()
+        var hadFocus = selProxy.activeFocus
+        selProxy.text = ""
+        hasSelection = false
+        if (hadFocus) focusViewport()
+    }
+    function _cacheRects() {
+        var list = orderedTextNodes()
+        var rects = []
+        for (var i = 0; i < list.length; i++) rects.push(list[i].selBlockRectIn(scrollView.contentItem))
+        _dragRects = rects
+    }
+    function selectionBegin(item, px, py) {
+        _dragActive = true
+        _cacheRects()
+        _noteHit(item)
+        var pos = item.selPositionAt(px, py)
+        setSelection(item, pos, item, pos)
+    }
+    function selectionExtendTo(srcItem, lx, ly) {
+        if (!_selAnchor || !_selAnchor.item) return
+        _dragActive = true
+        _cacheRects()
+        _noteHit(_selAnchor.item)
+        selectionDragTo(srcItem, lx, ly)
+    }
+    function selectionDragTo(srcItem, lx, ly) {
+        if (!_dragActive || !_selAnchor) return
+        var v = srcItem.mapToItem(scrollView, lx, ly)
+        _dragVX = v.x
+        _dragVY = v.y
+        _dragUpdate()
+        if (v.y < 20 || v.y > scrollView.height - 20) dragScroll.start()
+        else dragScroll.stop()
+    }
+    function _dragUpdate() {
+        if (!_dragActive || !_selAnchor) return
+        var cx = _dragVX + scrollView.contentX
+        var cy = _dragVY + scrollView.contentY
+        var t = Logic.pickSelectionTarget(_dragRects, cx, cy)
+        var list = orderedTextNodes()
+        if (t.index < 0 || t.index >= list.length) return
+        var it = list[t.index]
+        var r = _dragRects[t.index]
+        var pos = Logic.SELECTION_END
+        if (t.where === "before") pos = 0
+        else if (t.where === "inside") {
+            _noteHit(it)
+            pos = it.selPositionAt(cx - r.x, cy - r.y)
+        }
+        setSelection(_selAnchor.item, _selAnchor.pos, it, pos)
+    }
+    function selectionFinished() {
+        _dragActive = false
+        dragScroll.stop()
+        // Drop overlays that are not drawing a part-selection
+        for (var h = 0; h < _hitItems.length; h++) {
+            var hi = _hitItems[h]
+            if (hi && hi.selStart < 0) hi.selOverlayOn = false
+        }
+        _hitItems = []
+        if (hasSelection) holdSelectionFocus()
+    }
+    function isTripleClick(item) {
+        return _lastDblItem === item && (Date.now() - _lastDblTime) < 500
+    }
+    function selectWord(item, px, py) {
+        orderedTextNodes()
+        var w = item.selWordAt(px, py)
+        _lastDblItem = item
+        _lastDblTime = Date.now()
+        if (w.end > w.start) setSelection(item, w.start, item, w.end)
+        selectionFinished()
+    }
+    function selectBlock(item) {
+        orderedTextNodes()
+        _lastDblItem = null
+        setSelection(item, 0, item, Logic.SELECTION_END)
+        selectionFinished()
+    }
+    function selectAllText() {
+        var list = orderedTextNodes()
+        if (list.length === 0) return false
+        setSelection(list[0], 0, list[list.length - 1], Logic.SELECTION_END)
+        selectionFinished()
+        return true
+    }
+    function selectedText() {
+        var parts = []
+        for (var i = 0; i < _selItems.length; i++) {
+            var t = _selItems[i] ? _selItems[i].selectedPlainText() : ""
+            if (t.length > 0) parts.push(t)
+        }
+        return parts.join("\n")
+    }
+    function copyToClipboard(str) {
+        var s = String(str || "")
+        if (!s) return false
+        pageClip.text = s
+        pageClip.selectAll()
+        pageClip.copy()
+        pageClip.text = ""
+        return true
+    }
+    function copySelection() {
+        if (!hasSelection) return false
+        if (copyToClipboard(selectedText())) {
+            textCopied("text")
+            return true
+        }
+        return false
+    }
+    function copyLinkAddress(href) {
+        if (copyToClipboard(String(href || "").trim())) textCopied("link")
+    }
+    // Put keyboard (and so accessibility) focus on the proxy that holds the selected text.
+    function holdSelectionFocus() {
+        if (!hasSelection) return
+        selProxy.text = selectedText()
+        selProxy.selectAll()
+        selProxy.forceActiveFocus()
+    }
+    // Cmd+C / Cmd+A while focus is anywhere in the page
+    function handleSelectionKey(event) {
+        if (event.matches(StandardKey.Copy)) {
+            if (copySelection()) { event.accepted = true; return true }
+            return false
+        }
+        if (event.matches(StandardKey.SelectAll)) {
+            selectAllText()
+            event.accepted = true
+            return true
+        }
+        return false
+    }
+    function claimsShortcut(event) {
+        return (event.matches(StandardKey.Copy) && hasSelection) || event.matches(StandardKey.SelectAll)
+    }
+
+    // ── In-page context menu (no Popup: same approach as the browser's own menus) ──
+    property string menuHref: ""
+    property bool menuOpen: false
+    property var _menuReturnFocus: null
+    readonly property var menuEntries: {
+        var out = []
+        if (menuHref) {
+            out.push({ id: "open", label: "Open link" })
+            out.push({ id: "copyLink", label: "Copy link address" })
+        }
+        out.push({ id: "copy", label: "Copy", enabled: hasSelection })
+        out.push({ id: "selectAll", label: "Select all" })
+        return out
+    }
+    function openTextMenu(srcItem, lx, ly, href) {
+        var p = srcItem.mapToItem(staticPage, lx, ly)
+        _openMenuAt(p.x, p.y, href)
+    }
+    function openLinkMenuFor(srcItem, href) {
+        var p = srcItem.mapToItem(staticPage, 0, srcItem.height)
+        _openMenuAt(p.x, p.y + 2, href)
+    }
+    function _openMenuAt(px, py, href) {
+        _menuReturnFocus = staticPage.Window.activeFocusItem
+        menuHref = String(href || "")
+        menuOpen = true
+        pageMenu.x = Math.max(4, Math.min(staticPage.width - pageMenu.width - 4, px))
+        pageMenu.y = Math.max(4, Math.min(staticPage.height - pageMenu.implicitHeight - 4, py))
+        Qt.callLater(function() { var f = pageMenuRepeater.itemAt(0); if (f) f.forceActiveFocus() })
+    }
+    function closeMenu(restoreFocus) {
+        if (!menuOpen) return
+        menuOpen = false
+        var back = _menuReturnFocus
+        _menuReturnFocus = null
+        if (restoreFocus) {
+            if (back && back.visible) back.forceActiveFocus()
+            else focusViewport()
+        }
+    }
+    function runMenuEntry(id) {
+        var href = menuHref
+        closeMenu(true)
+        if (id === "open") activateLinkFromKeyboard(href)
+        else if (id === "copyLink") copyLinkAddress(href)
+        else if (id === "copy") copySelection()
+        else if (id === "selectAll") selectAllText()
+    }
+
+    Timer {
+        id: dragScroll
+        interval: 40
+        repeat: true
+        onTriggered: {
+            if (!staticPage._dragActive) { stop(); return }
+            var step = staticPage._dragVY < 20 ? -24 : (staticPage._dragVY > scrollView.height - 20 ? 24 : 0)
+            if (step === 0) { stop(); return }
+            var maxY = Math.max(0, scrollView.contentHeight - scrollView.height)
+            scrollView.contentY = Math.max(0, Math.min(maxY, scrollView.contentY + step))
+            staticPage._dragUpdate()
+        }
+    }
+
+    // Hidden clipboard helper (plain text only)
+    TextEdit { id: pageClip; visible: false; textFormat: TextEdit.PlainText; readOnly: true }
 
     color: pageGradMeta ? "transparent" : ((doc && doc.page_bg) ? Logic.qtColor(doc.page_bg, fallbackBg) : fallbackBg)
     gradient: pageGradMeta ? pageGrad : null
@@ -221,7 +544,11 @@ Rectangle {
 
             // Keyboard scrolling (works both when scrollView itself is focused and when bubbled
             // from a focused link or disclosure inside the page).
+            Keys.onShortcutOverride: function(event) {
+                if (staticPage.claimsShortcut(event)) event.accepted = true
+            }
             Keys.onPressed: function(event) {
+                if (staticPage.handleSelectionKey(event)) return
                 if (event.key === Qt.Key_Up) {
                     staticPage.scrollByAction("lineUp")
                     event.accepted = true
@@ -248,6 +575,12 @@ Rectangle {
 
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
+            }
+
+            // A click on the page outside any text clears the selection, as in a web browser
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                onTapped: if (staticPage.hasSelection) staticPage.clearSelection()
             }
 
             Column {
@@ -319,6 +652,157 @@ Rectangle {
                         color: staticPage.chromeDim
                         font.family: staticPage.defaultMono
                         font.pixelSize: 11
+                        Accessible.ignored: true
+                    }
+                }
+            }
+
+            // Holds the selected text as one plain string while a selection exists. It takes
+            // keyboard focus after a selection so Cmd+C and the accessibility "selected text"
+            // (macOS Speak Selection reads it from the focused element) cover every block.
+            // Draws nothing: 1x1 px, clipped, transparent text and highlight.
+            TextEdit {
+                id: selProxy
+                x: scrollView.contentX
+                y: scrollView.contentY
+                width: 1
+                height: 1
+                clip: true
+                readOnly: true
+                selectByMouse: false
+                selectByKeyboard: false
+                activeFocusOnPress: false
+                activeFocusOnTab: false
+                persistentSelection: true
+                textFormat: TextEdit.PlainText
+                wrapMode: TextEdit.NoWrap
+                color: "transparent"
+                selectionColor: "transparent"
+                selectedTextColor: "transparent"
+                Accessible.role: Accessible.StaticText
+                Accessible.ignored: !staticPage.hasSelection
+                Accessible.name: "Selected text"
+                Accessible.description: "Command+C copies it. Tab moves on through the page."
+                Accessible.focusable: true
+                Accessible.focused: activeFocus
+                Keys.onShortcutOverride: function(event) {
+                    if (staticPage.claimsShortcut(event)) event.accepted = true
+                }
+                Keys.onPressed: function(event) {
+                    if (staticPage.handleSelectionKey(event)) return
+                    if (Logic.isContextMenuKey(event.key, event.modifiers)) {
+                        staticPage.openTextMenu(scrollView, 24, 24, "")
+                        event.accepted = true
+                    }
+                }
+                Keys.onTabPressed: function(event) {
+                    var next = scrollView.nextItemInFocusChain(true)
+                    if (next && next !== selProxy) next.forceActiveFocus(Qt.TabFocusReason)
+                    else staticPage.focusViewport()
+                    event.accepted = true
+                }
+                Keys.onBacktabPressed: function(event) {
+                    staticPage.focusViewport()
+                    event.accepted = true
+                }
+            }
+        }
+    }
+
+    // In-page context menu: Open link, Copy link address, Copy, Select all
+    MouseArea {
+        anchors.fill: parent
+        visible: staticPage.menuOpen
+        z: 199
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onPressed: staticPage.closeMenu(false)
+    }
+    Rectangle {
+        id: pageMenu
+        visible: staticPage.menuOpen
+        z: 200
+        width: 210
+        implicitHeight: pageMenuCol.implicitHeight + 8
+        height: implicitHeight
+        radius: 8
+        color: staticPage.chromeCard
+        border.color: staticPage.chromeLine
+        Accessible.role: Accessible.PopupMenu
+        Accessible.name: "Page menu"
+        Column {
+            id: pageMenuCol
+            x: 4
+            y: 4
+            width: parent.width - 8
+            Repeater {
+                id: pageMenuRepeater
+                model: staticPage.menuOpen ? staticPage.menuEntries : []
+                delegate: Rectangle {
+                    id: menuEntry
+                    required property var modelData
+                    required property int index
+                    readonly property bool entryEnabled: modelData.enabled !== false
+                    width: pageMenuCol.width
+                    height: 30
+                    radius: 5
+                    color: (entryMouse.containsMouse || activeFocus) ? staticPage.chromeLine : "transparent"
+                    activeFocusOnTab: false
+                    Keys.onUpPressed: function(event) {
+                        var n = pageMenuRepeater.count
+                        var it = pageMenuRepeater.itemAt((index - 1 + n) % n)
+                        if (it) it.forceActiveFocus()
+                        event.accepted = true
+                    }
+                    Keys.onDownPressed: function(event) {
+                        var it = pageMenuRepeater.itemAt((index + 1) % pageMenuRepeater.count)
+                        if (it) it.forceActiveFocus()
+                        event.accepted = true
+                    }
+                    Keys.onTabPressed: function(event) {
+                        var it = pageMenuRepeater.itemAt((index + 1) % pageMenuRepeater.count)
+                        if (it) it.forceActiveFocus()
+                        event.accepted = true
+                    }
+                    Keys.onBacktabPressed: function(event) {
+                        var n = pageMenuRepeater.count
+                        var it = pageMenuRepeater.itemAt((index - 1 + n) % n)
+                        if (it) it.forceActiveFocus()
+                        event.accepted = true
+                    }
+                    Keys.onReturnPressed: function(event) { if (menuEntry.entryEnabled) staticPage.runMenuEntry(modelData.id); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { if (menuEntry.entryEnabled) staticPage.runMenuEntry(modelData.id); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { if (menuEntry.entryEnabled) staticPage.runMenuEntry(modelData.id); event.accepted = true }
+                    Keys.onEscapePressed: function(event) { staticPage.closeMenu(true); event.accepted = true }
+                    Keys.onShortcutOverride: function(event) { if (event.key === Qt.Key_Escape) event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: menuEntry.entryEnabled ? modelData.label : (modelData.label + " (nothing selected)")
+                    Accessible.focusable: true
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: if (menuEntry.entryEnabled) staticPage.runMenuEntry(modelData.id)
+                    Text {
+                        x: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: modelData.label
+                        color: menuEntry.entryEnabled ? staticPage.fallbackFg : staticPage.chromeDim
+                        font.family: staticPage.defaultSans
+                        font.pixelSize: 13
+                        Accessible.ignored: true
+                    }
+                    MouseArea {
+                        id: entryMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (menuEntry.entryEnabled) staticPage.runMenuEntry(modelData.id)
+                    }
+                    Rectangle {
+                        visible: menuEntry.activeFocus
+                        anchors.fill: parent
+                        radius: menuEntry.radius
+                        color: "transparent"
+                        border.width: 2
+                        border.color: staticPage.focusRing
                         Accessible.ignored: true
                     }
                 }

@@ -6175,3 +6175,150 @@ export function computeEnsureVisibleY(currentY, itemTop, itemHeight, contentHeig
 export function computeEnsureVisibleX(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin) {
   return computeEnsureVisibleY(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin);
 }
+
+// ── Page text selection (selectable, copyable page text) ─────────────────────────────────────
+// Pure helpers for StaticPage's selection controller. Selection end positions use
+// SELECTION_END to mean "to the end of that text block".
+
+export const SELECTION_END = -2;
+
+/** Zero-padded document-order key segment, so keys sort as strings in reading order. */
+export function orderKeySegment(index) {
+  const n = Math.max(0, Math.floor(Number(index) || 0));
+  return String(n).padStart(5, "0");
+}
+
+/** Joins a parent order key and a child segment ("" parent means the page root). */
+export function childOrderKey(parentKey, segment) {
+  const p = String(parentKey || "");
+  return p ? p + "." + segment : String(segment);
+}
+
+/**
+ * Rich text for the selection overlay TextEdit, laid out like the drawing `Text`
+ * (`lineHeightMode: Text.FixedHeight` applies a fixed QTextBlockFormat line height to every
+ * block; TextEdit has no lineHeight property, so the same block format is set through Qt's
+ * own `-qt-line-height-type` CSS extension).
+ */
+export function richHtmlForSelectableText(richHtml, lineHeightPx) {
+  const html = String(richHtml || "");
+  const lh = Number(lineHeightPx);
+  if (!(lh > 0) || !isFinite(lh)) return html;
+  return '<div style="line-height:' + lh + 'px;-qt-line-height-type:fixed">' + html + "</div>";
+}
+
+/** Plain text a TextEdit returns (U+2028/U+2029 breaks, no-break spaces) as clipboard text. */
+export function normalizeSelectedText(raw) {
+  return String(raw || "")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(/\u00a0/g, " ")
+    .replace(/\uFFFC/g, "");
+}
+
+/** The drawn text of a text node, as copied: runs joined, <br> as a newline, hidden runs skipped. */
+export function visibleTextOfNode(node) {
+  if (!node || typeof node !== "object" || node.kind !== "text") return "";
+  const runs = toArray(node.runs);
+  if (runs.length === 0) {
+    return normalizeSelectedText(String(node.rich_html || "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]*>/g, "")
+      .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&"));
+  }
+  let out = "";
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (!r || r.sr_only) continue;
+    if (r.is_br) out += "\n";
+    else if (r.text) out += String(r.text);
+  }
+  return normalizeSelectedText(out);
+}
+
+/**
+ * Which text block a pointer at (px, py) in content coordinates selects into.
+ * `rects` are [{x, y, w, h}] in reading order. Returns { index, where } with where one of
+ * "inside" (use the character under the point), "before" (start of block) or "after" (end).
+ * Picks the block containing the point; otherwise the nearest block, vertical distance first.
+ */
+export function pickSelectionTarget(rects, px, py) {
+  const list = Array.isArray(rects) ? rects : [];
+  const x = Number(px) || 0;
+  const y = Number(py) || 0;
+  let best = -1;
+  let bestScore = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || !(r.w > 0) || !(r.h > 0)) continue;
+    const dy = y < r.y ? r.y - y : (y > r.y + r.h ? y - (r.y + r.h) : 0);
+    const dx = x < r.x ? r.x - x : (x > r.x + r.w ? x - (r.x + r.w) : 0);
+    if (dx === 0 && dy === 0) return { index: i, where: "inside" };
+    const score = dy * 10000 + dx;
+    if (score < bestScore) {
+      bestScore = score;
+      best = i;
+    }
+  }
+  if (best < 0) return { index: -1, where: "inside" };
+  const r = list[best];
+  if (y < r.y) return { index: best, where: "before" };
+  if (y > r.y + r.h) return { index: best, where: "after" };
+  return { index: best, where: "inside" };
+}
+
+/**
+ * Per-block selection for an anchor (block ia, position ap) and focus (block fi, position fp).
+ * Returns [{ index, mode, start, end }] for every block from the first to the last selected one:
+ * mode "full" (the whole block) or "range" (start..end, end may be SELECTION_END).
+ */
+export function computeSelectionPlan(ia, ap, fi, fp) {
+  const a = Math.floor(Number(ia));
+  const f = Math.floor(Number(fi));
+  if (!isFinite(a) || !isFinite(f) || a < 0 || f < 0) return [];
+  const pa = Number(ap);
+  const pf = Number(fp);
+  const isEnd = (p) => p === SELECTION_END;
+  const out = [];
+  if (a === f) {
+    let s = pa;
+    let e = pf;
+    if (isEnd(s) || (!isEnd(e) && e < s)) {
+      const t = s; s = e; e = t;
+    }
+    if (s === e) return [];
+    if (s <= 0 && isEnd(e)) out.push({ index: a, mode: "full", start: 0, end: SELECTION_END });
+    else out.push({ index: a, mode: "range", start: Math.max(0, s), end: e });
+    return out;
+  }
+  const lo = Math.min(a, f);
+  const hi = Math.max(a, f);
+  const forward = a < f;
+  for (let i = lo; i <= hi; i++) {
+    let s = 0;
+    let e = SELECTION_END;
+    if (i === lo) s = forward ? pa : pf;
+    if (i === hi) e = forward ? pf : pa;
+    if (isEnd(s)) continue;            // starts at the very end of this block: nothing in it
+    if (!isEnd(e) && e <= 0) continue;  // ends at the very start of this block
+    if (s <= 0 && isEnd(e)) out.push({ index: i, mode: "full", start: 0, end: SELECTION_END });
+    else out.push({ index: i, mode: "range", start: Math.max(0, s), end: e });
+  }
+  return out;
+}
+
+/** Text selection highlight colours: strong in both themes, glyphs stay in their own colour. */
+export function selectionHighlightColor(isDark) {
+  return isDark ? "#805b9bff" : "#663390ff";
+}
+
+const QT_KEY_MENU = 0x01000055;
+const QT_KEY_F10 = 0x01000039;
+const QT_SHIFT_MODIFIER = 0x02000000;
+
+/** Menu key or Shift+F10: open the context menu for the focused link. */
+export function isContextMenuKey(key, modifiers) {
+  const k = Number(key);
+  const m = Number(modifiers) || 0;
+  return k === QT_KEY_MENU || (k === QT_KEY_F10 && (m & QT_SHIFT_MODIFIER) !== 0);
+}

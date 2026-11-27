@@ -239,6 +239,18 @@ import {
   normalizeQtLocaleName,
 } from "./qml/logic.mjs";
 
+import {
+  SELECTION_END,
+  childOrderKey,
+  computeSelectionPlan,
+  isContextMenuKey,
+  normalizeSelectedText,
+  orderKeySegment,
+  pickSelectionTarget,
+  richHtmlForSelectableText,
+  visibleTextOfNode,
+} from "./qml/logic.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test("parseUrl normalizes lns://, .lez, @name, and cid:// without ES2018 lookbehind", () => {
@@ -3106,4 +3118,77 @@ test("A11y fixes: long page text is not cut short for screen readers; closed pan
   assert.ok(pageQml.includes("function activateLinkFromKeyboard(") && pageQml.includes("refocusOnNextDoc"), "keyboard link activation refocuses the next page");
   const mouseCalls = nodeQml.split("\n").filter((l) => l.includes("pageController.activateLink("));
   assert.equal(mouseCalls.length, 4, "only the 4 mouse handlers use activateLink; keys and screen readers use activateLinkFromKeyboard");
+});
+
+test("Selectable text: reading-order keys, overlay rich text, copied text", () => {
+  const k1 = childOrderKey(childOrderKey("", orderKeySegment(2)), orderKeySegment(10));
+  const k2 = childOrderKey(childOrderKey("", orderKeySegment(2)), orderKeySegment(9));
+  const k3 = childOrderKey("", orderKeySegment(11));
+  assert.deepEqual([k1, k3, k2].sort(), [k2, k1, k3], "string order of padded keys is reading order");
+  // details: summary ("00000") before body ("00001.*"); tables: caption before rows
+  assert.ok(childOrderKey("00003", "00000") < childOrderKey(childOrderKey("00003", "00001"), orderKeySegment(0)));
+
+  assert.equal(
+    richHtmlForSelectableText('See <a href="lns://x/">x</a>', 24),
+    '<div style="line-height:24px;-qt-line-height-type:fixed">See <a href="lns://x/">x</a></div>'
+  );
+  assert.equal(richHtmlForSelectableText("plain", 0), "plain");
+
+  assert.equal(normalizeSelectedText("a\u2028b\u2029c\u00a0d"), "a\nb\nc d");
+  const node = { kind: "text", runs: [{ text: "lns://demo/" }, { is_br: true }, { text: "next", href: "lns://demo/n" }, { text: " hidden", sr_only: true }] };
+  assert.equal(visibleTextOfNode(node), "lns://demo/\nnext", "copied text: <br> as newline, hidden runs left out");
+  assert.equal(visibleTextOfNode({ kind: "text", rich_html: "a&nbsp;&amp;<br>b" }), "a &\nb");
+  assert.equal(visibleTextOfNode({ kind: "box" }), "");
+});
+
+test("Selectable text: drag targets and per-block selection plan", () => {
+  const rects = [{ x: 0, y: 0, w: 100, h: 20 }, { x: 0, y: 40, w: 100, h: 20 }, { x: 0, y: 80, w: 50, h: 20 }];
+  assert.deepEqual(pickSelectionTarget(rects, 10, 45), { index: 1, where: "inside" });
+  assert.deepEqual(pickSelectionTarget(rects, 10, 75), { index: 2, where: "before" }, "gap above a block starts it");
+  assert.deepEqual(pickSelectionTarget(rects, 10, 30), { index: 0, where: "after" }, "nearest block wins ties in reading order");
+  assert.deepEqual(pickSelectionTarget(rects, 90, 85), { index: 2, where: "inside" }, "right of a short block still selects into it");
+  assert.deepEqual(pickSelectionTarget(rects, 10, 500), { index: 2, where: "after" });
+  assert.deepEqual(pickSelectionTarget([], 1, 1), { index: -1, where: "inside" });
+
+  // forward over three blocks: tail of the first, all of the middle, head of the last
+  assert.deepEqual(computeSelectionPlan(0, 3, 2, 4), [
+    { index: 0, mode: "range", start: 3, end: SELECTION_END },
+    { index: 1, mode: "full", start: 0, end: SELECTION_END },
+    { index: 2, mode: "range", start: 0, end: 4 },
+  ]);
+  // backward drag gives the same blocks
+  assert.deepEqual(computeSelectionPlan(2, 4, 0, 3), computeSelectionPlan(0, 3, 2, 4));
+  // inside one block, either direction; empty when anchor == focus
+  assert.deepEqual(computeSelectionPlan(1, 7, 1, 2), [{ index: 1, mode: "range", start: 2, end: 7 }]);
+  assert.deepEqual(computeSelectionPlan(1, 5, 1, 5), []);
+  assert.deepEqual(computeSelectionPlan(1, 0, 1, SELECTION_END), [{ index: 1, mode: "full", start: 0, end: SELECTION_END }]);
+  // ending at the very start of a block, or starting at the very end, leaves that block out
+  assert.deepEqual(computeSelectionPlan(0, 2, 1, 0).map((p) => p.index), [0]);
+  assert.deepEqual(computeSelectionPlan(0, SELECTION_END, 1, 3).map((p) => p.index), [1]);
+
+  assert.ok(isContextMenuKey(0x01000055, 0), "Menu key");
+  assert.ok(isContextMenuKey(0x01000039, 0x02000000), "Shift+F10");
+  assert.ok(!isContextMenuKey(0x01000039, 0), "plain F10 is not");
+});
+
+test("Selectable text: QML wiring keeps drawing on Text and never makes page text editable", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  // every TextEdit in the page renderer is read-only
+  for (const [name, src] of [["StaticNode", nodeQml], ["StaticPage", pageQml]]) {
+    const blocks = src.split("TextEdit {").slice(1);
+    assert.ok(blocks.length > 0, name + " has TextEdits");
+    for (const b of blocks) assert.ok(b.slice(0, 400).includes("readOnly: true"), name + ": TextEdit must be read-only");
+  }
+  assert.ok(nodeQml.includes("id: textItem") && nodeQml.includes("visible: !nodeItem.selEditReady"), "Text draws unless a selection overlay is active");
+  assert.ok(nodeQml.includes("active: nodeItem.kind === \"text\" && nodeItem.selOverlayOn"), "overlay only while selected");
+  assert.ok(nodeQml.includes("Logic.richHtmlForSelectableText(textItem.text, textItem.lineHeight)"), "overlay uses the same fixed line height");
+  assert.ok(nodeQml.includes("preventStealing: true") && nodeQml.includes("textItem.linkAt("), "drag selects instead of flicking; clicks still follow links");
+  assert.ok(pageQml.includes("StandardKey.Copy") && pageQml.includes("StandardKey.SelectAll") && pageQml.includes("Keys.onShortcutOverride"), "Cmd+C / Cmd+A in the page");
+  assert.ok(pageQml.includes("id: selProxy") && pageQml.includes("Accessible.StaticText"), "focused proxy exposes the selected text to accessibility");
+  assert.ok(pageQml.includes("Copy link address"), "context menu has Copy link address");
+  assert.ok(!/\bPopup\s*\{|\bMenu\s*\{/.test(pageQml), "no Controls Popup/Menu in the page (same as the browser's own menus)");
+  assert.ok(mainQml.includes("onTextCopied:"), "copy gives feedback in the browser notice");
+  assert.ok(/id: urlEdit[\s\S]{0,1600}onActiveFocusChanged: if \(activeFocus\) Qt\.callLater\(function\(\) \{ if \(urlEdit\.activeFocus\) urlEdit\.selectAll\(\)/.test(mainQml), "address bar selects all on focus");
 });

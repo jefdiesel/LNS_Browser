@@ -40,7 +40,85 @@ Item {
         ? Logic.extractInlineLinks(node)
         : []
     property int focusedInlineLinkIndex: -1
-    onNodeChanged: focusedInlineLinkIndex = -1
+    onNodeChanged: {
+        focusedInlineLinkIndex = -1
+        selectionRegistrationChanged()
+    }
+
+    // ── Selectable page text ──────────────────────────────────────────────
+    // Text blocks register with StaticPage's selection controller in reading order (orderKey).
+    // Drawing stays on `textItem`; a read-only TextEdit overlay is created only while this
+    // block holds part of a selection (or is being hit-tested during a drag), so unselected
+    // text renders exactly as before.
+    property string orderKey: ""
+    property int selRegId: 0
+    property int selOrder: -1
+    property bool selFull: false
+    property bool selOverlayOn: false
+    property int selStart: -1
+    property int selEnd: -1
+    readonly property bool selEditReady: selLoader.status === Loader.Ready && selLoader.item !== null
+    function selectionRegistrationChanged() {
+        if (!pageController || !pageController.registerTextNode) return
+        if (node && String(node.kind || "box") === "text") pageController.registerTextNode(nodeItem)
+        else pageController.unregisterTextNode(nodeItem)
+    }
+    onPageControllerChanged: selectionRegistrationChanged()
+    Component.onDestruction: if (pageController && pageController.unregisterTextNode) pageController.unregisterTextNode(nodeItem)
+    function selEdit() {
+        if (kind !== "text") return null
+        selOverlayOn = true
+        return selLoader.item
+    }
+    function selLength() {
+        var ed = selEdit()
+        return ed ? ed.length : 0
+    }
+    // Character position for a point in this block's own coordinates.
+    function selPositionAt(px, py) {
+        var ed = selEdit()
+        if (!ed) return 0
+        return ed.positionAt(Math.max(0, Math.min(textBox.width, px)), Math.max(0, Math.min(textBox.height - 1, py)))
+    }
+    function selWordAt(px, py) {
+        var ed = selEdit()
+        if (!ed) return { start: 0, end: 0 }
+        ed.cursorPosition = selPositionAt(px, py)
+        ed.selectWord()
+        var r = { start: ed.selectionStart, end: ed.selectionEnd }
+        return r
+    }
+    // mode: "none" | "full" | "range" (start..end, end may be Logic.SELECTION_END).
+    // keepOverlay: leave the TextEdit in place (the block is under the pointer during a drag).
+    function applySelection(mode, start, end, keepOverlay) {
+        if (mode === "full" || mode !== "range") {
+            selFull = mode === "full"
+            selStart = -1; selEnd = -1
+            if (keepOverlay && selLoader.item) selLoader.item.deselect()
+            else selOverlayOn = false
+            return
+        }
+        selFull = false
+        var ed = selEdit()
+        if (!ed) return
+        var e = end === Logic.SELECTION_END ? ed.length : Math.min(ed.length, end)
+        var s = Math.max(0, Math.min(e, start))
+        selStart = s; selEnd = e
+        ed.select(s, e)
+    }
+    function selectedPlainText() {
+        if (selFull) return Logic.visibleTextOfNode(node)
+        if (selStart >= 0 && selEnd > selStart && selLoader.item) {
+            return Logic.normalizeSelectedText(selLoader.item.getText(selStart, selEnd))
+        }
+        return ""
+    }
+    function selBlockRectIn(target) {
+        var p = textBox.mapToItem(target, 0, 0)
+        return { x: p.x, y: p.y, w: textBox.width, h: textBox.height }
+    }
+    function selItem() { return textBox }
+    function selLinkAt(px, py) { return kind === "text" ? textItem.linkAt(px, py) : "" }
 
     function qtAccessibleRole(roleKey) {
         if (roleKey === "heading") return Accessible.Heading
@@ -303,6 +381,12 @@ Item {
             width: nodeItem.resolvedBoxW
             activeFocusOnTab: nodeItem.kind === "box" && nodeItem.handlesOwnLink
             onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(boxRect)
+            Keys.onPressed: function(event) {
+                if (nodeItem.handlesOwnLink && nodeItem.pageController && Logic.isContextMenuKey(event.key, event.modifiers)) {
+                    nodeItem.pageController.openLinkMenuFor(boxRect, nodeItem.ownHref)
+                    event.accepted = true
+                }
+            }
             Keys.onReturnPressed: function(event) {
                 if (nodeItem.handlesOwnLink && nodeItem.pageController) {
                     nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
@@ -487,6 +571,7 @@ Item {
                         model: nodeItem.layoutMode === "block" ? nodeItem.childNodes : []
                         delegate: Loader {
                             required property var modelData
+                            required property int index
                             readonly property real naturalOuterW: item ? item.naturalOuterW : 0
                             readonly property real baselineOffset: item ? item.baselineOffset : 0
                             width: blockColContainer.width
@@ -502,6 +587,7 @@ Item {
                                 item.availableWidth = Qt.binding(function() { return blockColContainer.width })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                                item.orderKey = Logic.childOrderKey(nodeItem.orderKey, Logic.orderKeySegment(index))
                                 item.node = modelData
                             }
                         }
@@ -615,6 +701,7 @@ Item {
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                                item.orderKey = Logic.childOrderKey(nodeItem.orderKey, Logic.orderKeySegment(index))
                                 item.node = modelData
                             }
                         }
@@ -734,6 +821,7 @@ Item {
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                                item.orderKey = Logic.childOrderKey(nodeItem.orderKey, Logic.orderKeySegment(index))
                                 item.node = modelData
                             }
                         }
@@ -814,6 +902,7 @@ Item {
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                                item.orderKey = Logic.childOrderKey(nodeItem.orderKey, Logic.orderKeySegment(index))
                                 item.node = modelData
                             }
                         }
@@ -827,12 +916,19 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 propagateComposedEvents: !(nodeItem.node && nodeItem.node.href)
-                acceptedButtons: (nodeItem.node && nodeItem.node.href) ? Qt.LeftButton : Qt.NoButton
+                acceptedButtons: (nodeItem.node && nodeItem.node.href) ? (Qt.LeftButton | Qt.RightButton) : Qt.NoButton
                 cursorShape: (nodeItem.node && nodeItem.node.href) ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onEntered: nodeItem.selfHovered = true
                 onExited: nodeItem.selfHovered = false
-                onClicked: {
+                onClicked: function(mouse) {
+                    if (mouse.button === Qt.RightButton) {
+                        if (nodeItem.node && nodeItem.node.href && nodeItem.pageController) {
+                            nodeItem.pageController.openTextMenu(boxRect, mouse.x, mouse.y, String(nodeItem.node.href))
+                        }
+                        return
+                    }
                     if (nodeItem.node && nodeItem.node.href && nodeItem.pageController) {
+                        nodeItem.pageController.clearSelection()
                         nodeItem.pageController.activateLink(nodeItem.node.href)
                     }
                 }
@@ -864,21 +960,18 @@ Item {
     }
 
     // ── 2. TEXT NODE (Structured inline runs rendered with native Text) ──
-    Text {
-        id: textItem
+    // `textBox` carries focus, keys and accessibility; `textItem` draws. While part of this
+    // block is selected, the read-only `selLoader` TextEdit (same rich text, same fixed line
+    // height) draws instead, so the selection can cover any characters.
+    Item {
+        id: textBox
         visible: nodeItem.kind === "text"
         x: nodeItem.boxXOffset
         y: nodeItem.mTop
         width: nodeItem.resolvedBoxW
-        textFormat: Text.RichText
-        wrapMode: Text.WordWrap
-        text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html)
-            ? (nodeItem.focusedInlineLinkIndex >= 0
-                ? Logic.highlightFocusedRichLink(nodeItem.node, nodeItem.focusedInlineLinkIndex, nodeItem.isDarkPageTheme)
-                : nodeItem.node.rich_html)
-            : ""
+        height: textItem.height
         activeFocusOnTab: nodeItem.kind === "text" && nodeItem.handlesOwnLink
-        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textItem)
+        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textBox)
         Keys.onReturnPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
                 nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
@@ -897,66 +990,182 @@ Item {
                 event.accepted = true
             }
         }
+        Keys.onPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController && Logic.isContextMenuKey(event.key, event.modifiers)) {
+                nodeItem.pageController.openLinkMenuFor(textBox, nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
         Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
         Accessible.name: nodeItem.a11yInfo.name
         Accessible.description: nodeItem.a11yInfo.description
         Accessible.ignored: nodeItem.a11yInfo.ignored
         Accessible.focusable: nodeItem.handlesOwnLink
-        Accessible.focused: textItem.activeFocus
+        Accessible.focused: textBox.activeFocus
         Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
             nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
         }
 
-        color: {
-            if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
-                return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+        Text {
+            id: textItem
+            width: textBox.width
+            visible: !nodeItem.selEditReady
+            textFormat: Text.RichText
+            wrapMode: Text.WordWrap
+            text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html)
+                ? (nodeItem.focusedInlineLinkIndex >= 0
+                    ? Logic.highlightFocusedRichLink(nodeItem.node, nodeItem.focusedInlineLinkIndex, nodeItem.isDarkPageTheme)
+                    : nodeItem.node.rich_html)
+                : ""
+            Accessible.ignored: true
+
+            color: {
+                if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
+                    return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+                }
+                return Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
             }
-            return Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
-        }
-        linkColor: {
-            if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
-                return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+            linkColor: {
+                if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
+                    return Logic.qtColor(nodeItem.st.hover_color, "#2563eb")
+                }
+                return Logic.qtColor(nodeItem.st.color, "#2563eb")
             }
-            return Logic.qtColor(nodeItem.st.color, "#2563eb")
+
+            font.family: Logic.resolveQtFontFamily(
+                nodeItem.st.font_family,
+                nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
+                nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
+                nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
+            )
+            font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+            font.weight: Number(nodeItem.st.font_weight || 400)
+            font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
+            font.underline: {
+                var dec = (nodeItem.effectiveHovered && nodeItem.st.hover_text_decoration)
+                    ? nodeItem.st.hover_text_decoration
+                    : String(nodeItem.st.text_decoration || "none")
+                return dec === "underline"
+            }
+            font.strikeout: String(nodeItem.st.text_decoration || "none") === "line-through"
+            font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
+            lineHeightMode: Text.FixedHeight
+            lineHeight: Logic.computeLineHeightPx(nodeItem.st.font_size, nodeItem.st.line_height, nodeItem.zoom)
+
+            horizontalAlignment: {
+                var a = String(nodeItem.st.text_align || "left")
+                if (a === "center") return Text.AlignHCenter
+                if (a === "right") return Text.AlignRight
+                if (a === "justify") return Text.AlignJustify
+                return Text.AlignLeft
+            }
+
+            // Link clicks are handled by textMouse (linkAt), which sits above this Text
         }
 
-        font.family: Logic.resolveQtFontFamily(
-            nodeItem.st.font_family,
-            nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
-            nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
-            nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
-        )
-        font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
-        font.weight: Number(nodeItem.st.font_weight || 400)
-        font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
-        font.underline: {
-            var dec = (nodeItem.effectiveHovered && nodeItem.st.hover_text_decoration)
-                ? nodeItem.st.hover_text_decoration
-                : String(nodeItem.st.text_decoration || "none")
-            return dec === "underline"
-        }
-        font.strikeout: String(nodeItem.st.text_decoration || "none") === "line-through"
-        font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
-        lineHeightMode: Text.FixedHeight
-        lineHeight: Logic.computeLineHeightPx(nodeItem.st.font_size, nodeItem.st.line_height, nodeItem.zoom)
-
-        horizontalAlignment: {
-            var a = String(nodeItem.st.text_align || "left")
-            if (a === "center") return Text.AlignHCenter
-            if (a === "right") return Text.AlignRight
-            if (a === "justify") return Text.AlignJustify
-            return Text.AlignLeft
+        // Whole-block selection highlight (no TextEdit needed for blocks selected end to end)
+        Rectangle {
+            visible: nodeItem.selFull && nodeItem.kind === "text"
+            readonly property real cw: Math.min(textBox.width, Math.ceil(textItem.contentWidth) + 2)
+            x: textItem.horizontalAlignment === Text.AlignHCenter ? (textBox.width - cw) / 2
+                : (textItem.horizontalAlignment === Text.AlignRight ? textBox.width - cw : 0)
+            width: cw
+            height: textBox.height
+            color: nodeItem.pageController ? nodeItem.pageController.selectionColor : "#663390ff"
+            Accessible.ignored: true
         }
 
-        onLinkActivated: function(link) {
-            if (nodeItem.pageController) {
-                nodeItem.pageController.activateLink(link)
+        // Read-only selection overlay: same rich text, font, colour, alignment and fixed line height
+        Loader {
+            id: selLoader
+            width: textBox.width
+            active: nodeItem.kind === "text" && nodeItem.selOverlayOn
+            asynchronous: false
+            sourceComponent: TextEdit {
+                width: textBox.width
+                readOnly: true
+                selectByMouse: false
+                selectByKeyboard: false
+                activeFocusOnPress: false
+                activeFocusOnTab: false
+                persistentSelection: true
+                textFormat: TextEdit.RichText
+                wrapMode: TextEdit.WordWrap
+                text: Logic.richHtmlForSelectableText(textItem.text, textItem.lineHeight)
+                color: textItem.color
+                font: textItem.font
+                horizontalAlignment: textItem.horizontalAlignment
+                selectionColor: nodeItem.pageController ? nodeItem.pageController.selectionColor : "#663390ff"
+                selectedTextColor: textItem.color
+                Accessible.ignored: true
             }
+        }
+
+        // Mouse: drag to select (also across blocks), double-click a word, triple-click the block,
+        // Shift+click to extend, right-click for Copy / Select all / Copy link address.
+        // A click without a drag still follows a link under the pointer.
+        MouseArea {
+            id: textMouse
+            anchors.fill: parent
+            enabled: nodeItem.kind === "text" && nodeItem.pageController !== null
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            hoverEnabled: true
+            preventStealing: true
+            property bool overLink: false
+            property bool dragging: false
+            property real pressX: 0
+            property real pressY: 0
+            cursorShape: overLink ? Qt.PointingHandCursor : Qt.IBeamCursor
+            onPositionChanged: function(mouse) {
+                if (!pressed) {
+                    overLink = textItem.linkAt(mouse.x, mouse.y) !== ""
+                    return
+                }
+                if (!(mouse.buttons & Qt.LeftButton)) return
+                if (!dragging && (Math.abs(mouse.x - pressX) > 4 || Math.abs(mouse.y - pressY) > 4)) {
+                    dragging = true
+                    nodeItem.pageController.selectionBegin(nodeItem, pressX, pressY)
+                }
+                if (dragging) nodeItem.pageController.selectionDragTo(textBox, mouse.x, mouse.y)
+            }
+            onPressed: function(mouse) {
+                pressX = mouse.x
+                pressY = mouse.y
+                dragging = false
+                if (mouse.button === Qt.RightButton) {
+                    nodeItem.pageController.openTextMenu(textBox, mouse.x, mouse.y, textItem.linkAt(mouse.x, mouse.y))
+                    return
+                }
+                if (nodeItem.pageController.isTripleClick(nodeItem)) {
+                    nodeItem.pageController.selectBlock(nodeItem)
+                    dragging = true
+                    return
+                }
+                if ((mouse.modifiers & Qt.ShiftModifier) && nodeItem.pageController.hasSelection) {
+                    dragging = true
+                    nodeItem.pageController.selectionExtendTo(textBox, mouse.x, mouse.y)
+                }
+            }
+            onReleased: function(mouse) {
+                if (dragging) nodeItem.pageController.selectionFinished()
+            }
+            onClicked: function(mouse) {
+                if (mouse.button !== Qt.LeftButton || dragging) return
+                var link = textItem.linkAt(mouse.x, mouse.y)
+                nodeItem.pageController.clearSelection()
+                if (link) nodeItem.pageController.activateLink(link)
+            }
+            onDoubleClicked: function(mouse) {
+                if (mouse.button !== Qt.LeftButton) return
+                dragging = true
+                nodeItem.pageController.selectWord(nodeItem, mouse.x, mouse.y)
+            }
+            onExited: overLink = false
         }
 
         // Dual-contrast >=2px focus ring when a single-link text node or an inline link inside it has focus
         Rectangle {
-            visible: textItem.activeFocus || nodeItem.focusedInlineLinkIndex >= 0
+            visible: textBox.activeFocus || nodeItem.focusedInlineLinkIndex >= 0
             anchors.fill: parent
             anchors.margins: -3
             radius: 4
@@ -978,22 +1187,23 @@ Item {
         }
 
         // Keyboard-focusable & screen-reader-accessible companion items for inline `<a href>` runs
-        // inside mixed-text paragraphs (no MouseArea so mouse clicks still hit Text.onLinkActivated).
+        // inside mixed-text paragraphs (no MouseArea; mouse clicks go through textMouse.linkAt).
         Repeater {
             model: nodeItem.inlineLinks
             delegate: Item {
+                id: inlineLinkItem
                 required property var modelData
                 required property int index
                 visible: nodeItem.kind === "text"
                 x: 0
                 y: 0
-                width: Math.max(24, textItem.width)
-                height: Math.max(18, textItem.height)
+                width: Math.max(24, textBox.width)
+                height: Math.max(18, textBox.height)
                 activeFocusOnTab: true
                 onActiveFocusChanged: {
                     if (activeFocus) {
                         nodeItem.focusedInlineLinkIndex = index
-                        if (nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textItem)
+                        if (nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textBox)
                     } else if (nodeItem.focusedInlineLinkIndex === index) {
                         nodeItem.focusedInlineLinkIndex = -1
                     }
@@ -1013,6 +1223,12 @@ Item {
                 Keys.onSpacePressed: function(event) {
                     if (nodeItem.pageController) {
                         nodeItem.pageController.activateLinkFromKeyboard(modelData.href)
+                        event.accepted = true
+                    }
+                }
+                Keys.onPressed: function(event) {
+                    if (nodeItem.pageController && Logic.isContextMenuKey(event.key, event.modifiers)) {
+                        nodeItem.pageController.openLinkMenuFor(inlineLinkItem, modelData.href)
                         event.accepted = true
                     }
                 }
@@ -1354,6 +1570,7 @@ Item {
                         item.inFlexRow = false
                         item.availableWidth = Qt.binding(function() { return Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom)) })
                         item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                        item.orderKey = Logic.childOrderKey(nodeItem.orderKey, "00000")
                         item.node = nodeItem.node.summary
                     }
                 }
@@ -1399,6 +1616,7 @@ Item {
                 model: (nodeItem.kind === "details" && detailsCol.expanded) ? nodeItem.childNodes : []
                 delegate: Loader {
                     required property var modelData
+                    required property int index
                     width: detailsBodyCol.width
                     source: "StaticNode.qml"
                     onLoaded: {
@@ -1407,6 +1625,7 @@ Item {
                         item.inFlexRow = false
                         item.availableWidth = Qt.binding(function() { return detailsBodyCol.width })
                         item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                        item.orderKey = Logic.childOrderKey(Logic.childOrderKey(nodeItem.orderKey, "00001"), Logic.orderKeySegment(index))
                         item.node = modelData
                     }
                 }
@@ -1470,6 +1689,7 @@ Item {
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.tableHeaderText = Qt.binding(function() { return cellMeta.headerText })
                                 item.isRowHeaderCell = Qt.binding(function() { return cellMeta.isRowHeader })
+                                item.orderKey = Logic.childOrderKey(Logic.childOrderKey(Logic.childOrderKey(nodeItem.orderKey, "00001"), Logic.orderKeySegment(tableRowRect.rowIndex)), Logic.orderKeySegment(index))
                                 item.node = modelData
                             }
                         }
