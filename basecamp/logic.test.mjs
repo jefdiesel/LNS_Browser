@@ -222,6 +222,7 @@ import {
   storagePeersKey,
 } from "./qml/logic.mjs";
 import {
+  A11Y_TEXT_NAME_MAX,
   computeEnsureVisibleX,
   computeEnsureVisibleY,
   computeNodeAccessibleInfo,
@@ -3077,4 +3078,32 @@ test("A11y: QML views wire activeFocusOnTab, focus rings, keyboard scrolling, Es
   assert.ok(nodeQml.includes("Logic.extractInlineLinks"), "StaticNode.qml must expose inline links for keyboard Tab and screen readers");
   assert.ok(nodeQml.includes("Logic.computeTableCellHeaders"), "StaticNode.qml must pass table header text to td cells");
   assert.ok(nodeQml.includes("Accessible.Heading") && nodeQml.includes("Accessible.Link") && nodeQml.includes("Accessible.Graphic"), "StaticNode.qml must map semantic roles");
+});
+
+test("A11y fixes: long page text is not cut short for screen readers; closed panels hand focus back", () => {
+  const long = "word ".repeat(400).trim(); // 1999 characters
+  const p = { kind: "text", tag: "p", runs: [{ text: long }] };
+  assert.equal(computeNodeAccessibleInfo(p, {}).name.length, long.length, "paragraph name is the whole text");
+  const li = { kind: "box", tag: "li", children: [p] };
+  assert.equal(computeNodeAccessibleInfo(li, {}).name.length, long.length, "list item name is the whole text");
+  const huge = { kind: "text", tag: "p", runs: [{ text: "x".repeat(A11Y_TEXT_NAME_MAX + 500) }] };
+  assert.equal(computeNodeAccessibleInfo(huge, {}).name.length, A11Y_TEXT_NAME_MAX, "still capped");
+  const link = { kind: "text", tag: "p", href: "lns://demo/a.html", runs: [{ text: long, href: "lns://demo/a.html" }] };
+  assert.ok(computeNodeAccessibleInfo(link, {}).name.length <= 300, "link names keep the short cap");
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  assert.ok(mainQml.includes("function rescueFocus()"), "Main.qml moves focus off hidden panels");
+  for (const flag of ["addFavoriteOpen", "renameFavoriteTarget", "menuOpen", "settingsOpen", "publishOpen", "findOpen"]) {
+    const h = "on" + flag.charAt(0).toUpperCase() + flag.slice(1) + "Changed:";
+    assert.ok(mainQml.includes(h) && mainQml.split(h)[1].split("\n")[0].includes("rescueFocus"), h + " rescues focus");
+  }
+  // activeFocusOnTab must not be gated on panel state (Qt warns and keeps focus on the hidden item);
+  // hidden panels are already left out of the Tab chain.
+  const gated = mainQml.split("\n").filter((l) => /activeFocusOnTab:\s*root\./.test(l));
+  assert.deepEqual(gated, [], "no activeFocusOnTab bound to root state");
+  assert.ok(pageQml.includes("function activateLinkFromKeyboard(") && pageQml.includes("refocusOnNextDoc"), "keyboard link activation refocuses the next page");
+  const mouseCalls = nodeQml.split("\n").filter((l) => l.includes("pageController.activateLink("));
+  assert.equal(mouseCalls.length, 4, "only the 4 mouse handlers use activateLink; keys and screen readers use activateLinkFromKeyboard");
 });

@@ -4810,13 +4810,12 @@ fn collect_inline_runs(
                     }
                 }
                 active_href = Some(safe);
-                if node.aria_label.is_some() {
-                    active_aria_label = node.aria_label.clone();
-                }
+                // A link's accessible name comes only from its own aria-label (else its text).
+                // aria-label on a generic inline element (span, em) names nothing in ARIA, so it
+                // is not passed down to runs or to a link nested inside it.
+                active_aria_label = node.aria_label.clone();
             }
         }
-    } else if node.aria_label.is_some() && active_aria_label.is_none() {
-        active_aria_label = node.aria_label.clone();
     }
 
     let is_code = node.tag == "code";
@@ -6066,6 +6065,19 @@ mod tests {
             .find(|r| r.href.as_deref() == Some("lns://demo/next.html"))
             .expect("inline link run");
         assert_eq!(inline_link_run.aria_label.as_deref(), Some("Next chapter"));
+
+        // aria-label on a plain span must not rename a link inside it
+        let html2 = r##"<p>Go <span aria-label="ignored"><a href="./x.html">Plain</a></span>.</p>"##;
+        let doc2 = render_static_html(html2, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        fn first_link_run(n: &RenderNode) -> Option<&TextRun> {
+            n.runs
+                .iter()
+                .find(|r| r.href.is_some())
+                .or_else(|| n.children.iter().find_map(first_link_run))
+        }
+        let run2 = first_link_run(&doc2.root).expect("link run");
+        assert_eq!(run2.text.trim(), "Plain");
+        assert_eq!(run2.aria_label, None);
 
         let svg = &doc.root.children[2];
         assert_eq!(svg.kind, "svg");

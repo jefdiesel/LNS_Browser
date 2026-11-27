@@ -671,6 +671,41 @@ Item {
         focusActiveViewport()
     }
 
+    // Keyboard focus rescue: when a menu, dialog, bar or panel closes while one of its controls
+    // has focus, Qt leaves focus on the now hidden item, so Tab and Enter stop working. Move focus
+    // to the page. Acts only on hidden items inside the browser, never on Basecamp's own items.
+    function rescueFocus() {
+        var w = root.Window.window
+        if (!w || !w.active || !root.visible) return
+        var f = w.activeFocusItem
+        if (!f || f.visible) return
+        for (var p = f; p; p = p.parent) {
+            if (p === root) { focusActiveViewport(); return }
+        }
+    }
+    onMenuOpenChanged: if (!menuOpen) Qt.callLater(rescueFocus)
+    onNavDropdownModeChanged: if (navDropdownMode === "") Qt.callLater(rescueFocus)
+    onTileMenuTargetChanged: if (tileMenuTarget === null) Qt.callLater(rescueFocus)
+    onAddFavoriteOpenChanged: if (!addFavoriteOpen) Qt.callLater(rescueFocus)
+    onRenameFavoriteTargetChanged: if (renameFavoriteTarget === null) Qt.callLater(rescueFocus)
+    onFindOpenChanged: if (!findOpen) Qt.callLater(rescueFocus)
+    onSettingsOpenChanged: if (!settingsOpen) Qt.callLater(rescueFocus)
+    onPublishOpenChanged: if (!publishOpen) Qt.callLater(rescueFocus)
+    onDownloadsDrawerOpenChanged: if (!downloadsDrawerOpen) Qt.callLater(rescueFocus)
+    onFilesDrawerOpenChanged: if (!filesDrawerOpen) Qt.callLater(rescueFocus)
+    onVerifiedDrawerOpenChanged: if (!verifiedDrawerOpen) Qt.callLater(rescueFocus)
+    onPendingDownloadChanged: if (pendingDownload === null) Qt.callLater(rescueFocus)
+    onPendingExternalUrlChanged: if (pendingExternalUrl === "") Qt.callLater(rescueFocus)
+    onDownloadBannerChanged: if (downloadBanner === null) Qt.callLater(rescueFocus)
+    onHistoryClearConfirmChanged: if (!historyClearConfirm) Qt.callLater(rescueFocus)
+    onActiveTabIndexChanged: Qt.callLater(rescueFocus)
+
+    // A keyboard action that destroys the focused control (closing a tab, removing a History
+    // entry) leaves nothing focused: put focus on the page once the list has updated.
+    function focusPageLater() {
+        Qt.callLater(focusActiveViewport)
+    }
+
     function ensureHorizontalVisible(flick, targetItem) {
         if (!flick || !targetItem) return
         var pt = targetItem.mapToItem(flick.contentItem, 0, 0)
@@ -4315,14 +4350,14 @@ Item {
                                             color: "transparent"
                                             activeFocusOnTab: true
                                             onActiveFocusChanged: if (activeFocus) root.ensureHorizontalVisible(tabStripFlick, tabDelegate)
-                                            Keys.onReturnPressed: function(event) { root.closeTabAt(index); event.accepted = true }
-                                            Keys.onEnterPressed: function(event) { root.closeTabAt(index); event.accepted = true }
-                                            Keys.onSpacePressed: function(event) { root.closeTabAt(index); event.accepted = true }
+                                            Keys.onReturnPressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
+                                            Keys.onEnterPressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
+                                            Keys.onSpacePressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
                                             Accessible.role: Accessible.Button
                                             Accessible.name: "Close tab " + tabDelegate.tabLabel
                                             Accessible.focusable: true
                                             Accessible.focused: activeFocus
-                                            Accessible.onPressAction: root.closeTabAt(index)
+                                            Accessible.onPressAction: { root.closeTabAt(index); root.focusPageLater() }
                                             Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                                             MouseArea {
                                                 anchors.fill: parent
@@ -4623,7 +4658,7 @@ Item {
                                 color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.raised)
                                 border.width: activeFocus ? 2 : 1
                                 border.color: activeFocus ? root.focusRing : (root.verifiedDrawerOpen ? root.brass : "transparent")
-                                activeFocusOnTab: visible
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
@@ -4698,7 +4733,7 @@ Item {
                                 width: px(26); height: px(26); radius: px(6)
                                 color: "transparent"
                                 readonly property bool starred: root.activeTab ? Logic.isBookmarked(root.bookmarks, root.activeTab.url) : false
-                                activeFocusOnTab: visible
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
@@ -4823,7 +4858,7 @@ Item {
                             id: findInput
                             anchors.fill: parent; anchors.margins: px(4)
                             color: root.ink; font.pixelSize: px(11); selectByMouse: true
-                            activeFocusOnTab: root.findOpen
+                            activeFocusOnTab: true
                             text: root.findQuery
                             onTextEdited: { root.findQuery = text; root.runFind() }
                             onAccepted: root.runFind()
@@ -4845,7 +4880,7 @@ Item {
                     Rectangle {
                         id: closeFindBtn
                         width: px(22); height: px(22); radius: px(4); color: root.raised
-                        activeFocusOnTab: root.findOpen
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
@@ -4884,7 +4919,7 @@ Item {
                     Rectangle {
                         id: openExtBtn
                         implicitWidth: openExtTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
-                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
@@ -4906,7 +4941,7 @@ Item {
                     Rectangle {
                         id: copyExtBtn
                         implicitWidth: copyExtTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
-                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
@@ -4922,7 +4957,7 @@ Item {
                     Rectangle {
                         id: dismissExtBtn
                         width: px(24); height: px(24); radius: px(5); color: root.raised
-                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
@@ -4967,7 +5002,7 @@ Item {
                     Rectangle {
                         id: confirmDlBtn
                         implicitWidth: confirmDlTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
-                        activeFocusOnTab: root.pendingDownload !== null
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
@@ -4986,7 +5021,7 @@ Item {
                     Rectangle {
                         id: cancelDlBtn
                         implicitWidth: cancelDlTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
-                        activeFocusOnTab: root.pendingDownload !== null
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.pendingDownload = null; event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.pendingDownload = null; event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.pendingDownload = null; event.accepted = true }
@@ -5036,7 +5071,7 @@ Item {
                         Rectangle {
                             id: dismissDlBannerBtn
                             width: px(22); height: px(22); radius: px(4); color: root.raised
-                            activeFocusOnTab: root.downloadBanner !== null
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { root.downloadBanner = null; event.accepted = true }
                             Keys.onEnterPressed: function(event) { root.downloadBanner = null; event.accepted = true }
                             Keys.onSpacePressed: function(event) { root.downloadBanner = null; event.accepted = true }
@@ -5180,7 +5215,7 @@ Item {
                         implicitWidth: staleRetryTxt.implicitWidth + px(14)
                         height: px(24); radius: px(6)
                         color: root.brass
-                        activeFocusOnTab: visible
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
@@ -5237,7 +5272,7 @@ Item {
                     Rectangle {
                         id: dismissNoticeBtn
                         width: px(22); height: px(22); radius: px(4); color: root.raised
-                        activeFocusOnTab: noticeBanner.visible
+                        activeFocusOnTab: true
                         Keys.onReturnPressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
                         Keys.onEnterPressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
                         Keys.onSpacePressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
@@ -5278,7 +5313,7 @@ Item {
                                 id: closeDlPanelBtn
                                 Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
                                 width: px(24); height: px(24); radius: px(5); color: root.raised
-                                activeFocusOnTab: root.downloadsDrawerOpen
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
@@ -5358,7 +5393,7 @@ Item {
                                 id: startStBtn
                                 visible: !root.basecampStorageRunning
                                 implicitWidth: startStTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.brass
-                                activeFocusOnTab: root.settingsOpen && visible
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.startBasecampStorage(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.startBasecampStorage(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.startBasecampStorage(); event.accepted = true }
@@ -5375,7 +5410,7 @@ Item {
                                 id: useBcBtn
                                 visible: root.storageBackend !== "basecamp"
                                 implicitWidth: useBcTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.raised; border.color: root.line
-                                activeFocusOnTab: root.settingsOpen && visible
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
@@ -5400,7 +5435,7 @@ Item {
                                 TextEdit {
                                     id: peersEdit; width: parent.width
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
-                                    activeFocusOnTab: root.settingsOpen
+                                    activeFocusOnTab: true
                                     text: root.storagePeersInput; onTextChanged: root.storagePeersInput = text
                                     // Prevent Tab keyboard trap inside multiline TextEdit
                                     Keys.onTabPressed: function(event) {
@@ -5432,7 +5467,7 @@ Item {
                                 color: root.useDefaultSeedPeer ? root.brass : root.slate
                                 border.width: activeFocus ? 2 : 1
                                 border.color: activeFocus ? root.focusRing : root.line
-                                activeFocusOnTab: root.settingsOpen
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
@@ -5491,7 +5526,7 @@ Item {
                             TextInput {
                                 id: storageApiField
                                 anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12)
-                                activeFocusOnTab: root.settingsOpen
+                                activeFocusOnTab: true
                                 text: root.storageApiInput; onTextEdited: root.storageApiInput = text
                                 onAccepted: root.saveSettings()
                                 Accessible.role: Accessible.EditableText
@@ -5508,7 +5543,7 @@ Item {
                             Rectangle {
                                 id: saveSettingsBtn
                                 width: px(110); height: px(30); radius: px(6); color: root.brass
-                                activeFocusOnTab: root.settingsOpen
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.saveSettings(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.saveSettings(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.saveSettings(); event.accepted = true }
@@ -5525,7 +5560,7 @@ Item {
                                 id: clearApiBtn
                                 visible: root.storageApiInput.length > 0
                                 width: px(96); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                                activeFocusOnTab: root.settingsOpen && visible
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
@@ -5541,7 +5576,7 @@ Item {
                             Rectangle {
                                 id: closeSettingsBtn
                                 width: px(76); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                                activeFocusOnTab: root.settingsOpen
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.settingsOpen = false; event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.settingsOpen = false; event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.settingsOpen = false; event.accepted = true }
@@ -5580,7 +5615,7 @@ Item {
                             id: cidModeBtn
                             implicitWidth: cidModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "cid" ? root.brass : root.raised; border.color: root.line
-                            activeFocusOnTab: root.publishOpen
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { root.pubMode = "cid"; event.accepted = true }
                             Keys.onEnterPressed: function(event) { root.pubMode = "cid"; event.accepted = true }
                             Keys.onSpacePressed: function(event) { root.pubMode = "cid"; event.accepted = true }
@@ -5599,7 +5634,7 @@ Item {
                             id: pageModeBtn
                             implicitWidth: pageModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "page" ? root.brass : root.raised; border.color: root.line
-                            activeFocusOnTab: root.publishOpen
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { root.pubMode = "page"; event.accepted = true }
                             Keys.onEnterPressed: function(event) { root.pubMode = "page"; event.accepted = true }
                             Keys.onSpacePressed: function(event) { root.pubMode = "page"; event.accepted = true }
@@ -5626,7 +5661,7 @@ Item {
                             TextInput {
                                 id: pubNameField
                                 anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11)
-                                activeFocusOnTab: root.publishOpen
+                                activeFocusOnTab: true
                                 text: root.pubName; onTextEdited: root.pubName = text
                                 Accessible.role: Accessible.EditableText
                                 Accessible.name: "LNS Name"
@@ -5648,7 +5683,7 @@ Item {
                             TextInput {
                                 id: pubPathField
                                 anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11)
-                                activeFocusOnTab: root.publishOpen && root.pubMode === "cid"
+                                activeFocusOnTab: true
                                 text: root.pubLocalPath; onTextEdited: root.pubLocalPath = text
                                 Accessible.role: Accessible.EditableText
                                 Accessible.name: "Local file path"
@@ -5668,7 +5703,7 @@ Item {
                             TextEdit {
                                 id: htmlEdit; width: parent.width
                                 color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
-                                activeFocusOnTab: root.publishOpen
+                                activeFocusOnTab: true
                                 text: root.pubHtml; onTextChanged: root.pubHtml = text
                                 Keys.onTabPressed: function(event) {
                                     var nxt = nextItemInFocusChain(true)
@@ -5695,7 +5730,7 @@ Item {
                         Rectangle {
                             id: pubSubmitBtn
                             implicitWidth: pubBtnTxt.implicitWidth + px(20); height: px(30); radius: px(6); color: root.brass
-                            activeFocusOnTab: root.publishOpen && !root.loading
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
                             Keys.onEnterPressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
                             Keys.onSpacePressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
@@ -5718,7 +5753,7 @@ Item {
                             id: copyDeepLinkBtn
                             visible: root.lastDeepLink.length > 0
                             implicitWidth: copyDlTxt.implicitWidth + px(14); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                            activeFocusOnTab: root.publishOpen && visible
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
                             Keys.onEnterPressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
                             Keys.onSpacePressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
@@ -5734,7 +5769,7 @@ Item {
                         Rectangle {
                             id: closePublishBtn
                             width: px(68); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                            activeFocusOnTab: root.publishOpen
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: function(event) { root.publishOpen = false; event.accepted = true }
                             Keys.onEnterPressed: function(event) { root.publishOpen = false; event.accepted = true }
                             Keys.onSpacePressed: function(event) { root.publishOpen = false; event.accepted = true }
@@ -5774,7 +5809,7 @@ Item {
                             Rectangle {
                                 id: closeFilesBtn
                                 width: px(20); height: px(20); radius: px(4); color: root.raised
-                                activeFocusOnTab: root.filesDrawerOpen && root.activeTabFiles.length > 0
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
@@ -5950,7 +5985,7 @@ Item {
                                 Rectangle {
                                     id: nfBackBtn
                                     implicitWidth: nfBackTxt.implicitWidth + px(20); height: px(32); radius: px(7); color: root.brass
-                                    activeFocusOnTab: root.activeTab !== null && !!root.activeTab.notFoundState
+                                    activeFocusOnTab: true
                                     Keys.onReturnPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
                                     Keys.onEnterPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
                                     Keys.onSpacePressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
@@ -6021,7 +6056,7 @@ Item {
                                 Rectangle {
                                     id: storageRetryBtn
                                     implicitWidth: retryTxt.implicitWidth + px(22); height: px(30); radius: px(7); color: root.brass
-                                    activeFocusOnTab: root.activeTab !== null && !root.activeTab.notFoundState && !!root.activeTab.storageError
+                                    activeFocusOnTab: true
                                     Keys.onReturnPressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
                                     Keys.onEnterPressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
                                     Keys.onSpacePressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
@@ -6073,6 +6108,8 @@ Item {
                     Flickable {
                         id: favoritesScroll
                         visible: root.activeTabIsNewTab
+                        Accessible.role: Accessible.Pane
+                        Accessible.name: "Favorites"
                         anchors.fill: parent
                         anchors.leftMargin: px(28)
                         anchors.rightMargin: px(28)
@@ -6349,6 +6386,8 @@ Item {
                     Flickable {
                         id: historyScroll
                         visible: root.activeTabIsHistory
+                        Accessible.role: Accessible.Pane
+                        Accessible.name: "History"
                         anchors.fill: parent
                         anchors.leftMargin: px(28)
                         anchors.rightMargin: px(28)
@@ -6401,7 +6440,7 @@ Item {
                                     Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32)
                                     height: px(32); radius: px(7)
                                     color: root.raised; border.color: root.line
-                                    activeFocusOnTab: root.activeTabIsHistory && visible
+                                    activeFocusOnTab: true
                                     Keys.onReturnPressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
                                     Keys.onEnterPressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
                                     Keys.onSpacePressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
@@ -6447,7 +6486,7 @@ Item {
                                         Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
                                         height: px(30); radius: px(7)
                                         color: root.alarm
-                                        activeFocusOnTab: root.activeTabIsHistory && root.historyClearConfirm
+                                        activeFocusOnTab: true
                                         Keys.onReturnPressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
                                         Keys.onEnterPressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
                                         Keys.onSpacePressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
@@ -6479,7 +6518,7 @@ Item {
                                         Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
                                         height: px(30); radius: px(7)
                                         color: root.raised; border.color: root.line
-                                        activeFocusOnTab: root.activeTabIsHistory && root.historyClearConfirm
+                                        activeFocusOnTab: true
                                         Keys.onReturnPressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
                                         Keys.onEnterPressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
                                         Keys.onSpacePressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
@@ -6530,7 +6569,7 @@ Item {
                                         color: root.ink
                                         font.pixelSize: px(13)
                                         selectByMouse: true
-                                        activeFocusOnTab: root.activeTabIsHistory
+                                        activeFocusOnTab: true
                                         text: root.historySearchQuery
                                         onTextEdited: root.historySearchQuery = text
                                         Accessible.role: Accessible.EditableText
@@ -6557,7 +6596,7 @@ Item {
                                         Layout.preferredWidth: px(22); Layout.preferredHeight: px(22)
                                         width: px(22); height: px(22); radius: px(5)
                                         color: root.raised
-                                        activeFocusOnTab: root.activeTabIsHistory && visible
+                                        activeFocusOnTab: true
                                         Keys.onReturnPressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
                                         Keys.onEnterPressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
                                         Keys.onSpacePressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
@@ -6744,14 +6783,14 @@ Item {
                                                             opacity: (histRowArea.containsMouse || histDelArea.containsMouse || histRow.activeFocus || histDelBtn.activeFocus) ? 1.0 : 0.0
                                                             activeFocusOnTab: true
                                                             onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(historyScroll, historyPageCol, histRow)
-                                                            Keys.onReturnPressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
-                                                            Keys.onEnterPressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
-                                                            Keys.onSpacePressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
+                                                            Keys.onReturnPressed: function(event) { root.removeHistoryEntry(modelData.url); root.focusPageLater(); event.accepted = true }
+                                                            Keys.onEnterPressed: function(event) { root.removeHistoryEntry(modelData.url); root.focusPageLater(); event.accepted = true }
+                                                            Keys.onSpacePressed: function(event) { root.removeHistoryEntry(modelData.url); root.focusPageLater(); event.accepted = true }
                                                             Accessible.role: Accessible.Button
                                                             Accessible.name: "Remove " + (modelData.title || modelData.url) + " from history"
                                                             Accessible.focusable: true
                                                             Accessible.focused: activeFocus
-                                                            Accessible.onPressAction: root.removeHistoryEntry(modelData.url)
+                                                            Accessible.onPressAction: { root.removeHistoryEntry(modelData.url); root.focusPageLater() }
                                                             Text {
                                                                 anchors.centerIn: parent
                                                                 textFormat: Text.PlainText
@@ -6783,6 +6822,20 @@ Item {
                             }
                         }
                     }
+
+                    // 2px focus ring when Favorites or History itself has keyboard focus
+                    // (after Escape from the address bar or when a dialog/menu closes)
+                    Rectangle {
+                        visible: favoritesScroll.activeFocus || historyScroll.activeFocus
+                        anchors.fill: favoritesScroll.activeFocus ? favoritesScroll : historyScroll
+                        anchors.margins: -px(6)
+                        radius: px(8)
+                        color: "transparent"
+                        border.width: 2
+                        border.color: root.focusRing
+                        z: 50
+                        Accessible.ignored: true
+                    }
                 }
 
                 // Right Docked Drawer: Verified Site Inspector
@@ -6802,7 +6855,7 @@ Item {
                             Rectangle {
                                 id: closeVerBtn
                                 width: px(20); height: px(20); radius: px(4); color: root.raised
-                                activeFocusOnTab: root.verifiedDrawerOpen && root.activeTabHasSite
+                                activeFocusOnTab: true
                                 Keys.onReturnPressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
                                 Keys.onEnterPressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
                                 Keys.onSpacePressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
@@ -6971,7 +7024,7 @@ Item {
                     id: menuHistItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mHistArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.down: menuFavItem
                     KeyNavigation.up: menuSettingsItem
                     Keys.onReturnPressed: function(event) { root.openHistoryPage(); event.accepted = true }
@@ -6997,7 +7050,7 @@ Item {
                     id: menuFavItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mFavArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuHistItem
                     KeyNavigation.down: menuDlItem
                     Keys.onReturnPressed: function(event) { root.goHome(); event.accepted = true }
@@ -7021,7 +7074,7 @@ Item {
                     id: menuDlItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mDlArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuFavItem
                     KeyNavigation.down: menuFindItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false; event.accepted = true }
@@ -7050,7 +7103,7 @@ Item {
                     id: menuFindItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mFindArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuDlItem
                     KeyNavigation.down: menuFilesItem.visible ? menuFilesItem : menuPubItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
@@ -7088,7 +7141,7 @@ Item {
                     visible: root.activeTabFiles.length > 0
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mFilesArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen && visible
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuFindItem
                     KeyNavigation.down: menuPubItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
@@ -7118,7 +7171,7 @@ Item {
                     id: menuPubItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mPubArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuFilesItem.visible ? menuFilesItem : menuFindItem
                     KeyNavigation.down: menuSettingsItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
@@ -7145,7 +7198,7 @@ Item {
                     id: menuSettingsItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mCfgArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.menuOpen
+                    activeFocusOnTab: true
                     KeyNavigation.up: menuPubItem
                     KeyNavigation.down: menuHistItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
@@ -7326,7 +7379,7 @@ Item {
                     id: tileMenuNewTabItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
                     color: (tmNewTabArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.tileMenuTarget !== null
+                    activeFocusOnTab: true
                     KeyNavigation.down: tileMenuRenItem
                     KeyNavigation.up: tileMenuRmItem
                     Keys.onReturnPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; root.closeAllPopups(); if (u) root.openNewTab(u, false); event.accepted = true }
@@ -7357,7 +7410,7 @@ Item {
                     id: tileMenuRenItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
                     color: (tmRenArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.tileMenuTarget !== null
+                    activeFocusOnTab: true
                     KeyNavigation.up: tileMenuNewTabItem
                     KeyNavigation.down: tileMenuRmItem
                     Keys.onReturnPressed: function(event) { var target = root.tileMenuTarget; root.openRenameFavoriteDialog(target); event.accepted = true }
@@ -7387,7 +7440,7 @@ Item {
                     id: tileMenuRmItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
                     color: (tmRmArea.containsMouse || activeFocus) ? root.raised : "transparent"
-                    activeFocusOnTab: root.tileMenuTarget !== null
+                    activeFocusOnTab: true
                     KeyNavigation.up: tileMenuRenItem
                     KeyNavigation.down: tileMenuNewTabItem
                     Keys.onReturnPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; if (u) root.removeBookmarkUrl(u); event.accepted = true }
@@ -7457,7 +7510,7 @@ Item {
                                 anchors.fill: parent; anchors.margins: px(7)
                                 verticalAlignment: TextInput.AlignVCenter
                                 color: root.ink; font.family: root.mono; font.pixelSize: px(13); selectByMouse: true
-                                activeFocusOnTab: root.addFavoriteOpen
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: addFavTitleField
                                 KeyNavigation.backtab: saveAddFavBtn
                                 text: root.addFavoriteUrlInput
@@ -7490,7 +7543,7 @@ Item {
                                 anchors.fill: parent; anchors.margins: px(7)
                                 verticalAlignment: TextInput.AlignVCenter
                                 color: root.ink; font.pixelSize: px(13); selectByMouse: true
-                                activeFocusOnTab: root.addFavoriteOpen
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: cancelAddFavBtn
                                 KeyNavigation.backtab: addFavUrlField
                                 text: root.addFavoriteTitleInput
@@ -7529,7 +7582,7 @@ Item {
                             Rectangle {
                                 id: cancelAddFavBtn
                                 implicitWidth: cancelAddFavTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
-                                activeFocusOnTab: root.addFavoriteOpen
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: saveAddFavBtn
                                 KeyNavigation.backtab: addFavTitleField
                                 Keys.onReturnPressed: function(event) { root.addFavoriteOpen = false; event.accepted = true }
@@ -7547,7 +7600,7 @@ Item {
                             Rectangle {
                                 id: saveAddFavBtn
                                 implicitWidth: saveAddFavTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
-                                activeFocusOnTab: root.addFavoriteOpen
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: addFavUrlField
                                 KeyNavigation.backtab: cancelAddFavBtn
                                 Keys.onReturnPressed: function(event) { root.submitAddFavorite(); event.accepted = true }
@@ -7609,7 +7662,7 @@ Item {
                                 anchors.fill: parent; anchors.margins: px(7)
                                 verticalAlignment: TextInput.AlignVCenter
                                 color: root.ink; font.pixelSize: px(13); selectByMouse: true
-                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: cancelRenFavBtn
                                 KeyNavigation.backtab: saveRenFavBtn
                                 text: root.renameFavoriteInput
@@ -7629,7 +7682,7 @@ Item {
                             Rectangle {
                                 id: cancelRenFavBtn
                                 implicitWidth: cancelRenTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
-                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: saveRenFavBtn
                                 KeyNavigation.backtab: renameFavField
                                 Keys.onReturnPressed: function(event) { root.renameFavoriteTarget = null; event.accepted = true }
@@ -7647,7 +7700,7 @@ Item {
                             Rectangle {
                                 id: saveRenFavBtn
                                 implicitWidth: saveRenTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
-                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                activeFocusOnTab: true
                                 KeyNavigation.tab: renameFavField
                                 KeyNavigation.backtab: cancelRenFavBtn
                                 Keys.onReturnPressed: function(event) { root.submitRenameFavorite(); event.accepted = true }

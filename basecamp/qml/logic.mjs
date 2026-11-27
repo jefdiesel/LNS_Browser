@@ -5501,6 +5501,13 @@ export function seedPeerSettingFromConfig(cfg, readOk) {
 
 // ── Accessibility & Keyboard Navigation Helpers (Steps 1 & 2) ───────────
 
+/**
+ * Longest accessible name for page text (paragraphs, headings, list items, table cells). Screen
+ * readers read Accessible.name in full, so a short cap would cut off long paragraphs. Link names
+ * keep their short cap.
+ */
+export const A11Y_TEXT_NAME_MAX = 4000;
+
 /** High-contrast focus ring color for dark and light themes (>= 3:1 contrast). */
 export function focusRingColor(isDark) {
   return isDark ? "#ffd166" : "#0055ff";
@@ -5959,7 +5966,7 @@ export function computeNodeAccessibleInfo(node, opts) {
 
   // 6. Headings (h1..h6)
   if (headingLevel > 0) {
-    const headingText = ariaLabel || extractNodePlainText(node, 300);
+    const headingText = ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
     return {
       roleKey: "heading",
       name: headingText,
@@ -5973,7 +5980,7 @@ export function computeNodeAccessibleInfo(node, opts) {
 
   // 7. Table cells (th / td)
   if (tag === "th") {
-    const cellText = ariaLabel || extractNodePlainText(node, 300);
+    const cellText = ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
     return {
       roleKey: o.isRowHeader ? "rowHeader" : "columnHeader",
       name: cellText,
@@ -5986,7 +5993,7 @@ export function computeNodeAccessibleInfo(node, opts) {
   }
   if (tag === "td") {
     const header = sanitizeDisplayText(o.tableHeaderText || "", 120);
-    const cellText = ariaLabel || extractNodePlainText(node, 300);
+    const cellText = ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
     const combined = header ? (cellText ? (header + ": " + cellText) : header) : cellText;
     return {
       roleKey: "cell",
@@ -6013,7 +6020,7 @@ export function computeNodeAccessibleInfo(node, opts) {
     };
   }
   if (tag === "li") {
-    const itemText = ariaLabel || extractNodePlainText(node, 300);
+    const itemText = ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
     return {
       roleKey: "listItem",
       name: itemText,
@@ -6027,7 +6034,7 @@ export function computeNodeAccessibleInfo(node, opts) {
 
   // 9. Paragraphs and text nodes
   if (kind === "text") {
-    const txt = ariaLabel || extractNodePlainText(node, 400);
+    const txt = ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
     // When a parent link box owns this exact link, ignore duplicate child text node on AT if empty,
     // or keep StaticText with text when inside non-link container.
     return {
@@ -6044,7 +6051,7 @@ export function computeNodeAccessibleInfo(node, opts) {
   if (tag === "p") {
     return {
       roleKey: "paragraph",
-      name: ariaLabel || extractNodePlainText(node, 400),
+      name: ariaLabel || extractNodePlainText(node, A11Y_TEXT_NAME_MAX),
       description: "",
       ignored: false,
       headingLevel: 0,

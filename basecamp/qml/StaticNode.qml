@@ -305,19 +305,19 @@ Item {
             onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(boxRect)
             Keys.onReturnPressed: function(event) {
                 if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                     event.accepted = true
                 }
             }
             Keys.onEnterPressed: function(event) {
                 if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                     event.accepted = true
                 }
             }
             Keys.onSpacePressed: function(event) {
                 if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                     event.accepted = true
                 }
             }
@@ -328,7 +328,7 @@ Item {
             Accessible.focusable: nodeItem.handlesOwnLink
             Accessible.focused: boxRect.activeFocus
             Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
             }
             readonly property real contentNaturalH: {
                 if (nodeItem.layoutMode === "grid") return gridContainer.naturalHeight
@@ -881,19 +881,19 @@ Item {
         onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textItem)
         Keys.onReturnPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onEnterPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onSpacePressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
@@ -904,7 +904,7 @@ Item {
         Accessible.focusable: nodeItem.handlesOwnLink
         Accessible.focused: textItem.activeFocus
         Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-            nodeItem.pageController.activateLink(nodeItem.ownHref)
+            nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
         }
 
         color: {
@@ -1000,19 +1000,19 @@ Item {
                 }
                 Keys.onReturnPressed: function(event) {
                     if (nodeItem.pageController) {
-                        nodeItem.pageController.activateLink(modelData.href)
+                        nodeItem.pageController.activateLinkFromKeyboard(modelData.href)
                         event.accepted = true
                     }
                 }
                 Keys.onEnterPressed: function(event) {
                     if (nodeItem.pageController) {
-                        nodeItem.pageController.activateLink(modelData.href)
+                        nodeItem.pageController.activateLinkFromKeyboard(modelData.href)
                         event.accepted = true
                     }
                 }
                 Keys.onSpacePressed: function(event) {
                     if (nodeItem.pageController) {
-                        nodeItem.pageController.activateLink(modelData.href)
+                        nodeItem.pageController.activateLinkFromKeyboard(modelData.href)
                         event.accepted = true
                     }
                 }
@@ -1022,7 +1022,7 @@ Item {
                 Accessible.focusable: true
                 Accessible.focused: activeFocus
                 Accessible.onPressAction: if (nodeItem.pageController) {
-                    nodeItem.pageController.activateLink(modelData.href)
+                    nodeItem.pageController.activateLinkFromKeyboard(modelData.href)
                 }
             }
         }
@@ -1039,19 +1039,19 @@ Item {
         onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(imageFrame)
         Keys.onReturnPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onEnterPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onSpacePressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
@@ -1062,7 +1062,7 @@ Item {
         Accessible.focusable: nodeItem.handlesOwnLink
         Accessible.focused: imageFrame.activeFocus
         Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-            nodeItem.pageController.activateLink(nodeItem.ownHref)
+            nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
         }
 
         readonly property string imgFileUrl: (nodeItem.kind === "image"
@@ -1199,19 +1199,19 @@ Item {
         onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(svgCanvas)
         Keys.onReturnPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onEnterPressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
         Keys.onSpacePressed: function(event) {
             if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
                 event.accepted = true
             }
         }
@@ -1222,7 +1222,7 @@ Item {
         Accessible.focusable: nodeItem.handlesOwnLink
         Accessible.focused: svgCanvas.activeFocus
         Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
-            nodeItem.pageController.activateLink(nodeItem.ownHref)
+            nodeItem.pageController.activateLinkFromKeyboard(nodeItem.ownHref)
         }
         property var svgNode: nodeItem.kind === "svg" ? nodeItem.node : null
         width: {

@@ -58,9 +58,26 @@ Rectangle {
     }
 
     function activateLink(rawHref) {
+        requestLink(rawHref, false)
+    }
+
+    // Keyboard / screen-reader activation: the focused link is destroyed when the next page
+    // renders, so put focus on the new page's viewport (as browsers do) instead of losing it.
+    property bool refocusOnNextDoc: false
+    function activateLinkFromKeyboard(rawHref) {
+        requestLink(rawHref, true)
+    }
+    function requestLink(rawHref, fromKeyboard) {
         var s = String(rawHref || "").trim()
         if (!s) return
+        refocusOnNextDoc = fromKeyboard
         linkRequested(s)
+    }
+    onDocChanged: {
+        if (refocusOnNextDoc) {
+            refocusOnNextDoc = false
+            Qt.callLater(focusViewport)
+        }
     }
 
     function focusViewport() {
