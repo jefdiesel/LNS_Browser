@@ -383,6 +383,21 @@ export function isBusyReply(reply, errText) {
   return low === "busy" || low.indexOf("module is busy") !== -1 || low.indexOf("currently busy") !== -1;
 }
 
+export function isNameNotFoundError(errText) {
+  const low = String(errText || "").trim().toLowerCase();
+  if (!low) return false;
+  if (low.indexOf("core module") !== -1 || low.indexOf("run inside basecamp") !== -1) return false;
+  // The names module answers null for an unregistered name or a missing page, so this
+  // only catches the module's own "not registered" wording. Generic "not found" /
+  // "does not exist" text (RPC method, account, file) is a real failure and stays an error.
+  return (
+    low.indexOf("is not registered") !== -1 ||
+    low.indexOf("name not registered") !== -1 ||
+    low.indexOf("no such name") !== -1 ||
+    low.indexOf("name not found") !== -1
+  );
+}
+
 export function formatUnreachableCidError(cid, detail) {
   const short = shortHash(cid, 12, 8);
   const raw = String(detail || "").trim();
@@ -2967,6 +2982,7 @@ export function createTab(id, opts) {
     siteInfo: o.siteInfo || null,
     notFoundState: o.notFoundState || null,
     storageError: o.storageError || null,
+    noSiteState: o.noSiteState || null,
     navSeq: Number(o.navSeq || 0),
     rawHtml: String(o.rawHtml || ""),
     stylesheetsMap: o.stylesheetsMap || null,
@@ -3005,6 +3021,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     siteInfo: null,
     notFoundState: null,
     storageError: null,
+    noSiteState: null,
     rawHtml: "",
     stylesheetsMap: createSafeMap(),
     imageDataMap: createSafeMap(),
@@ -3035,6 +3052,7 @@ export function errorTabState(tab, cid, path, message) {
     staticDoc: null,
     pageData: null,
     notFoundState: null,
+    noSiteState: null,
     storageError: {
       cid: cid || "",
       path: path || "/",
@@ -3053,6 +3071,7 @@ export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     storageError: null,
+    noSiteState: null,
     notFoundState: {
       requestedPath: requestedPath || "/",
       siteBase: siteBase || (tab ? tab.siteBase : ""),
@@ -3061,8 +3080,43 @@ export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
   });
 }
 
-export function noSiteTabState(tab, siteInfoObj) {
+export function formatNoSiteMessage(nameOrTab) {
+  let raw = "";
+  if (typeof nameOrTab === "string") {
+    raw = nameOrTab;
+  } else if (nameOrTab && typeof nameOrTab === "object") {
+    if (nameOrTab.noSiteState && typeof nameOrTab.noSiteState.name === "string") {
+      raw = nameOrTab.noSiteState.name;
+    } else if (typeof nameOrTab.name === "string") {
+      raw = nameOrTab.name;
+    } else if (nameOrTab.kind === "lns" && typeof nameOrTab.host === "string") {
+      raw = nameOrTab.host;
+    }
+  }
+  const clean = normalizeName(raw);
+  if (clean && isValidName(clean)) {
+    return "There's no site at lns://" + clean + ".";
+  }
+  return "There's no site here.";
+}
+
+export function noSiteTabState(tab, nameOrInfo) {
+  let rawName = "";
+  if (typeof nameOrInfo === "string") {
+    rawName = nameOrInfo;
+  } else if (nameOrInfo && typeof nameOrInfo === "object" && typeof nameOrInfo.name === "string") {
+    rawName = nameOrInfo.name;
+  }
+  if (!rawName && tab && tab.kind === "lns" && typeof tab.host === "string") {
+    rawName = tab.host;
+  }
+  const norm = normalizeName(rawName);
+  const cleanName = isValidName(norm) ? norm : "";
   return Object.assign({}, tab, {
+    title: cleanName,
+    mode: "",
+    rootCid: "",
+    rootSha256: "",
     loading: false,
     loadProgress: 0,
     verified: false,
@@ -3070,9 +3124,12 @@ export function noSiteTabState(tab, siteInfoObj) {
     staleVersion: null,
     skippedUnverifiedCount: 0,
     staticDoc: null,
-    siteInfo: siteInfoObj || null,
+    pageData: null,
+    siteInfo: null,
+    rawHtml: "",
     notFoundState: null,
     storageError: null,
+    noSiteState: { name: cleanName },
   });
 }
 
@@ -3157,6 +3214,7 @@ export function staleVersionTabState(tab, staleInfo, pagePatch) {
     onChainVerified: false,
     notFoundState: null,
     storageError: null,
+    noSiteState: null,
     staleVersion: {
       savedAt: Math.max(0, Math.floor(Number(s.savedAt || s.verified_at || 0))),
       savedRootCid: String(s.savedRootCid || s.root_cid || ""),
@@ -3207,6 +3265,7 @@ export function swapVerifiedUpdateTabState(tab, newPagePatch) {
     staleVersion: null,
     notFoundState: null,
     storageError: null,
+    noSiteState: null,
   });
 }
 
@@ -3214,13 +3273,17 @@ export function formatBadgeState(tab, badgeExpanded) {
   if (!tab || !tab.url || tab.kind === "internal" || tab.internalPage) {
     return { visible: false, verified: false, label: "" };
   }
-  if (tab.staleVersion && tab.staticDoc && !tab.storageError && !tab.notFoundState) {
+  if (tab.noSiteState) {
+    // A name with no site shows only "There's no site at lns://NAME": no badge either.
+    return { visible: false, verified: false, label: "" };
+  }
+  if (tab.staleVersion && tab.staticDoc && !tab.storageError && !tab.notFoundState && !tab.noSiteState) {
     return { visible: true, verified: false, stale: true, label: "older version" };
   }
   if (tab.loading) {
     return { visible: true, verified: false, label: "..." };
   }
-  const canVerify = Boolean(tab.verified && tab.staticDoc && !tab.storageError && !tab.notFoundState);
+  const canVerify = Boolean(tab.verified && tab.staticDoc && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
   }

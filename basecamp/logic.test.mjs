@@ -208,6 +208,8 @@ import {
   conflictActionForDownload,
   favoriteNameSet,
   forgetSiteAfterHistoryRemove,
+  formatNoSiteMessage,
+  isNameNotFoundError,
   isNetworkFetchBlockedForStale,
   safeMapGet,
   sanitizeBookmarkList,
@@ -3336,4 +3338,98 @@ test("A11y gaps: new render-tree fields survive the app's asset patching", () =>
   assert.equal(kids[3].caption.tag, "caption");
   assert.equal(kids[4].anchor_id, "main");
   assert.equal(kids[4].children[0].runs[1].sr_only, true);
+});
+
+test("No site shows nothing: unregistered, registered without a site, and disabled states render one identical minimal view", () => {
+  const prevTab = createTab(1, {
+    url: "lns://nameswallet",
+    siteBase: "lns://nameswallet",
+    host: "nameswallet",
+    kind: "lns",
+    title: "Names Wallet",
+    mode: "links",
+    rootCid: CID_OLD,
+    rootSha256: SHA_A,
+    verified: true,
+    staticDoc: { version: 1, root: { kind: "box", children: [] } },
+    siteInfo: { name: "nameswallet", display: "Names Wallet", bio: "Old bio", hasSite: true },
+  });
+  const navTab = beginTabNavigationState(
+    prevTab,
+    parseUrl("lns://jef"),
+    2,
+    { history: ["lns://nameswallet", "lns://jef"], historyIdx: 1 },
+  );
+
+  // 1. Unregistered name (bare requested name string)
+  const unregistered = noSiteTabState(navTab, "jef");
+  // 2. Registered name without a site (record carried display, bio, avatar, texts)
+  const registeredNoSite = noSiteTabState(navTab, {
+    name: "jef",
+    display: "Jef",
+    bio: "Private bio that must never show",
+    avatar: "data:image/png;base64,iVBORw0KGgo=",
+    hasSite: false,
+    texts: { display: "Jef", bio: "Private bio that must never show" },
+  });
+  // 3. Disabled / gateway=off-style state
+  const disabledState = noSiteTabState(navTab, {
+    name: "jef",
+    display: "Jef",
+    bio: "Hidden",
+    hasSite: false,
+    texts: { gateway: "off" },
+  });
+
+  // All three produce the exact same tab state, with nothing from the record
+  assert.deepEqual(registeredNoSite, unregistered);
+  assert.deepEqual(disabledState, unregistered);
+  assert.equal(unregistered.siteInfo, null);
+  assert.equal(unregistered.pageData, null);
+  assert.equal(unregistered.staticDoc, null);
+  assert.equal(unregistered.notFoundState, null);
+  assert.equal(unregistered.storageError, null);
+  assert.equal(unregistered.verified, false);
+  assert.equal(unregistered.onChainVerified, false);
+  assert.deepEqual(unregistered.noSiteState, { name: "jef" });
+
+  // Minimal message and neutral tab/window titles
+  assert.equal(formatNoSiteMessage(unregistered), "There's no site at lns://jef.");
+  assert.equal(formatNoSiteMessage(registeredNoSite), "There's no site at lns://jef.");
+  assert.equal(formatNoSiteMessage(disabledState), "There's no site at lns://jef.");
+  assert.equal(formatNoSiteMessage(null), "There's no site here.");
+  assert.equal(formatNoSiteMessage("not valid!"), "There's no site here.");
+  assert.equal(unregistered.title, "jef");
+  assert.equal(formatTabTitle(unregistered), "jef");
+  assert.equal(formatWindowTitle(unregistered), "jef — LNS Browser");
+  assert.equal(formatBadgeState(unregistered, true).verified, false);
+  assert.equal(formatBadgeState(unregistered, true).visible, false, "no badge on a no-site view");
+
+  // Name not-found error classifier distinguishes missing names/pages from RPC/bridge failures
+  assert.equal(isNameNotFoundError("alice is not registered"), true);
+  assert.equal(isNameNotFoundError("Name not registered"), true);
+  assert.equal(isNameNotFoundError("name not found: alice"), true);
+  assert.equal(isNameNotFoundError("not found"), false, "a bare not-found (RPC method, file) is a real error");
+  assert.equal(isNameNotFoundError("account does not exist"), false);
+  assert.equal(isNameNotFoundError("Method not found"), false);
+  assert.equal(isNameNotFoundError("connection refused"), false);
+  assert.equal(isNameNotFoundError("timed out"), false);
+  assert.equal(isNameNotFoundError("empty reply from core module"), false);
+  assert.equal(isNameNotFoundError("Run inside Basecamp with `names` loaded."), false);
+  assert.equal(isNameNotFoundError("Names module stayed busy after 20 retries (resolve)."), false);
+
+  // Main.qml renders the single minimal view and never reveals registration or profile fields
+  const src = round3MainQml();
+  assert.ok(src.includes("Logic.formatNoSiteMessage(root.activeTab)"), "Block E must use formatNoSiteMessage");
+  assert.ok(!src.includes("siteInfo.display"), "no-site view must not render siteInfo.display");
+  assert.ok(!src.includes("siteInfo.bio"), "no-site view must not render siteInfo.bio");
+  assert.ok(!src.includes("This LNS name has no website published yet."), "old no-site copy must be gone");
+  assert.ok(!src.includes("LNS name not registered on LEZ"), "unregistered error copy must be gone");
+  assert.ok(src.includes("!!activeTab.noSiteState"), "activeTabNoSite must key on noSiteState");
+  assert.ok(src.includes("!modelData.noSiteState"), "tab strip must not show cached avatar on no-site tabs");
+  const nav = round3Fn(src, "loadNativeStaticNavigation");
+  assert.ok(nav.includes("dispatchNoSite(tabId, navSeq, parsed.name)"), "no-site paths pass only parsed.name");
+  assert.ok(!nav.includes("dispatchNoSite(tabId, navSeq, info)"), "no-site path must never pass record info");
+  assert.ok(nav.includes("Logic.isNameNotFoundError(err)"), "resolve/page not-found errors collapse into no-site");
+  assert.ok(nav.indexOf("if (info.hasSite)") < nav.indexOf("cacheRecordAvatarIfPresent"), "avatar is cached only when a site exists");
 });

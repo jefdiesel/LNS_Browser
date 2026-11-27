@@ -163,8 +163,8 @@ Item {
 
     readonly property bool activeTabIsHistory: activeTab !== null && activeTab.kind === "internal" && activeTab.internalPage === "history"
     readonly property bool activeTabHasSite: activeTab !== null && activeTab.url !== "" && activeTab.kind !== "internal"
-    readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError)
-    readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && activeTab.siteInfo !== null && !activeTab.siteInfo.hasSite && activeTab.staticDoc === null
+    readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !activeTab.noSiteState)
+    readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !!activeTab.noSiteState && activeTab.staticDoc === null
     readonly property var activeBadge: Logic.formatBadgeState(activeTab, badgeExpanded)
     readonly property var activeBadgeA11y: Logic.formatBadgeAccessibleInfo(activeBadge, activeTab)
     readonly property bool activeTabVerified: activeBadge.verified
@@ -909,6 +909,7 @@ Item {
             siteInfo: null,
             notFoundState: null,
             storageError: null,
+            noSiteState: null,
             rawHtml: "",
             stylesheetsMap: null,
             history: histState.history,
@@ -982,6 +983,7 @@ Item {
             siteInfo: null,
             notFoundState: null,
             storageError: null,
+            noSiteState: null,
             rawHtml: "",
             stylesheetsMap: null,
             history: histState.history,
@@ -1237,16 +1239,17 @@ Item {
         replaceTabAt(idx, Logic.notFoundTabState(tabs[idx], requestedPath, siteBase, singlePage))
     }
 
-    function dispatchNoSite(tabId, navSeq, siteInfoObj) {
+    function dispatchNoSite(tabId, navSeq, nameOrInfo) {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
         if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
         if (Logic.isTransientBusyNotice(notice)) notice = ""
+        readerSiteInfo = null
         if (idx === activeTabIndex) {
             badgeExpanded = false
             badgeShrinkTimer.stop()
         }
-        replaceTabAt(idx, Logic.noSiteTabState(tabs[idx], siteInfoObj))
+        replaceTabAt(idx, Logic.noSiteTabState(tabs[idx], nameOrInfo))
     }
 
     function noteSkippedUnverifiedAsset(tabId, navSeq) {
@@ -1311,6 +1314,7 @@ Item {
             historyMeta: updatedMeta,
             notFoundState: null,
             storageError: null,
+            noSiteState: null,
         })
         if (Logic.isTransientBusyNotice(notice)) {
             notice = ""
@@ -1915,14 +1919,12 @@ Item {
         resolveNameWithRetry(parsed.name, function(record) {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
             if (!record) {
-                dispatchStorageError(tabId, navSeq, "", parsed.path, "LNS name not registered on LEZ: " + parsed.name)
+                dispatchNoSite(tabId, navSeq, parsed.name)
                 return
             }
             // Security (Round 3 Finding 1): bind the record to the name the user asked for
             // (parsed.name), never the RPC-supplied record.name.
             var info = Logic.extractSiteInfo(record, parsed.name)
-            cacheRecordAvatarIfPresent(parsed.name, info)
-            pubName = parsed.name
             if (info.hasSite) {
                 if (!Logic.isValidSha256(info.sha256)) {
                     dispatchStorageError(
@@ -1934,6 +1936,8 @@ Item {
                     )
                     return
                 }
+                cacheRecordAvatarIfPresent(parsed.name, info)
+                pubName = parsed.name
                 readerSiteInfo = info
                 fetchCidPageNative(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info, parsed.name)
                 return
@@ -1943,6 +1947,8 @@ Item {
             pageNameWithRetry(parsed.name, function(pg) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 if (pg && pg.text && pg.text.length > 0) {
+                    cacheRecordAvatarIfPresent(parsed.name, info)
+                    pubName = parsed.name
                     var pgCt = pg.content_type || pg.contentType || ""
                     if (Logic.isLinksContentType(pgCt) || Logic.isLinksListText(pg.text)) {
                         var byteLen = Logic.utf8ToBytes(pg.text).length
@@ -1994,12 +2000,20 @@ Item {
                         files: []
                     }, info)
                 } else {
-                    dispatchNoSite(tabId, navSeq, info)
+                    dispatchNoSite(tabId, navSeq, parsed.name)
                 }
             }, function(err) {
+                if (Logic.isNameNotFoundError(err)) {
+                    dispatchNoSite(tabId, navSeq, parsed.name)
+                    return
+                }
                 dispatchStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not fetch on-chain page"))
             })
         }, function(err) {
+            if (Logic.isNameNotFoundError(err)) {
+                dispatchNoSite(tabId, navSeq, parsed.name)
+                return
+            }
             dispatchStorageError(tabId, navSeq, "", parsed.path, String(err || "Could not resolve LNS name"))
         })
     }
@@ -4305,7 +4319,7 @@ Item {
                                     required property int index
                                     readonly property bool isCurrent: index === root.activeTabIndex
                                     readonly property bool hasSiteIcon: !!(modelData && modelData.url && modelData.kind !== "internal")
-                                    readonly property string tabAvatarUrl: hasSiteIcon ? root.avatarUrlFor(modelData.host || modelData.url) : ""
+                                    readonly property string tabAvatarUrl: (hasSiteIcon && !modelData.noSiteState) ? root.avatarUrlFor(modelData.host || modelData.url) : ""
                                     readonly property string tabLabel: Logic.formatTabTitle(modelData)
                                     width: Math.max(px(120), Math.min(px(220), tabTitleTxt.implicitWidth + (hasSiteIcon ? px(62) : px(44))))
                                     height: px(28)
@@ -6000,6 +6014,7 @@ Item {
                             && root.activeTab.staticDoc !== null
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
+                            && !root.activeTab.noSiteState
                         doc: root.activeTab ? root.activeTab.staticDoc : null
                         pageKey: root.activeTab ? (root.activeTab.id + "|" + root.activeTab.navSeq + "|" + root.activeTab.url) : ""
                         skippedUnverifiedCount: root.activeTab ? (root.activeTab.skippedUnverifiedCount || 0) : 0
@@ -6031,6 +6046,7 @@ Item {
                             && root.activeTab.staticDoc === null
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
+                            && !root.activeTab.noSiteState
                         anchors.fill: parent
                         color: root.slate
                         Accessible.role: Accessible.AlertMessage
@@ -6182,33 +6198,23 @@ Item {
                         }
                     }
 
-                    // E. LNS Name Has No Website Published
+                    // E. No Site (identical minimal view for unregistered, registered without a site, and disabled states)
                     Rectangle {
                         visible: root.activeTabNoSite
                         anchors.fill: parent
                         color: root.slate
 
-                        Rectangle {
+                        Text {
                             anchors.centerIn: parent
                             width: Math.min(parent.width - px(48), px(500))
-                            implicitHeight: nsCol.implicitHeight + px(32)
-                            radius: px(12); color: root.card; border.color: root.line
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: Logic.formatNoSiteMessage(root.activeTab)
+                            color: root.dim
+                            font.pixelSize: px(14)
                             Accessible.role: Accessible.AlertMessage
-                            Accessible.name: ((root.activeTab && root.activeTab.siteInfo) ? (root.activeTab.siteInfo.display + ": ") : "") + "This LNS name has no website published yet."
-                            ColumnLayout {
-                                id: nsCol
-                                anchors.fill: parent; anchors.margins: px(16); spacing: px(8)
-                                Text { textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.display : ""; color: root.ink; font.pixelSize: px(18); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1" }
-                                Text {
-                                    visible: !!(root.activeTab && root.activeTab.siteInfo && root.activeTab.siteInfo.bio)
-                                    textFormat: Text.PlainText
-                                    text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.bio : ""
-                                    color: root.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true
-                                    Accessible.role: Accessible.StaticText
-                                    Accessible.name: text
-                                }
-                                Text { textFormat: Text.PlainText; text: "This LNS name has no website published yet."; color: root.dim; font.pixelSize: px(12); Accessible.role: Accessible.StaticText; Accessible.name: text }
-                            }
+                            Accessible.name: text
                         }
                     }
 
