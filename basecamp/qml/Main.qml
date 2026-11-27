@@ -110,6 +110,12 @@ Item {
     property int lastAttemptedPeerCount: 0
     property string peerConnectStatus: ""
     property var peerConnectQueue: null
+    // Storage readiness poll (0.4.8): Basecamp starts storage_module itself at launch. A start()
+    // from the browser while that start is still running returns false ("node is busy") and emits
+    // no event, so the browser must poll isRunning until the node is up instead of waiting forever.
+    property bool storageReadyPollBusy: false
+    property double lastStorageStartAttemptAt: 0
+    readonly property string storageStartingMessage: "Basecamp's Storage node is still starting. Start it in Settings or click Retry."
 
     // Active storage_module async upload / navigation / retry / background-update state
     property var activeUpload: null
@@ -384,6 +390,14 @@ Item {
         interval: 2000
         repeat: false
         onTriggered: root.runBackgroundUpdateAttempt()
+    }
+
+    Timer {
+        id: storageReadyPollTimer
+        interval: 2000
+        repeat: true
+        running: root.bridgeReady && root.basecampStorageInstalled && root.storageBackend === "basecamp" && !root.basecampStorageReady
+        onTriggered: root.pollBasecampStorageReady()
     }
 
     Timer {
@@ -1769,6 +1783,7 @@ Item {
                 }, function() {}, 5000)
                 connectStoragePeers(null)
                 runPendingBgStart()
+                retryActiveTabAfterStorageReady()
             } else {
                 basecampStorageReady = false
             }
@@ -1858,29 +1873,55 @@ Item {
         }, 12000)
     }
 
+    function pollBasecampStorageReady() {
+        if (storageReadyPollBusy || basecampStorageReady || !bridgeReady) return
+        storageReadyPollBusy = true
+        callCore("storage_module", "isRunning", [], function(running) {
+            storageReadyPollBusy = false
+            if (running === true) {
+                basecampStorageStarting = false
+                basecampStorageRunning = true
+                verifyBasecampStorageReadyAndConnect()
+            } else if (!basecampStorageStarting && Date.now() - lastStorageStartAttemptAt > 20000) {
+                // Not running and nobody is starting it: ask again (a busy node just answers false).
+                startBasecampStorage()
+            }
+        }, function() {
+            storageReadyPollBusy = false
+        }, 5000)
+    }
+
+    // When the node becomes ready, reload the active tab if it is showing the "still starting" error.
+    function retryActiveTabAfterStorageReady() {
+        if (activeTab && activeTab.storageError && activeTab.storageError.message === storageStartingMessage && activeTab.url !== "") {
+            navigateInActiveTab(activeTab.url, false)
+        }
+    }
+
     function startBasecampStorage() {
         if (!basecampStorageInstalled || basecampStorageStarting) return
         basecampStorageStarting = true
         basecampStorageReady = false
         forceStoragePeerRedial()
+        lastStorageStartAttemptAt = Date.now()
+        var onStartReply = function(accepted) {
+            // false = refused (the node is busy starting or stopping): no storageStart event follows
+            // for this call, so stop waiting for one; storageReadyPollTimer picks the node up.
+            if (accepted === false) basecampStorageStarting = false
+        }
+        var onStartError = function(err) {
+            basecampStorageStarting = false
+            if (String(err).toLowerCase().indexOf("already") !== -1) {
+                basecampStorageRunning = true
+                verifyBasecampStorageReadyAndConnect()
+            }
+        }
         callCore("storage_module", "loadConfigOrDefault", [], function(cfg) {
             var cfgStr = typeof cfg === "string" ? cfg : JSON.stringify(cfg || {})
             callCore("storage_module", "init", [cfgStr], function() {
-                callCore("storage_module", "start", [], function() {}, function(err) {
-                    basecampStorageStarting = false
-                    if (String(err).toLowerCase().indexOf("already") !== -1) {
-                        basecampStorageRunning = true
-                        verifyBasecampStorageReadyAndConnect()
-                    }
-                }, 15000)
+                callCore("storage_module", "start", [], onStartReply, onStartError, 15000)
             }, function() {
-                callCore("storage_module", "start", [], function() {}, function(err) {
-                    basecampStorageStarting = false
-                    if (String(err).toLowerCase().indexOf("already") !== -1) {
-                        basecampStorageRunning = true
-                        verifyBasecampStorageReadyAndConnect()
-                    }
-                }, 15000)
+                callCore("storage_module", "start", [], onStartReply, onStartError, 15000)
             }, 15000)
         }, function() {
             basecampStorageStarting = false
@@ -2001,7 +2042,7 @@ Item {
                             return
                         }
                         if (storageBackend === "basecamp" && !basecampStorageReady) {
-                            dispatchStorageError(tabId, navSeq, "", parsed.path, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                            dispatchStorageError(tabId, navSeq, "", parsed.path, root.storageStartingMessage)
                             if (!basecampStorageStarting) startBasecampStorage()
                             return
                         }
@@ -2077,12 +2118,12 @@ Item {
                     // Round 3 Finding 7: show the cached older version now and start the background
                     // fetch of the newer one as soon as the Storage node is ready (Retry stays visible).
                     tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
-                        dispatchStorageError(tabId, navSeq, cid, reqPath, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                        dispatchStorageError(tabId, navSeq, cid, reqPath, root.storageStartingMessage)
                     }, "when_ready", siteType || "")
                     if (!basecampStorageStarting) startBasecampStorage()
                     return
                 }
-                dispatchStorageError(tabId, navSeq, cid, reqPath, "Basecamp's Storage node is still starting. Start it in Settings or click Retry.")
+                dispatchStorageError(tabId, navSeq, cid, reqPath, root.storageStartingMessage)
                 if (!basecampStorageStarting) startBasecampStorage()
                 return
             }
