@@ -51,11 +51,12 @@ const MAX_TITLE: usize = 200;
 const MAX_DATA_IMG_BYTES: usize = 256 * 1024;
 const MAX_DATA_FONT_BYTES: usize = 512 * 1024;
 
-const ALLOWED_TAGS: [&str; 49] = [
+const ALLOWED_TAGS: [&str; 50] = [
     "html", "head", "title", "meta", "link", "style", "body", "header", "nav", "main", "section",
     "article", "aside", "footer", "div", "span", "h1", "h2", "h3", "h4", "h5", "h6", "p", "a",
     "strong", "b", "em", "i", "small", "code", "pre", "blockquote", "ul", "ol", "li", "dl", "dt",
     "dd", "table", "thead", "tbody", "tr", "th", "td", "img", "figure", "figcaption", "hr", "br",
+    "caption",
 ];
 
 const EXTRA_ALLOWED_TAGS: [&str; 3] = ["details", "summary", "svg"];
@@ -75,8 +76,9 @@ pub enum ColorScheme {
 }
 
 impl ColorScheme {
+    /// "dark" (optionally followed by ";contrast=more;..." media preferences) -> Dark, else Light
     pub fn from_str_lossy(s: &str) -> Self {
-        if s.trim().eq_ignore_ascii_case("dark") {
+        if s.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("dark") {
             Self::Dark
         } else {
             Self::Light
@@ -91,12 +93,43 @@ impl ColorScheme {
     }
 }
 
+/// The reader's accessibility settings for `@media` queries, as far as the app can read them.
+/// Default (all false) is "no-preference" / "none".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaPrefs {
+    /// `prefers-contrast: more` (system "Increase contrast" or the high-contrast theme)
+    pub contrast_more: bool,
+    /// `forced-colors: active`
+    pub forced_colors: bool,
+    /// `prefers-reduced-motion: reduce`
+    pub reduced_motion: bool,
+}
+
+impl MediaPrefs {
+    /// Reads the preferences after the colour scheme in the `color_scheme` module parameter,
+    /// e.g. "dark;contrast=more;forced-colors=active;reduced-motion=reduce". Unknown or
+    /// missing entries mean no preference, so a plain "dark" / "light" keeps working.
+    pub fn from_scheme_param(s: &str) -> Self {
+        let mut p = Self::default();
+        for tok in s.split(';').skip(1).take(8) {
+            match tok.trim().to_ascii_lowercase().as_str() {
+                "contrast=more" => p.contrast_more = true,
+                "forced-colors=active" => p.forced_colors = true,
+                "reduced-motion=reduce" => p.reduced_motion = true,
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub site_base: String,
     pub current_path: String,
     pub viewport_width: f64,
     pub color_scheme: ColorScheme,
+    pub media: MediaPrefs,
 }
 
 impl Default for RenderOptions {
@@ -106,6 +139,7 @@ impl Default for RenderOptions {
             current_path: "/".to_owned(),
             viewport_width: 960.0,
             color_scheme: ColorScheme::Light,
+            media: MediaPrefs::default(),
         }
     }
 }
@@ -481,11 +515,14 @@ pub struct TextRun {
     pub hover_color: Option<String>,
     pub is_br: bool,
     pub is_code: bool,
+    /// Text that CSS hides with a "visually hidden" pattern (clip, 1px box, moved off screen):
+    /// kept for screen readers (accessible names) but never drawn or copied.
+    pub sr_only: bool,
 }
 
 impl TextRun {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "text": self.text,
             "href": self.href,
             "aria_label": self.aria_label,
@@ -500,7 +537,11 @@ impl TextRun {
             "hover_color": self.hover_color,
             "is_br": self.is_br,
             "is_code": self.is_code,
-        })
+        });
+        if self.sr_only {
+            v["sr_only"] = Value::Bool(true);
+        }
+        v
     }
 }
 
@@ -528,7 +569,14 @@ pub struct RenderNode {
     pub vb_h: Option<f64>,
     pub ops: Vec<SvgOp>,
     pub open: bool,
+    /// details: the summary node; table: the caption node (JSON key "caption")
     pub summary: Option<Box<RenderNode>>,
+    /// Visually hidden (clip / 1px / off screen): in the accessibility tree, never drawn.
+    pub sr_only: bool,
+    /// The element's id, so `#id` links on the same page can scroll and move focus to it.
+    pub anchor_id: Option<String>,
+    /// An image the core refused (outside URL, bad data:): only its alt text is kept.
+    pub blocked: bool,
 }
 
 impl Drop for RenderNode {
@@ -572,6 +620,9 @@ impl RenderNode {
             ops: Vec::new(),
             open: false,
             summary: None,
+            sr_only: false,
+            anchor_id: None,
+            blocked: false,
         }
     }
 
@@ -602,7 +653,9 @@ impl RenderNode {
             .collect();
         // Never emit a `data:` URL in image node JSON; verified local `file://` URLs are used instead.
         let safe_data_uri: Option<&str> = None;
-        json!({
+        let is_table = self.kind == "table";
+        let (summary, caption) = if is_table { (None, summary) } else { (summary, None) };
+        let mut v = json!({
             "kind": self.kind,
             "tag": self.tag,
             "style": self.style.to_json(),
@@ -626,7 +679,20 @@ impl RenderNode {
             "ops": ops,
             "open": self.open,
             "summary": summary,
-        })
+        });
+        if let Some(c) = caption {
+            v["caption"] = c;
+        }
+        if self.sr_only {
+            v["sr_only"] = Value::Bool(true);
+        }
+        if let Some(ref id) = self.anchor_id {
+            v["anchor_id"] = Value::String(id.clone());
+        }
+        if self.blocked {
+            v["blocked"] = Value::Bool(true);
+        }
+        v
     }
 
     /// Iterative post-order JSON serialization (O(1) call stack even at MAX_DEPTH).
@@ -784,6 +850,7 @@ impl StaticDocument {
             hover_color: None,
             is_br: false,
             is_code: false,
+            sr_only: false,
         });
         root.children.push(msg);
         Self {
@@ -876,6 +943,7 @@ fn render_static_html_inner(
             base_path,
             vp_w,
             opts.color_scheme,
+            opts.media,
             &mut rules,
             &mut fonts,
             &mut order_counter,
@@ -1687,6 +1755,7 @@ fn parse_css_chunk(
     base_path: &str,
     viewport_width: f64,
     color_scheme: ColorScheme,
+    media: MediaPrefs,
     rules: &mut Vec<CssRule>,
     fonts: &mut Vec<FontFaceSpec>,
     order_counter: &mut usize,
@@ -1733,12 +1802,13 @@ fn parse_css_chunk(
             let lower_pre = prelude.to_ascii_lowercase();
             if lower_pre.starts_with("@media") {
                 let query = prelude[6..].trim();
-                if matches_media_query(query, viewport_width, color_scheme) {
+                if matches_media_query_with(query, viewport_width, color_scheme, media) {
                     parse_css_chunk(
                         block,
                         base_path,
                         viewport_width,
                         color_scheme,
+                        media,
                         rules,
                         fonts,
                         order_counter,
@@ -2048,20 +2118,20 @@ fn unquote_css_ident(s: &str) -> String {
     }
 }
 
-pub(crate) fn matches_media_query(query_list: &str, viewport_width: f64, color_scheme: ColorScheme) -> bool {
+pub(crate) fn matches_media_query_with(query_list: &str, viewport_width: f64, color_scheme: ColorScheme, media: MediaPrefs) -> bool {
     let trimmed = query_list.trim();
     if trimmed.is_empty() {
         return true;
     }
     for branch in trimmed.split(',') {
-        if matches_single_media_branch(branch.trim(), viewport_width, color_scheme) {
+        if matches_single_media_branch(branch.trim(), viewport_width, color_scheme, media) {
             return true;
         }
     }
     false
 }
 
-fn matches_single_media_branch(branch: &str, viewport_width: f64, color_scheme: ColorScheme) -> bool {
+fn matches_single_media_branch(branch: &str, viewport_width: f64, color_scheme: ColorScheme, media: MediaPrefs) -> bool {
     let low = branch.to_ascii_lowercase();
     if low.is_empty() || low == "all" || low == "screen" {
         return true;
@@ -2117,7 +2187,7 @@ fn matches_single_media_branch(branch: &str, viewport_width: f64, color_scheme: 
         }
         if p.starts_with('(') && p.ends_with(')') {
             let inner = p[1..p.len() - 1].trim();
-            if !eval_media_feature(inner, viewport_width, color_scheme) {
+            if !eval_media_feature(inner, viewport_width, color_scheme, media) {
                 matched = false;
                 break;
             }
@@ -2134,9 +2204,16 @@ fn matches_single_media_branch(branch: &str, viewport_width: f64, color_scheme: 
     }
 }
 
-fn eval_media_feature(inner: &str, viewport_width: f64, color_scheme: ColorScheme) -> bool {
+fn eval_media_feature(inner: &str, viewport_width: f64, color_scheme: ColorScheme, media: MediaPrefs) -> bool {
     let Some((feat, val)) = inner.split_once(':') else {
-        return false;
+        // Boolean form: `(prefers-contrast)` is true unless the value would be no-preference
+        return match inner.trim() {
+            "prefers-contrast" => media.contrast_more || media.forced_colors,
+            "forced-colors" => media.forced_colors,
+            "prefers-reduced-motion" => media.reduced_motion,
+            "prefers-color-scheme" => true,
+            _ => false,
+        };
     };
     let f = feat.trim();
     let v = val.trim();
@@ -2150,6 +2227,24 @@ fn eval_media_feature(inner: &str, viewport_width: f64, color_scheme: ColorSchem
         "prefers-color-scheme" => match v {
             "dark" => color_scheme == ColorScheme::Dark,
             "light" => color_scheme == ColorScheme::Light,
+            _ => false,
+        },
+        // Media Queries 5. `custom` matches only with forced colours, which this browser never
+        // applies; `less` is not read from the system.
+        "prefers-contrast" => match v {
+            "more" => media.contrast_more,
+            "no-preference" => !media.contrast_more && !media.forced_colors,
+            "custom" => media.forced_colors,
+            _ => false,
+        },
+        "forced-colors" => match v {
+            "active" => media.forced_colors,
+            "none" => !media.forced_colors,
+            _ => false,
+        },
+        "prefers-reduced-motion" => match v {
+            "reduce" => media.reduced_motion,
+            "no-preference" => !media.reduced_motion,
             _ => false,
         },
         _ => false,
@@ -2542,6 +2637,11 @@ fn ua_defaults_for_tag(tag: &str, scheme: ColorScheme) -> Vec<(&'static str, &'s
             ("margin-top", "6px"),
         ],
         "table" => vec![("display", "block"), ("margin-bottom", "16px")],
+        "caption" => vec![
+            ("display", "block"),
+            ("text-align", "center"),
+            ("padding-bottom", "6px"),
+        ],
         "th" => vec![
             ("display", "block"),
             ("font-weight", "700"),
@@ -4424,6 +4524,52 @@ fn collapse_whitespace(s: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenMode {
+    Shown,
+    /// `display: none`, `visibility: hidden|collapse`, or an absolutely placed box at opacity 0:
+    /// hidden from everyone, dropped from the tree.
+    Removed,
+    /// The common "visually hidden" patterns (clip, 1px box with overflow hidden, moved off
+    /// screen, `sr-only`/`visually-hidden` classes): kept for screen readers, never drawn.
+    VisuallyHidden,
+}
+
+fn hidden_mode(style: &ResolvedStyle, node: &DomNode, has_svg: bool) -> HiddenMode {
+    if style.display == "none" || style.visibility == "hidden" || style.visibility == "collapse" {
+        return HiddenMode::Removed;
+    }
+    if matches!(style.position.as_str(), "absolute" | "fixed") && style.opacity <= 0.0 {
+        return HiddenMode::Removed;
+    }
+    if is_visually_hidden_or_offscreen(style) || is_sr_only(node, has_svg) {
+        return HiddenMode::VisuallyHidden;
+    }
+    HiddenMode::Shown
+}
+
+/// Same-page fragment link (`#id`): kept as "#id" so the browser can scroll to and focus the
+/// element (skip links). Only ASCII letters, digits, `-`, `_`, `.`, `:` (max 128).
+fn same_page_fragment(raw: &str) -> Option<String> {
+    let t = decode_entities(raw.trim());
+    let frag = t.strip_prefix('#')?;
+    if frag.is_empty() || frag.len() > 128 {
+        return None;
+    }
+    if !frag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) {
+        return None;
+    }
+    Some(format!("#{frag}"))
+}
+
+fn clean_anchor_id(raw: Option<&String>) -> Option<String> {
+    let id = raw?;
+    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) {
+        return None;
+    }
+    Some(id.clone())
+}
+
 fn is_sr_only(node: &DomNode, has_svg: bool) -> bool {
     if !has_svg {
         return false;
@@ -4482,9 +4628,29 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     if is_visually_hidden_or_offscreen(&style) {
         return None;
     }
-    let raw_src = node.src.as_deref()?.trim();
+    // A refused image (no or unusable src, outside URL, bad data:) keeps a placeholder carrying
+    // its alt text, drawn like an image that failed to load. Decorative (alt="") images and
+    // images without alt stay dropped. The placeholder has no source and is never fetched.
+    let placeholder = |node: &DomNode, style: ResolvedStyle| -> Option<RenderNode> {
+        let alt = node.alt.as_deref().map(str::trim).unwrap_or("");
+        if alt.is_empty() {
+            return None;
+        }
+        let mut rn = RenderNode::empty_box("img", style);
+        rn.kind = "image".to_owned();
+        rn.href = inherited_href.map(ToOwned::to_owned);
+        rn.aria_label = node.aria_label.clone();
+        rn.alt = Some(alt.to_owned());
+        rn.natural_width = node.width_attr;
+        rn.natural_height = node.height_attr;
+        rn.blocked = true;
+        Some(rn)
+    };
+    let Some(raw_src) = node.src.as_deref().map(str::trim) else {
+        return placeholder(node, style);
+    };
     if raw_src.is_empty() || raw_src.chars().any(|c| c.is_control()) {
-        return None;
+        return placeholder(node, style);
     }
 
     let mut data_uri = None;
@@ -4494,23 +4660,25 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     let low = raw_src.to_ascii_lowercase();
     if low.starts_with("data:image/") {
         if raw_src.len() > MAX_DATA_IMG_BYTES {
-            return None;
+            return placeholder(node, style);
         }
-        let allowed_prefix = [
+        let Some(allowed_prefix) = [
             "data:image/png;base64,",
             "data:image/jpeg;base64,",
             "data:image/gif;base64,",
             "data:image/webp;base64,",
         ]
         .iter()
-        .find(|&&p| low.starts_with(p))?;
+        .find(|&&p| low.starts_with(p)) else {
+            return placeholder(node, style);
+        };
         let payload = &raw_src[allowed_prefix.len()..];
         if payload.is_empty()
             || !payload
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\n' | b'\r'))
         {
-            return None;
+            return placeholder(node, style);
         }
         data_uri = Some(raw_src.to_owned());
     } else if let Some(asset_ref) = resolve_site_asset_ref(raw_src, ctx.site_base, ctx.current_path) {
@@ -4525,7 +4693,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
         src_path = asset_ref.src_path;
         src_cid = asset_ref.src_cid;
     } else {
-        return None;
+        return placeholder(node, style);
     }
 
     let mut rn = RenderNode::empty_box("img", style);
@@ -4595,40 +4763,52 @@ fn build_text_node(
     parent_box_href: Option<&str>,
 ) -> Option<RenderNode> {
     if !preserve_ws {
-        // Trim leading whitespace on first run and trailing whitespace on last run
-        while let Some(first) = runs.first_mut() {
-            if first.is_br {
+        // Trim leading whitespace on the first drawn run and trailing whitespace on the last
+        // (visually hidden runs are not drawn, so they never shift the visible text).
+        while let Some(i) = runs.iter().position(|r| !r.sr_only) {
+            if runs[i].is_br {
                 break;
             }
-            let trimmed = first.text.trim_start().to_owned();
+            let trimmed = runs[i].text.trim_start().to_owned();
             if trimmed.is_empty() {
-                runs.remove(0);
+                runs.remove(i);
             } else {
-                first.text = trimmed;
+                runs[i].text = trimmed;
                 break;
             }
         }
-        while let Some(last) = runs.last_mut() {
-            if last.is_br {
+        while let Some(i) = runs.iter().rposition(|r| !r.sr_only) {
+            if runs[i].is_br {
                 break;
             }
-            let trimmed = last.text.trim_end().to_owned();
+            let trimmed = runs[i].text.trim_end().to_owned();
             if trimmed.is_empty() {
-                runs.pop();
+                runs.remove(i);
             } else {
-                last.text = trimmed;
+                runs[i].text = trimmed;
                 break;
             }
         }
+        // Hidden-only text keeps its words for screen readers
+        for r in runs.iter_mut().filter(|r| r.sr_only && !r.is_br) {
+            let t = r.text.trim();
+            if t.is_empty() {
+                r.text.clear();
+            }
+        }
+        runs.retain(|r| !(r.sr_only && !r.is_br && r.text.is_empty()));
     }
     if runs.is_empty() {
         return None;
     }
+    let all_hidden = runs.iter().all(|r| r.sr_only);
 
-    // Determine if the entire text node is a single uniform link
-    let first_href = runs[0].href.clone();
+    // Determine if the entire text node is a single uniform link (judged on the drawn runs;
+    // a hidden-only node is judged on its hidden runs)
+    let judged: Vec<&TextRun> = runs.iter().filter(|r| all_hidden || !r.sr_only).collect();
+    let first_href = judged.first().and_then(|r| r.href.clone());
     let single_link_href = if first_href.is_some()
-        && runs.iter().all(|r| r.is_br || r.href == first_href)
+        && judged.iter().all(|r| r.is_br || r.href == first_href)
     {
         first_href
     } else {
@@ -4642,6 +4822,7 @@ fn build_text_node(
     rn.href = single_link_href;
     rn.runs = runs;
     rn.rich_html = Some(rich_html);
+    rn.sr_only = all_hidden;
     Some(rn)
 }
 
@@ -4652,7 +4833,11 @@ fn build_rich_html_from_runs(
     parent_box_href: Option<&str>,
 ) -> String {
     let mut out = String::new();
+    let all_hidden = runs.iter().all(|r| r.sr_only);
     for run in runs {
+        if run.sr_only && !all_hidden {
+            continue;
+        }
         if run.is_br {
             out.push_str("<br>");
             continue;
@@ -4743,11 +4928,29 @@ fn collect_inline_runs(
     runs: &mut Vec<TextRun>,
     ctx: &mut BuildCtx,
 ) {
+    match hidden_mode(&ctx.styles[node_idx], &ctx.nodes[node_idx], ctx.has_svg) {
+        HiddenMode::Removed => {}
+        HiddenMode::Shown => collect_inline_runs_shown(node_idx, inherited_href, inherited_aria_label, preserve_ws, runs, ctx),
+        HiddenMode::VisuallyHidden => {
+            let start = runs.len();
+            collect_inline_runs_shown(node_idx, inherited_href, inherited_aria_label, preserve_ws, runs, ctx);
+            for r in &mut runs[start..] {
+                r.sr_only = true;
+            }
+        }
+    }
+}
+
+fn collect_inline_runs_shown(
+    node_idx: usize,
+    inherited_href: Option<&str>,
+    inherited_aria_label: Option<&str>,
+    preserve_ws: bool,
+    runs: &mut Vec<TextRun>,
+    ctx: &mut BuildCtx,
+) {
     let node = &ctx.nodes[node_idx];
     let style = &ctx.styles[node_idx];
-    if is_visually_hidden_or_offscreen(style) || is_sr_only(node, ctx.has_svg) {
-        return;
-    }
     if node.kind == DomNodeKind::Text {
         let raw = if preserve_ws {
             node.text.clone()
@@ -4773,6 +4976,7 @@ fn collect_inline_runs(
             hover_color: style.hover_color.clone(),
             is_br: false,
             is_code: false,
+            sr_only: false,
         });
         return;
     }
@@ -4793,6 +4997,7 @@ fn collect_inline_runs(
             hover_color: None,
             is_br: true,
             is_code: false,
+            sr_only: false,
         });
         return;
     }
@@ -4800,7 +5005,9 @@ fn collect_inline_runs(
     let mut active_href = inherited_href.map(ToOwned::to_owned);
     let mut active_aria_label = inherited_aria_label.map(ToOwned::to_owned);
     if node.tag == "a" {
-        if let Some(ref raw_h) = node.href {
+        if let Some(frag) = node.href.as_deref().and_then(same_page_fragment) {
+            active_href = Some(frag);
+        } else if let Some(ref raw_h) = node.href {
             if let Some(safe) = resolve_safe_link(raw_h, ctx.site_base, ctx.current_path) {
                 if ctx.downloads.len() < MAX_PAGE_DOWNLOADS {
                     if let Some(dl) = extract_download_link(&safe, &node.raw_attrs, ctx.site_base) {
@@ -4884,7 +5091,9 @@ fn build_box_node(
 
     let mut active_href = inherited_href.map(ToOwned::to_owned);
     if node.tag == "a" {
-        if let Some(ref raw_h) = node.href {
+        if let Some(frag) = node.href.as_deref().and_then(same_page_fragment) {
+            active_href = Some(frag);
+        } else if let Some(ref raw_h) = node.href {
             if let Some(safe) = resolve_safe_link(raw_h, ctx.site_base, ctx.current_path) {
                 if ctx.downloads.len() < MAX_PAGE_DOWNLOADS {
                     if let Some(dl) = extract_download_link(&safe, &node.raw_attrs, ctx.site_base) {
@@ -4921,8 +5130,48 @@ fn build_box_node(
     for ch_idx in dom_children {
         let ch = &ctx.nodes[ch_idx];
         let ch_style = &ctx.styles[ch_idx];
-        if is_visually_hidden_or_offscreen(ch_style) || is_sr_only(ch, ctx.has_svg) {
-            continue;
+        match hidden_mode(ch_style, ch, ctx.has_svg) {
+            HiddenMode::Removed => continue,
+            HiddenMode::VisuallyHidden if ch.kind != DomNodeKind::Text => {
+                // Kept for screen readers, never drawn: inline text joins the runs (marked
+                // sr_only), a block becomes an sr_only node. Hidden media stays dropped.
+                if ch.kind == DomNodeKind::Svg || ch.tag == "img" {
+                    continue;
+                }
+                let pending_has_visible_text = pending_runs.iter().any(|r| !r.sr_only && !r.is_br && !r.text.trim().is_empty());
+                if ch.tag == "a" && ch.href.is_some() && !pending_has_visible_text && !contains_block_or_media_child(ch_idx, ctx) {
+                    // A hidden link at the start of a block (a skip link): its own node, so it
+                    // can take keyboard focus without merging into the text that follows.
+                    if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), preserve_ws, box_handles_href) {
+                        out_children.push(tn);
+                    }
+                    let mut link_runs: Vec<TextRun> = Vec::new();
+                    collect_inline_runs(ch_idx, active_href.as_deref(), inherited_link_label, preserve_ws, &mut link_runs, ctx);
+                    if let Some(tn) = build_text_node("a", text_child_style.clone(), link_runs, preserve_ws, box_handles_href) {
+                        out_children.push(tn);
+                    }
+                    continue;
+                }
+                if !is_flex_or_grid && is_inline_tag(&ch.tag) && !contains_block_or_media_child(ch_idx, ctx) {
+                    collect_inline_runs(
+                        ch_idx,
+                        active_href.as_deref(),
+                        inherited_link_label,
+                        preserve_ws,
+                        &mut pending_runs,
+                        ctx,
+                    );
+                    continue;
+                }
+                if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), preserve_ws, box_handles_href) {
+                    out_children.push(tn);
+                }
+                let mut hidden_rn = build_box_node(ch_idx, active_href.as_deref(), preserve_ws, ctx);
+                hidden_rn.sr_only = true;
+                out_children.push(hidden_rn);
+                continue;
+            }
+            _ => {}
         }
 
         if ch.kind == DomNodeKind::Text {
@@ -5040,7 +5289,7 @@ fn build_box_node(
     // and a single text child collapse directly into that text node (keeping margins/alignment/font).
     if matches!(
         node.tag.as_str(),
-        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "figcaption" | "dt" | "dd"
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "figcaption" | "caption" | "dt" | "dd"
     ) && !is_flex_or_grid
         && !style.has_box_chrome()
         && active_href.is_none()
@@ -5053,6 +5302,7 @@ fn build_box_node(
         if only.aria_label.is_none() {
             only.aria_label = node_aria_label;
         }
+        only.anchor_id = clean_anchor_id(node.id_attr.as_ref());
         return only;
     }
 
@@ -5060,6 +5310,7 @@ fn build_box_node(
     box_rn.href = active_href;
     box_rn.aria_label = node_aria_label;
     box_rn.children = out_children;
+    box_rn.anchor_id = clean_anchor_id(node.id_attr.as_ref());
     box_rn
 }
 
@@ -5119,6 +5370,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
             hover_color: None,
             is_br: false,
             is_code: false,
+            sr_only: false,
         };
         build_text_node("summary", s_style, vec![run], false, None).unwrap()
     });
@@ -5137,10 +5389,17 @@ fn build_table_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     let table_aria_label = ctx.nodes[node_idx].aria_label.clone();
     let mut rows: Vec<RenderNode> = Vec::new();
     collect_table_rows(node_idx, inherited_href, &mut rows, ctx);
+    // <caption>: the first one, drawn above the rows and used as the table's accessible name
+    let caption_idx = ctx.nodes[node_idx].children.iter().copied().find(|&c| {
+        ctx.nodes[c].tag == "caption" && hidden_mode(&ctx.styles[c], &ctx.nodes[c], ctx.has_svg) == HiddenMode::Shown
+    });
+    let caption = caption_idx.map(|c| build_box_node(c, inherited_href, false, ctx));
     let mut rn = RenderNode::empty_box("table", style);
     rn.kind = "table".to_owned();
     rn.aria_label = table_aria_label;
     rn.children = rows;
+    rn.summary = caption.map(Box::new);
+    rn.anchor_id = clean_anchor_id(ctx.nodes[node_idx].id_attr.as_ref());
     rn
 }
 
@@ -5238,6 +5497,7 @@ mod tests {
             current_path: "/index.html".to_owned(),
             viewport_width: width,
             color_scheme: scheme,
+            media: MediaPrefs::default(),
         }
     }
 
@@ -5478,8 +5738,11 @@ mod tests {
         // Local image allowed with object-fit: cover
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src_path.as_deref(), Some("/photo.png"));
-        let img = doc.root.children.iter().find(|n| n.kind == "image").unwrap();
+        let img = doc.root.children.iter().find(|n| n.kind == "image" && !n.blocked).unwrap();
         assert_eq!(img.style.object_fit, "cover");
+        // The outside tracker image is refused: only a placeholder with its alt text, no URL
+        let tracker = doc.root.children.iter().find(|n| n.kind == "image" && n.blocked).expect("placeholder");
+        assert_eq!(tracker.alt.as_deref(), Some("tracker"));
         // Malicious SVG dropped, safe SVG kept
         let svgs: Vec<&RenderNode> = doc.root.children.iter().filter(|n| n.kind == "svg").collect();
         assert_eq!(svgs.len(), 1);
@@ -5690,9 +5953,16 @@ mod tests {
         let doc = render_static_html(html, &HashMap::new(), &opts(1080.0, ColorScheme::Light));
         let json_str = doc.to_json().to_string();
 
-        // 1. Skip link (.site-skip top:-100px) and .visually-hidden (clip: rect(0 0 0 0), 1x1 overflow:hidden) MUST NOT appear in flow
-        assert!(!json_str.contains("Skip to content"), "off-screen skip link must not be drawn in flow");
-        assert!(!json_str.contains("Visually hidden screen-reader announcement"), "visually-hidden element must not be drawn in flow");
+        // 1. Skip link (.site-skip top:-100px) and .visually-hidden (clip: rect(0 0 0 0), 1x1 overflow:hidden)
+        // stay in the tree for screen readers but are marked sr_only (never drawn, never in layout)
+        let _ = &json_str;
+        let skip = doc.root.children.iter().find(|n| n.runs.iter().any(|r| r.text.contains("Skip to content"))).expect("skip link kept");
+        assert!(skip.sr_only, "off-screen skip link is not drawn");
+        assert_eq!(skip.href.as_deref(), Some("#main"), "same-page skip link keeps its fragment");
+        let vh = doc.root.children.iter().find(|n| n.runs.iter().any(|r| r.text.contains("Visually hidden screen-reader announcement"))).expect("visually hidden text kept");
+        assert!(vh.sr_only && vh.href.is_none(), "visually hidden text is a separate, undrawn node");
+        let drawn: Vec<&RenderNode> = doc.root.children.iter().filter(|n| !n.sr_only).collect();
+        assert!(drawn.iter().all(|n| !n.runs.iter().any(|r| r.text.contains("Skip to content"))));
 
         // 2. Header: inline-flex brand with svg-file logo + flex nav list with list-style: none and transparent borders
         let header = doc.root.children.iter().find(|n| n.tag == "header").expect("header");
@@ -6032,6 +6302,147 @@ mod tests {
             })
             .expect("spawn small stack thread");
         handle.join().expect("small stack thread must not overflow");
+    }
+
+    fn walk_nodes<'a>(n: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
+        out.push(n);
+        if let Some(ref s) = n.summary {
+            walk_nodes(s, out);
+        }
+        for c in &n.children {
+            walk_nodes(c, out);
+        }
+    }
+
+    fn text_of(n: &RenderNode) -> String {
+        let mut all = Vec::new();
+        walk_nodes(n, &mut all);
+        all.iter().flat_map(|m| m.runs.iter()).map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a11y_refused_images_keep_alt_placeholder() {
+        let html = r##"<body>
+          <img src="https://elsewhere.example/a.png" alt="Harbor at dawn" width="200" height="100">
+          <img src="data:image/svg+xml;base64,PHN2Zz4=" alt="Bad data image">
+          <img src="data:image/png;base64,***" alt="Broken payload">
+          <img alt="No source at all">
+          <img src="https://elsewhere.example/deco.png" alt="">
+          <img src="https://elsewhere.example/none.png">
+          <img src="./ok.png" alt="Local">
+        </body>"##;
+        let doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        let mut all = Vec::new();
+        walk_nodes(&doc.root, &mut all);
+        let imgs: Vec<&&RenderNode> = all.iter().filter(|n| n.kind == "image").collect();
+        let alts: Vec<&str> = imgs.iter().map(|n| n.alt.as_deref().unwrap_or("")).collect();
+        assert_eq!(alts, vec!["Harbor at dawn", "Bad data image", "Broken payload", "No source at all", "Local"], "decorative and alt-less refused images stay dropped");
+        for n in &imgs[..4] {
+            assert!(n.blocked, "refused image is marked blocked");
+            assert!(n.src_path.is_none() && n.src_cid.is_none() && n.data_uri.is_none(), "placeholder has no source");
+        }
+        assert_eq!(imgs[0].natural_width, Some(200));
+        assert!(!imgs[4].blocked);
+        assert_eq!(doc.images.len(), 1, "only the local image is fetched");
+        let j = doc.to_json().to_string();
+        assert!(j.contains("\"blocked\":true"));
+        assert!(!j.contains("elsewhere.example"), "the refused URL is not passed on");
+    }
+
+    #[test]
+    fn a11y_table_caption_is_kept() {
+        let html = r##"<table id="t1"><caption>Opening <b>hours</b></caption><thead><tr><th>Day</th><th>Time</th></tr></thead>
+          <tbody><tr><td>Mon</td><td>9-5</td></tr></tbody></table>"##;
+        let doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        let table = doc.root.children.iter().find(|n| n.kind == "table").expect("table");
+        assert_eq!(table.children.len(), 2, "rows unchanged");
+        let cap = table.summary.as_deref().expect("caption node");
+        assert_eq!(cap.tag, "caption");
+        assert_eq!(text_of(cap), "Opening hours");
+        assert_eq!(cap.style.text_align, "center");
+        let j = doc.to_json();
+        let tj = &j["root"]["children"][0];
+        assert_eq!(tj["kind"], "table");
+        assert!(tj["caption"].is_object() && tj["summary"].is_null(), "table caption is emitted as \"caption\"");
+        assert_eq!(tj["anchor_id"], "t1");
+        // no caption: nothing added
+        let doc2 = render_static_html("<table><tr><td>x</td></tr></table>", &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert!(doc2.root.children[0].summary.is_none());
+        assert!(doc2.to_json()["root"]["children"][0].get("caption").is_none());
+    }
+
+    #[test]
+    fn a11y_visually_hidden_text_and_skip_links_stay_for_screen_readers() {
+        let css = r##"
+          .skip { position: absolute; left: -9999px; top: 8px; }
+          .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+          .gone { display: none; }
+          .invisible { visibility: hidden; }
+        "##;
+        let html = format!(r##"<html><head><style>{css}</style></head><body>
+          <a class="skip" href="#main">Skip to content</a>
+          <h2 class="vh">Site navigation</h2>
+          <p>Price <span class="vh">in dollars</span> 5 <span class="gone">secret</span><span class="invisible">ghost</span></p>
+          <p><span class="vh">Note:</span> Spaced text</p>
+          <main id="main"><h1 id="top-title">Title</h1><p>Body</p></main>
+          <a href="#bad id">Bad</a>
+        </body></html>"##);
+        let doc = render_static_html(&html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        let kids = &doc.root.children;
+        let skip = &kids[0];
+        assert!(skip.sr_only && skip.kind == "text");
+        assert_eq!(skip.href.as_deref(), Some("#main"));
+        let nav_h = kids.iter().find(|n| n.sr_only && text_of(n).contains("Site navigation")).expect("hidden heading kept");
+        assert_eq!(nav_h.tag, "h2");
+        let price = kids.iter().find(|n| n.runs.iter().any(|r| r.text.contains("Price"))).expect("price paragraph");
+        assert!(!price.sr_only);
+        assert_eq!(price.rich_html.as_deref(), Some("Price  5"), "hidden span is not drawn (same rich text as before)");
+        assert!(price.runs.iter().any(|r| r.sr_only && r.text.contains("in dollars")), "but stays in the runs for the accessible name");
+        let j = doc.to_json().to_string();
+        assert!(!j.contains("secret") && !j.contains("ghost"), "display:none and visibility:hidden stay dropped");
+        let spaced = kids.iter().find(|n| n.runs.iter().any(|r| r.text.contains("Spaced"))).unwrap();
+        assert_eq!(spaced.rich_html.as_deref(), Some("Spaced text"), "a hidden first run never leaves a leading space");
+        let main = kids.iter().find(|n| n.tag == "main").expect("main");
+        assert_eq!(main.anchor_id.as_deref(), Some("main"));
+        assert_eq!(main.children[0].anchor_id.as_deref(), Some("top-title"), "collapsed heading keeps its id");
+        assert!(j.contains("\"sr_only\":true") && j.contains("\"anchor_id\":\"main\""));
+        let mut all = Vec::new();
+        walk_nodes(&doc.root, &mut all);
+        assert!(!all.iter().any(|n| n.href.as_deref().is_some_and(|h| h.contains("bad"))), "unsafe fragment is not a link");
+        assert!(!all.iter().any(|n| n.runs.iter().any(|r| r.href.as_deref().is_some_and(|h| h.contains("bad")))));
+    }
+
+    #[test]
+    fn a11y_media_features_follow_reader_preferences() {
+        let css = r##"
+          p { color: #111111; }
+          @media (prefers-contrast: more) { p { color: #000000; } }
+          @media (forced-colors: active) { h1 { color: #222222; } }
+          @media (prefers-reduced-motion: reduce) { h2 { color: #333333; } }
+          @media (prefers-reduced-motion: no-preference) { h3 { color: #444444; } }
+          @media (prefers-contrast) { h4 { color: #555555; } }
+        "##;
+        let html = format!("<html><head><style>{css}</style></head><body><p>a</p><h1>b</h1><h2>c</h2><h3>d</h3><h4>e</h4></body></html>");
+        let color_of = |doc: &StaticDocument, tag: &str| doc.root.children.iter().find(|n| n.tag == tag).map(|n| n.style.color.clone()).unwrap();
+        let plain = render_static_html(&html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(color_of(&plain, "p"), "#111111", "no preference by default");
+        assert_ne!(color_of(&plain, "h1"), "#222222");
+        assert_ne!(color_of(&plain, "h2"), "#333333");
+        assert_eq!(color_of(&plain, "h3"), "#444444");
+        assert_ne!(color_of(&plain, "h4"), "#555555");
+
+        let prefs = MediaPrefs::from_scheme_param("dark;contrast=more;reduced-motion=reduce;forced-colors=active;bogus");
+        assert_eq!(prefs, MediaPrefs { contrast_more: true, forced_colors: true, reduced_motion: true });
+        assert_eq!(ColorScheme::from_str_lossy("dark;contrast=more"), ColorScheme::Dark);
+        assert_eq!(MediaPrefs::from_scheme_param("dark"), MediaPrefs::default());
+        let mut o = opts(960.0, ColorScheme::Light);
+        o.media = MediaPrefs { contrast_more: true, forced_colors: false, reduced_motion: true };
+        let more = render_static_html(&html, &HashMap::new(), &o);
+        assert_eq!(color_of(&more, "p"), "#000000");
+        assert_eq!(color_of(&more, "h2"), "#333333");
+        assert_ne!(color_of(&more, "h3"), "#444444");
+        assert_eq!(color_of(&more, "h4"), "#555555");
+        assert_ne!(color_of(&more, "h1"), "#222222", "forced colours never set by the browser");
     }
 
     #[test]

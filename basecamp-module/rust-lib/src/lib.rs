@@ -38,7 +38,7 @@ use crate::sanitize::{
 };
 use crate::static_render::{
     base64_decode, extract_stylesheet_refs, render_static_html, render_static_markdown,
-    ColorScheme, RenderNode, RenderOptions, StaticDocument, MAX_PAGE_SVG_OPS,
+    ColorScheme, MediaPrefs, RenderNode, RenderOptions, StaticDocument, MAX_PAGE_SVG_OPS,
     MAX_PAGE_SVG_PATH_BYTES,
 };
 use crate::storage::{
@@ -252,6 +252,8 @@ struct LnsBrowser {
     storage_peers: Vec<String>,
     /// Round 3 Finding 4: whether the built-in seed peer is used when no peers are configured.
     use_default_seed_peer: bool,
+    /// Page text size in percent (80-200, default 100), from Settings > Page text size.
+    page_text_percent: u32,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
@@ -319,6 +321,7 @@ impl Default for LnsBrowser {
             storage_api: DEFAULT_STORAGE_API.to_owned(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path,
             folder_cache: HashMap::new(),
             disk_cache,
@@ -622,6 +625,12 @@ const DEFAULT_STORAGE_SEED_PEER: &str =
 const STORAGE_CONNECT_TIMEOUT_SECS: u64 = 15;
 const STORAGE_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const STORAGE_UPLOAD_TIMEOUT_SECS: u64 = 30;
+
+/// Page text size setting: 80-200 %, in steps of 10 (same rule as the QML).
+fn clamp_page_text_percent(p: u64) -> u32 {
+    let r = ((p.min(10_000) + 5) / 10 * 10) as u32;
+    r.clamp(80, 200)
+}
 
 /// Round 3 Finding 4: the built-in seed peer is used only when the user has no peers of their
 /// own AND has not switched it off in Settings (`use_default_seed_peer`, on by default).
@@ -1027,6 +1036,9 @@ impl LnsBrowser {
         if let Some(use_seed) = val["use_default_seed_peer"].as_bool() {
             self.use_default_seed_peer = use_seed;
         }
+        if let Some(p) = val["page_text_percent"].as_u64() {
+            self.page_text_percent = clamp_page_text_percent(p);
+        }
     }
 
     fn save_config_to_disk(&self) -> Result<(), String> {
@@ -1037,6 +1049,7 @@ impl LnsBrowser {
             "storage_api": self.storage_api,
             "storage_peers": self.storage_peers,
             "use_default_seed_peer": self.use_default_seed_peer,
+            "page_text_percent": self.page_text_percent,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
         let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
@@ -1567,6 +1580,7 @@ impl LnsBrowser {
         current_path: &str,
         viewport_width: f64,
         scheme: ColorScheme,
+        media: MediaPrefs,
         client: Option<&StorageClient>,
         links_root: Option<&LinksList>,
         manifest: Option<&SiteManifest>,
@@ -1577,6 +1591,7 @@ impl LnsBrowser {
             current_path: current_path.to_owned(),
             viewport_width,
             color_scheme: scheme,
+            media,
         };
         let mut stylesheets_map: HashMap<String, String> = HashMap::new();
         let mut skipped_css: usize = 0;
@@ -2141,6 +2156,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             .unwrap_or(960.0)
             .clamp(320.0, 3840.0);
         let scheme = ColorScheme::from_str_lossy(&color_scheme);
+        let media = MediaPrefs::from_scheme_param(&color_scheme);
         let mut sheets: HashMap<String, String> = HashMap::new();
         let trimmed_sheets = stylesheets_json.trim();
         if !trimmed_sheets.is_empty() {
@@ -2158,6 +2174,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             current_path: req_path.clone(),
             viewport_width: vp_w,
             color_scheme: scheme,
+            media,
         };
         let mut doc = if ct.contains("markdown") {
             render_static_markdown(&html, &opts)
@@ -2194,6 +2211,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             .unwrap_or(960.0)
             .clamp(320.0, 3840.0);
         let scheme = ColorScheme::from_str_lossy(&color_scheme);
+        let media = MediaPrefs::from_scheme_param(&color_scheme);
         let client = self.client();
         let exp = expected_sha256.trim();
         if !is_valid_sha256(exp) {
@@ -2345,6 +2363,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
                         &resolved.resolved_path,
                         vp_w,
                         scheme,
+                        media,
                         Some(&client),
                         Some(&root_list),
                         None,
@@ -2427,6 +2446,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 resolved_path,
                 vp_w,
                 scheme,
+                media,
                 Some(&client),
                 None,
                 Some(&manifest),
@@ -2475,6 +2495,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "/",
             vp_w,
             scheme,
+            media,
             Some(&client),
             None,
             None,
@@ -3001,6 +3022,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "effective_storage_peers": eff_peers,
             "using_default_storage_peers": using_default,
             "use_default_seed_peer": self.use_default_seed_peer,
+            "page_text_percent": self.page_text_percent,
             "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
         }))
@@ -3050,6 +3072,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         if let Some(use_seed) = parsed["use_default_seed_peer"].as_bool() {
             self.use_default_seed_peer = use_seed;
+        }
+        if let Some(p) = parsed["page_text_percent"].as_u64() {
+            self.page_text_percent = clamp_page_text_percent(p);
         }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
@@ -3980,6 +4005,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4054,6 +4080,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4128,6 +4155,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(plugin_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4279,6 +4307,7 @@ mod tests {
             storage_api: "http://127.0.0.1:9".to_owned(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4392,6 +4421,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4441,6 +4471,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4490,6 +4521,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4590,6 +4622,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4670,6 +4703,7 @@ mod tests {
                     storage_api: String::new(),
                     storage_peers: Vec::new(),
             use_default_seed_peer: true,
+                    page_text_percent: 100,
                     config_path: Some(base2.join("config.json")),
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
@@ -4735,6 +4769,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4840,6 +4875,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4942,6 +4978,7 @@ mod tests {
             storage_api: String::new(),
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
+            page_text_percent: 100,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5086,6 +5123,30 @@ mod tests {
         assert_eq!(on["value"]["effective_storage_peers"], json!([DEFAULT_STORAGE_SEED_PEER]));
         assert_eq!(effective_storage_peers(&[], false), (Vec::<String>::new(), false));
 
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn a11y_page_text_size_setting_is_clamped_and_persists() {
+        let (mut m, base) = round3_test_browser("pts");
+        let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg0["value"]["page_text_percent"], 100, "100% by default");
+        let v: Value = serde_json::from_str(&m.config_set(json!({ "page_text_percent": 137 }).to_string())).unwrap();
+        assert_eq!(v["value"]["page_text_percent"], 140, "steps of 10");
+        assert_eq!(v["value"]["use_default_seed_peer"], true, "other settings untouched");
+        let big: Value = serde_json::from_str(&m.config_set(json!({ "page_text_percent": 900 }).to_string())).unwrap();
+        assert_eq!(big["value"]["page_text_percent"], 200);
+        let small: Value = serde_json::from_str(&m.config_set(json!({ "page_text_percent": 10 }).to_string())).unwrap();
+        assert_eq!(small["value"]["page_text_percent"], 80);
+        let _ = m.config_set(json!({ "page_text_percent": 150 }).to_string());
+        let (mut fresh, other_base) = round3_test_browser("ptsb");
+        fresh.config_path = m.config_path.clone();
+        fresh.load_config_from_disk();
+        assert_eq!(fresh.page_text_percent, 150, "saved in the config file");
+        // A setting change that does not mention it keeps it
+        let _ = m.config_set(json!({ "use_default_seed_peer": false }).to_string());
+        assert_eq!(m.page_text_percent, 150);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&other_base);
     }

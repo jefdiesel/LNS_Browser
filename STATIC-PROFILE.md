@@ -16,7 +16,7 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
    - `lns://...` and site-relative paths navigate inside the browser.
    - `cid://...` links are parsed in markup, but **direct `cid://` navigation is refused** because bare CIDs have no pinned SHA-256 hash and CID multihashes are never verified.
    - `https://...` (well-formed, no embedded credentials) opens a click-to-confirm bar (`Open in Browser` / `Copy Link`) and is never auto-fetched.
-   - Same-page fragment-only anchors (`#top`), `http://`, `javascript:`, `data:`, `file:`, `mailto:`, `basecamp:`, and credentialed URLs are stripped.
+   - Same-page fragment-only anchors (`#top`) are kept only in the Names Browser's static renderer, where they scroll to and focus the element with that `id` (skip links, tables of contents); ids are ASCII letters, digits, `-`, `_`, `.`, `:`. `http://`, `javascript:`, `data:`, `file:`, `mailto:`, `basecamp:`, and credentialed URLs are stripped.
 4. **Content integrity.** Every root list, folder list, page, stylesheet, image, font, and binary download fetched from Logos Storage must have a pinned SHA-256 hash in the LNS record (or its folder list) returned by your LEZ RPC and is checked against that SHA-256 before being shown, cached, or saved (entries or roots without a pinned SHA-256 are refused). **Only SHA-256 is checked — the CID multihash is never verified** (CIDs are checked only for 8–128 ASCII alphanumeric syntax). Small on-chain pages and avatars come directly from the LNS record through the RPC.
 5. **Resource caps.** Inputs exceeding profile caps are safely truncated or rejected without crashing or stalling Basecamp.
 
@@ -66,7 +66,7 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 `ul`, `ol`, `li`, `dl`, `dt`, `dd`
 
 ### Tables
-`table`, `thead`, `tbody`, `tr`, `th`, `td`
+`table`, `caption`, `thead`, `tbody`, `tr`, `th`, `td` (the first `caption` is drawn above the rows and names the table for screen readers; each cell's accessible name includes its column header)
 
 ### Media & Interactive Disclosure
 | Element | Supported Attributes | Notes |
@@ -82,7 +82,8 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 ### Stripped / Ignored Elements
 - **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `audio`, `video`, `source`, `track`, `input`, `select`, `button`.
 - **Ignored safely (content kept):** Any other HTML element (e.g. `form`, `label`, `u`, unknown custom tags) has its tag ignored while its inner text is drawn as ordinary text, without executing scripts or triggering network fetches.
-- **Hidden content:** Boxes hidden or moved out of sight by CSS (`display: none`, `visibility: hidden`/`collapse`, `clip`, `clip-path: inset(50%)`, 1×1 `overflow: hidden`, or offscreen `absolute`/`fixed`) are dropped.
+- **Hidden content:** Boxes hidden by CSS with `display: none` or `visibility: hidden`/`collapse` (or an `absolute`/`fixed` box at `opacity: 0`) are dropped. Content hidden with the "visually hidden" patterns (`clip`, `clip-path: inset(50%)`, 1×1 `overflow: hidden`, offscreen `absolute`/`fixed`, `sr-only`/`visually-hidden` classes) is kept for screen readers but never drawn: a hidden link (such as a skip link) is in the Tab order and shows itself while focused.
+- **Refused images:** An `img` the client will not load (outside URL, unsupported or bad `data:`) keeps its `alt` text as a placeholder, drawn like an image that failed to load; with an empty or missing `alt` it is dropped.
 
 ---
 
@@ -118,8 +119,10 @@ Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-ch
   - `(max-width: <length>)` (`px`, `rem`, `em`)
   - `(min-width: <length>)` (`px`, `rem`, `em`)
   - `(prefers-color-scheme: dark)` and `(prefers-color-scheme: light)`
+  - `(prefers-contrast: more | no-preference)`: `more` when the system asks for more contrast (macOS "Increase contrast", read through Qt 6.10+) or Basecamp's high-contrast theme is on
+  - `(prefers-reduced-motion: reduce | no-preference)` and `(forced-colors: active | none)`: Qt exposes no setting for these, so they are always `no-preference` and `none`
 - Conditions may be combined with `and` (and comma-separated OR lists), with optional `screen` / `all` media types.
-- Basecamp re-evaluates `@media` rules automatically when the viewport resizes or Basecamp's light/dark theme changes.
+- Basecamp re-evaluates `@media` rules automatically when the viewport resizes, Basecamp's theme changes, or the system contrast setting changes.
 
 ### `@font-face`
 ```css
