@@ -3311,3 +3311,29 @@ test("A11y gaps: QML wiring for skip links, captions, media preferences and text
   assert.ok(mainQml.includes('Accessible.name: "Larger page text"') && mainQml.includes('Accessible.name: "Smaller page text"'));
   assert.ok(!/Theme\.set(TextScale|Theme)\(/.test(mainQml), "never writes Basecamp's shared theme settings");
 });
+
+test("A11y gaps: new render-tree fields survive the app's asset patching", () => {
+  const doc = {
+    root: {
+      kind: "box", tag: "body", children: [
+        { kind: "text", tag: "a", sr_only: true, href: "#main", runs: [{ text: "Skip", href: "#main", sr_only: true }] },
+        { kind: "image", tag: "img", blocked: true, alt: "Harbor" },
+        { kind: "image", tag: "img", src_path: "/a.png", alt: "A" },
+        { kind: "table", tag: "table", caption: { kind: "box", tag: "caption", children: [{ kind: "text", runs: [{ text: "Hours" }] }] }, children: [] },
+        { kind: "box", tag: "main", anchor_id: "main", children: [{ kind: "text", tag: "p", runs: [{ text: "x " }, { text: "hidden", sr_only: true }] }] },
+      ],
+    },
+    fonts: [],
+  };
+  const out = patchStaticDocAssets(doc, { "/a.png": "file:///cache/a.png" }, null);
+  assert.notEqual(out, doc, "the loaded image was patched");
+  const kids = out.root.children;
+  assert.equal(kids[0].sr_only, true);
+  assert.equal(kids[0].runs[0].sr_only, true);
+  assert.equal(kids[1].blocked, true);
+  assert.equal(kids[1].file_url, undefined, "a refused image is never given a file");
+  assert.equal(kids[2].file_url, "file:///cache/a.png");
+  assert.equal(kids[3].caption.tag, "caption");
+  assert.equal(kids[4].anchor_id, "main");
+  assert.equal(kids[4].children[0].runs[1].sr_only, true);
+});

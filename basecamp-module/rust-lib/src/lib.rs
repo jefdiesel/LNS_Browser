@@ -5128,6 +5128,52 @@ mod tests {
     }
 
     #[test]
+    fn a11y_module_render_keeps_new_fields_and_reads_media_prefs() {
+        let (mut m, base) = round3_test_browser("a11yr");
+        let html = r##"<!doctype html><html><head><style>
+            .skip { position: absolute; left: -9999px; }
+            p { color: #111111; }
+            @media (prefers-contrast: more) { p { color: #000000; } }
+          </style></head><body>
+          <a class="skip" href="#main">Skip to content</a>
+          <p>Price <span class="skip">in dollars</span> 5</p>
+          <img src="https://elsewhere.example/x.png" alt="Harbor">
+          <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" alt="Dot">
+          <table><caption>Hours</caption><tr><td>Mon</td></tr></table>
+          <main id="main"><p>Body</p></main>
+        </body></html>"##;
+        let render = |m: &mut LnsBrowser, scheme: &str| -> Value {
+            let raw = m.render_static_page(html.to_owned(), "{}".to_owned(), "lns://demo".to_owned(), "/".to_owned(), "900".to_owned(), scheme.to_owned());
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["success"], true);
+            v["value"].clone()
+        };
+        let doc = render(&mut m, "light");
+        let s = doc.to_string();
+        assert!(s.contains("\"sr_only\":true") && s.contains("\"anchor_id\":\"main\"") && s.contains("\"caption\"") && s.contains("\"blocked\":true"),
+            "module output keeps the new fields: {s}");
+        assert!(s.contains("\"href\":\"#main\""));
+        assert!(!s.contains("elsewhere.example"));
+        let kids = doc["root"]["children"].as_array().unwrap();
+        let p = kids.iter().find(|k| k["tag"] == "p").unwrap();
+        assert_eq!(p["style"]["color"], "#111111");
+        assert!(p["runs"].as_array().unwrap().iter().any(|r| r["sr_only"] == true), "run-level sr_only survives");
+        let imgs: Vec<&Value> = kids.iter().filter(|k| k["kind"] == "image").collect();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0]["blocked"], true);
+        assert!(imgs[0]["file_url"].is_null() && imgs[0]["data_uri"].is_null());
+        assert!(imgs[1]["blocked"].is_null(), "the inline data: image is a normal image");
+        // contrast preference arrives through the color_scheme parameter; the scheme itself is unchanged
+        let more = render(&mut m, "light;contrast=more");
+        let p2 = more["root"]["children"].as_array().unwrap().iter().find(|k| k["tag"] == "p").unwrap().clone();
+        assert_eq!(p2["style"]["color"], "#000000");
+        assert_eq!(more["color_scheme"], "light");
+        let dark = render(&mut m, "dark;contrast=more");
+        assert_eq!(dark["color_scheme"], "dark");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a11y_page_text_size_setting_is_clamped_and_persists() {
         let (mut m, base) = round3_test_browser("pts");
         let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();

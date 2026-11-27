@@ -1,6 +1,7 @@
 // Headless test (qmltestrunner -platform offscreen). Run from a folder holding a copy of
 // basecamp/qml as ./qml and a render tree as ./tree.json (core render_static_page output for
-// fixture-a11y-gaps.html or the a11y fixture; the test harness dumps them with cargo test).
+// fixture-a11y-gaps.html or the a11y fixture; dump them with the core cargo tests). Kept out of
+// basecamp/ so the app package does not ship it.
 import QtQuick
 import QtQuick.Window
 import QtTest
