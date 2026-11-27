@@ -4857,10 +4857,14 @@ export function patchStaticTreeImages(node, imageMap) {
         const key = assetRefKey(cur);
         const mapped = key ? safeMapGet(imageMap, key) : undefined;
         if (mapped && typeof mapped === "object" && mapped.kind === "svg" && toArray(mapped.ops).length > 0) {
+          const curAlt = typeof cur.alt === "string" && cur.alt.trim() !== "" ? cur.alt : null;
+          const mappedAlt = typeof mapped.alt === "string" && mapped.alt.trim() !== "" ? mapped.alt : null;
           nextNode = Object.assign({}, cur, {
             kind: "svg",
             file_url: null,
             data_uri: null,
+            alt: curAlt !== null ? curAlt : (mappedAlt !== null ? mappedAlt : cur.alt),
+            aria_label: cur.aria_label || mapped.aria_label || mappedAlt || null,
             natural_width: cur.natural_width || mapped.natural_width || null,
             natural_height: cur.natural_height || mapped.natural_height || null,
             vb_x: mapped.vb_x !== undefined ? mapped.vb_x : 0,
@@ -5227,6 +5231,7 @@ export function buildFallbackStaticTree(rawHtml, siteBase, currentPath, colorSch
   return {
     version: 1,
     title: clean.title || null,
+    lang: extractHtmlLang(rawHtml) || null,
     viewport_width: 960,
     color_scheme: dark ? "dark" : "light",
     truncated: false,
@@ -5492,4 +5497,674 @@ export function seedInlineImagePixels(budget, doc) {
 export function seedPeerSettingFromConfig(cfg, readOk) {
   if (!readOk || !cfg || typeof cfg !== "object") return false;
   return cfg.use_default_seed_peer !== false;
+}
+
+// ── Accessibility & Keyboard Navigation Helpers (Steps 1 & 2) ───────────
+
+/** High-contrast focus ring color for dark and light themes (>= 3:1 contrast). */
+export function focusRingColor(isDark) {
+  return isDark ? "#ffd166" : "#0055ff";
+}
+
+/** Contrasting inner halo color paired with focusRingColor so rings stay visible on any page bg. */
+export function focusRingInnerColor(isDark) {
+  return isDark ? "#0f172a" : "#ffffff";
+}
+
+/** Validates a BCP-47-like language tag and converts hyphens to underscores for Qt.locale(). */
+export function normalizeQtLocaleName(rawLang) {
+  const s = String(rawLang === undefined || rawLang === null ? "" : rawLang).trim();
+  if (!s || s.length > 35) return "";
+  if (!/^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$/.test(s)) return "";
+  return s.replace(/-/g, "_");
+}
+
+/** Extracts a sanitized `lang` attribute from `<html lang="...">` in raw HTML (fallback helper). */
+export function extractHtmlLang(rawHtml) {
+  const src = String(rawHtml || "").slice(0, 8192);
+  const m = /<html\b([^>]*)>/i.exec(src);
+  if (!m) return "";
+  const attrs = m[1] || "";
+  const lm = /\blang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+  if (!lm) return "";
+  const raw = decodeHtmlEntities(String(lm[1] || lm[2] || lm[3] || "").trim());
+  if (!raw || raw.length > 35 || !/^[A-Za-z0-9_-]+$/.test(raw)) return "";
+  return raw;
+}
+
+/** Returns heading level 1..6 for h1..h6 tags, or 0 for non-headings. */
+export function headingLevelForTag(tag) {
+  const t = String(tag || "").trim().toLowerCase();
+  if (t.length === 2 && t.charAt(0) === "h") {
+    const n = Number(t.charAt(1));
+    if (n >= 1 && n <= 6) return n;
+  }
+  return 0;
+}
+
+/**
+ * Iteratively extracts readable plain text from a render-tree node (bounded to avoid deep recursion).
+ * Includes text runs, child text, details summary, and falls back to image/SVG alt/aria_label.
+ */
+export function extractNodePlainText(node, maxLen) {
+  if (!node || typeof node !== "object") return "";
+  const limit = Number(maxLen) > 0 ? Math.floor(Number(maxLen)) : 400;
+  const parts = [];
+  let charCount = 0;
+  let visited = 0;
+  const stack = [{ node: node, depth: 0 }];
+
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES && charCount < limit + 64) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object") continue;
+    visited += 1;
+
+    if (n.kind === "text") {
+      const runs = toArray(n.runs);
+      if (runs.length > 0) {
+        let runText = "";
+        for (let i = 0; i < runs.length; i++) {
+          const r = runs[i];
+          if (!r) continue;
+          if (r.is_br) runText += " ";
+          else if (r.text) runText += String(r.text);
+        }
+        const cleaned = sanitizeDisplayText(runText, limit);
+        if (cleaned) {
+          parts.push(cleaned);
+          charCount += cleaned.length + 1;
+        }
+      } else if (n.rich_html) {
+        const stripped = sanitizeDisplayText(String(n.rich_html).replace(/<[^>]*>/g, " "), limit);
+        if (stripped) {
+          parts.push(stripped);
+          charCount += stripped.length + 1;
+        }
+      }
+      continue;
+    }
+
+    if (n.kind === "image" || n.kind === "svg") {
+      const label = sanitizeDisplayText(n.aria_label || n.alt || "", limit);
+      if (label) {
+        parts.push(label);
+        charCount += label.length + 1;
+      }
+      continue;
+    }
+
+    if (cur.depth >= MAX_TREE_WALK_DEPTH) continue;
+
+    if (n.kind === "details" && n.summary && typeof n.summary === "object") {
+      stack.push({ node: n.summary, depth: cur.depth + 1 });
+      continue;
+    }
+
+    const kids = toArray(n.children);
+    for (let j = kids.length - 1; j >= 0; j--) {
+      if (kids[j] && typeof kids[j] === "object") {
+        stack.push({ node: kids[j], depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  return sanitizeDisplayText(parts.join(" "), limit);
+}
+
+/**
+ * Extracts grouped inline links from a mixed-run `text` node so each inline `<a href>` can receive
+ * its own Tab stop, focus ring, Enter/Space activation, and Accessible.Link name.
+ * Returns `[]` when the whole node is already a single uniform link (`node.href` set).
+ */
+export function extractInlineLinks(node) {
+  if (!node || typeof node !== "object" || node.kind !== "text") return [];
+  if (node.href && String(node.href).trim() !== "") return [];
+  const runs = toArray(node.runs);
+  if (runs.length === 0) return [];
+
+  const links = [];
+  let cur = null;
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    const href = r && r.href ? String(r.href).trim() : "";
+    if (!href) {
+      cur = null;
+      continue;
+    }
+    const piece = r.is_br ? " " : String(r.text || "");
+    const aria = r.aria_label ? sanitizeDisplayText(r.aria_label, 200) : "";
+    if (cur && cur.href === href && cur.ariaLabel === aria) {
+      cur.text += piece;
+    } else {
+      cur = { href: href, text: piece, ariaLabel: aria };
+      links.push(cur);
+    }
+  }
+
+  const out = [];
+  for (let j = 0; j < links.length; j++) {
+    const item = links[j];
+    const cleanText = sanitizeDisplayText(item.text, 200);
+    const label = item.ariaLabel || cleanText || sanitizeDisplayText(item.href, 200);
+    out.push({
+      href: item.href,
+      text: cleanText,
+      ariaLabel: item.ariaLabel,
+      label: label,
+    });
+  }
+  return out;
+}
+
+/**
+ * Highlights the `focusedLinkIndex`-th grouped inline `<a href="...">` inside a text node's
+ * `rich_html` with a high-contrast background/foreground pair so keyboard users see exactly
+ * which inline link inside a paragraph has focus.
+ */
+export function highlightFocusedRichLink(node, focusedLinkIndex, isDark) {
+  const html = (node && node.rich_html) ? String(node.rich_html) : "";
+  const idx = Number(focusedLinkIndex);
+  if (!html || !isFinite(idx) || idx < 0) return html;
+
+  const hlBg = isDark ? "#ffd166" : "#0055ff";
+  const hlFg = isDark ? "#0f172a" : "#ffffff";
+  const hlCss = "background-color:" + hlBg + ";color:" + hlFg + ";text-decoration:underline";
+
+  // Walk `<a ...>...</a>` spans in document order, grouping adjacent anchors with identical href
+  // (matching extractInlineLinks grouping when a link contains styled spans like <strong>).
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let out = "";
+  let lastEnd = 0;
+  let groupIdx = -1;
+  let prevHref = null;
+  let prevEnd = -1;
+  let m;
+
+  while ((m = anchorRe.exec(html)) !== null) {
+    const attrs = m[1] || "";
+    const inner = m[2] || "";
+    const between = html.slice(lastEnd, m.index);
+    const hrefMatch = /\bhref\s*=\s*"([^"]*)"/i.exec(attrs);
+    const href = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : "";
+
+    const adjacentSameHref = prevHref !== null && href === prevHref && prevEnd === m.index;
+    if (!adjacentSameHref) {
+      groupIdx += 1;
+    }
+    prevHref = href;
+    prevEnd = anchorRe.lastIndex;
+
+    out += between;
+    if (groupIdx === idx) {
+      let nextAttrs;
+      if (/\bstyle\s*=\s*"([^"]*)"/i.test(attrs)) {
+        nextAttrs = attrs.replace(/\bstyle\s*=\s*"([^"]*)"/i, function(_all, existing) {
+          const cleaned = String(existing || "").replace(/(?:^|;)\s*(?:color|background-color|text-decoration)\s*:[^;]*/gi, "").replace(/^;+|;+$/g, "");
+          return 'style="' + (cleaned ? cleaned + ";" : "") + hlCss + '"';
+        });
+      } else {
+        nextAttrs = attrs + ' style="' + hlCss + '"';
+      }
+      out += "<a" + nextAttrs + ">" + inner + "</a>";
+    } else {
+      out += m[0];
+    }
+    lastEnd = anchorRe.lastIndex;
+  }
+
+  out += html.slice(lastEnd);
+  return out;
+}
+
+/**
+ * Extracts column header labels (`<th>`) and per-cell header metadata for a `table` render node
+ * so screen readers announce column (and row) header context with every `<td>` cell.
+ */
+export function computeTableCellHeaders(tableNode) {
+  const empty = { colHeaders: [], rows: [] };
+  if (!tableNode || typeof tableNode !== "object" || tableNode.kind !== "table") return empty;
+  const rowNodes = toArray(tableNode.children);
+  if (rowNodes.length === 0) return empty;
+
+  const colHeaders = [];
+  let collectingHeaderRows = true;
+
+  for (let r = 0; r < rowNodes.length; r++) {
+    const cells = toArray(rowNodes[r] && rowNodes[r].children);
+    if (cells.length === 0) continue;
+    let hasTh = false;
+    let allTh = true;
+    for (let c = 0; c < cells.length; c++) {
+      const tag = String((cells[c] && cells[c].tag) || "").toLowerCase();
+      if (tag === "th") hasTh = true;
+      else allTh = false;
+    }
+    if (collectingHeaderRows && (allTh || (r === 0 && hasTh))) {
+      for (let c = 0; c < cells.length; c++) {
+        const tag = String((cells[c] && cells[c].tag) || "").toLowerCase();
+        if (tag === "th") {
+          const txt = sanitizeDisplayText((cells[c].aria_label || "") || extractNodePlainText(cells[c], 120), 120);
+          if (txt) {
+            colHeaders[c] = colHeaders[c] ? (colHeaders[c] + " / " + txt) : txt;
+          }
+        }
+      }
+      if (!allTh) collectingHeaderRows = false;
+    } else {
+      collectingHeaderRows = false;
+    }
+  }
+
+  const rows = [];
+  for (let r = 0; r < rowNodes.length; r++) {
+    const cells = toArray(rowNodes[r] && rowNodes[r].children);
+    let hasTd = false;
+    for (let c = 0; c < cells.length; c++) {
+      if (String((cells[c] && cells[c].tag) || "").toLowerCase() === "td") {
+        hasTd = true;
+        break;
+      }
+    }
+    const firstIsRowHeader =
+      hasTd && cells.length > 0 && String((cells[0] && cells[0].tag) || "").toLowerCase() === "th";
+    const rowHeaderText = firstIsRowHeader
+      ? sanitizeDisplayText((cells[0].aria_label || "") || extractNodePlainText(cells[0], 120), 120)
+      : "";
+
+    const rowMeta = [];
+    for (let c = 0; c < cells.length; c++) {
+      const tag = String((cells[c] && cells[c].tag) || "").toLowerCase();
+      const isHeader = tag === "th";
+      const isRowHeader = isHeader && c === 0 && firstIsRowHeader;
+      let headerText = "";
+      if (!isHeader) {
+        const colH = c < colHeaders.length && colHeaders[c] ? colHeaders[c] : "";
+        if (rowHeaderText && colH) headerText = rowHeaderText + ", " + colH;
+        else headerText = colH || rowHeaderText;
+      }
+      rowMeta.push({
+        isHeader: isHeader,
+        isRowHeader: isRowHeader,
+        headerText: headerText,
+      });
+    }
+    rows.push(rowMeta);
+  }
+
+  return { colHeaders: colHeaders, rows: rows };
+}
+
+function firstRunAriaLabel(runs) {
+  const arr = toArray(runs);
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] && arr[i].aria_label) {
+      const clean = sanitizeDisplayText(arr[i].aria_label, 200);
+      if (clean) return clean;
+    }
+  }
+  return "";
+}
+
+/**
+ * Computes semantic accessibility metadata (`roleKey`, `name`, `description`, `ignored`,
+ * `headingLevel`, `isLink`, `isButton`) for a `StaticNode` render-tree node.
+ */
+export function computeNodeAccessibleInfo(node, opts) {
+  const o = opts || {};
+  const fallback = {
+    roleKey: "none",
+    name: "",
+    description: "",
+    ignored: false,
+    headingLevel: 0,
+    isLink: false,
+    isButton: false,
+  };
+  if (!node || typeof node !== "object") return fallback;
+
+  const kind = String(node.kind || "box");
+  const tag = String(node.tag || "").toLowerCase();
+  const href = node.href ? String(node.href).trim() : "";
+  const parentHref = o.parentHref ? String(o.parentHref).trim() : "";
+  const ownsLink = href.length > 0 && href !== parentHref;
+  const ariaLabel = node.aria_label ? sanitizeDisplayText(node.aria_label, 200) : "";
+  const headingLevel = headingLevelForTag(tag);
+
+  // 1. Details / summary disclosure toggle
+  if (kind === "details") {
+    const sumNode = node.summary || null;
+    const sumAria = sumNode && sumNode.aria_label ? sanitizeDisplayText(sumNode.aria_label, 200) : "";
+    const sumText = sumNode ? extractNodePlainText(sumNode, 200) : "";
+    const label = ariaLabel || sumAria || sumText || "Details";
+    const expanded = Boolean(o.detailsExpanded);
+    return {
+      roleKey: "button",
+      name: label,
+      description: expanded ? "Expanded disclosure section" : "Collapsed disclosure section",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: true,
+    };
+  }
+
+  // 2. Table container
+  if (kind === "table") {
+    return {
+      roleKey: "table",
+      name: ariaLabel || "Table",
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 3. Horizontal rule
+  if (kind === "hr") {
+    return {
+      roleKey: "separator",
+      name: ariaLabel || "",
+      description: "",
+      ignored: !ariaLabel,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 4. Image and SVG nodes
+  if (kind === "image" || kind === "svg") {
+    const hasAltField = node.alt !== undefined && node.alt !== null;
+    const rawAlt = hasAltField ? String(node.alt) : "";
+    const cleanAlt = sanitizeDisplayText(rawAlt, 300);
+    if (ownsLink) {
+      const linkName = ariaLabel || cleanAlt || "image";
+      return {
+        roleKey: "link",
+        name: linkName,
+        description: "Image link · " + sanitizeDisplayText(href, 200),
+        ignored: false,
+        headingLevel: 0,
+        isLink: true,
+        isButton: false,
+      };
+    }
+    if (ariaLabel) {
+      return {
+        roleKey: "graphic",
+        name: ariaLabel,
+        description: "",
+        ignored: false,
+        headingLevel: 0,
+        isLink: false,
+        isButton: false,
+      };
+    }
+    if (cleanAlt) {
+      return {
+        roleKey: "graphic",
+        name: cleanAlt,
+        description: "",
+        ignored: false,
+        headingLevel: 0,
+        isLink: false,
+        isButton: false,
+      };
+    }
+    // Explicit empty alt="" on a non-link <img> marks a decorative image per WCAG / LNS spec 3.4.1
+    if (kind === "image" && hasAltField && rawAlt === "") {
+      return {
+        roleKey: "graphic",
+        name: "",
+        description: "",
+        ignored: true,
+        headingLevel: 0,
+        isLink: false,
+        isButton: false,
+      };
+    }
+    // Missing alt attribute (or unlabeled SVG) falls back to "image"
+    return {
+      roleKey: "graphic",
+      name: "image",
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 5. Links (box link or single-link text node whose href is not already handled by parent box)
+  if (ownsLink) {
+    const runAria = kind === "text" ? firstRunAriaLabel(node.runs) : "";
+    const plain = extractNodePlainText(node, 300);
+    const linkName = ariaLabel || runAria || plain || sanitizeDisplayText(href, 200);
+    const descParts = [];
+    if (headingLevel > 0) descParts.push("Heading level " + headingLevel);
+    descParts.push(sanitizeDisplayText(href, 200));
+    return {
+      roleKey: "link",
+      name: linkName,
+      description: descParts.join(" · "),
+      ignored: false,
+      headingLevel: headingLevel,
+      isLink: true,
+      isButton: false,
+    };
+  }
+
+  // 6. Headings (h1..h6)
+  if (headingLevel > 0) {
+    const headingText = ariaLabel || extractNodePlainText(node, 300);
+    return {
+      roleKey: "heading",
+      name: headingText,
+      description: "Heading level " + headingLevel,
+      ignored: false,
+      headingLevel: headingLevel,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 7. Table cells (th / td)
+  if (tag === "th") {
+    const cellText = ariaLabel || extractNodePlainText(node, 300);
+    return {
+      roleKey: o.isRowHeader ? "rowHeader" : "columnHeader",
+      name: cellText,
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+  if (tag === "td") {
+    const header = sanitizeDisplayText(o.tableHeaderText || "", 120);
+    const cellText = ariaLabel || extractNodePlainText(node, 300);
+    const combined = header ? (cellText ? (header + ": " + cellText) : header) : cellText;
+    return {
+      roleKey: "cell",
+      name: combined,
+      description: header ? ("Column: " + header) : "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 8. Lists and list items
+  if (tag === "ul" || tag === "ol" || tag === "dl") {
+    const defaultListName = tag === "ol" ? "Ordered list" : (tag === "dl" ? "Description list" : "List");
+    return {
+      roleKey: "list",
+      name: ariaLabel || defaultListName,
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+  if (tag === "li") {
+    const itemText = ariaLabel || extractNodePlainText(node, 300);
+    return {
+      roleKey: "listItem",
+      name: itemText,
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 9. Paragraphs and text nodes
+  if (kind === "text") {
+    const txt = ariaLabel || extractNodePlainText(node, 400);
+    // When a parent link box owns this exact link, ignore duplicate child text node on AT if empty,
+    // or keep StaticText with text when inside non-link container.
+    return {
+      roleKey: tag === "p" ? "paragraph" : "staticText",
+      name: txt,
+      description: "",
+      ignored: parentHref.length > 0 && href === parentHref,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  if (tag === "p") {
+    return {
+      roleKey: "paragraph",
+      name: ariaLabel || extractNodePlainText(node, 400),
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  // 10. Semantic landmarks and explicitly labelled containers
+  const landmarkNames = {
+    nav: "Navigation",
+    main: "Main content",
+    header: "Banner",
+    footer: "Footer",
+    aside: "Complementary",
+    article: "Article",
+    figure: "Figure",
+  };
+  if (landmarkNames[tag] || ariaLabel) {
+    return {
+      roleKey: tag === "aside" ? "complementary" : "grouping",
+      name: ariaLabel || landmarkNames[tag] || "",
+      description: "",
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
+  }
+
+  return fallback;
+}
+
+/**
+ * Computes screen-reader name, description, and alert status for the address-bar verification badge.
+ */
+export function formatBadgeAccessibleInfo(badgeState, tab) {
+  const b = badgeState || { visible: false, verified: false, stale: false, label: "" };
+  if (!b.visible) {
+    return { name: "", description: "", isAlert: false };
+  }
+  if (b.stale) {
+    return {
+      name: "Older cached version",
+      description: "Showing a previously verified version while the newer record loads. Activate to open the Verified Site Inspector.",
+      isAlert: true,
+    };
+  }
+  if (tab && tab.loading) {
+    return {
+      name: "Verifying page",
+      description: "Checking the LNS record and SHA-256 commitment.",
+      isAlert: false,
+    };
+  }
+  if (b.verified) {
+    const onChain = Boolean(tab && tab.onChainVerified && tab.mode === "onchain-page");
+    return {
+      name: onChain ? "Verified on chain" : "Verified",
+      description: onChain
+        ? "On-chain LNS page verified. Activate to open the Verified Site Inspector."
+        : "Page verified against LNS record SHA-256 commitment. Activate to open the Verified Site Inspector.",
+      isAlert: false,
+    };
+  }
+  return {
+    name: "Unverified",
+    description: "Warning: no verified SHA-256 commitment loaded. Activate to open the Verified Site Inspector.",
+    isAlert: true,
+  };
+}
+
+/**
+ * Computes the target vertical scroll offset for keyboard scrolling (arrows, Page Up/Down, Home/End).
+ */
+export function computeScrollTargetY(currentY, contentHeight, viewportHeight, action) {
+  const cur = isFinite(Number(currentY)) ? Number(currentY) : 0;
+  const contentH = Math.max(0, Number(contentHeight) || 0);
+  const viewH = Math.max(0, Number(viewportHeight) || 0);
+  const maxY = Math.max(0, contentH - viewH);
+  const lineStep = 48;
+  const pageStep = Math.max(60, Math.round(viewH * 0.85));
+
+  let target = cur;
+  if (action === "lineUp") target = cur - lineStep;
+  else if (action === "lineDown") target = cur + lineStep;
+  else if (action === "pageUp") target = cur - pageStep;
+  else if (action === "pageDown") target = cur + pageStep;
+  else if (action === "home") target = 0;
+  else if (action === "end") target = maxY;
+
+  return Math.max(0, Math.min(maxY, Math.round(target)));
+}
+
+/**
+ * Computes the minimal vertical scroll offset to bring a focused item (plus focus ring margin)
+ * into view inside a Flickable viewport.
+ */
+export function computeEnsureVisibleY(currentY, itemTop, itemHeight, contentHeight, viewportHeight, margin) {
+  const cur = Math.max(0, Number(currentY) || 0);
+  const top = Number(itemTop) || 0;
+  const h = Math.max(0, Number(itemHeight) || 0);
+  const contentH = Math.max(0, Number(contentHeight) || 0);
+  const viewH = Math.max(0, Number(viewportHeight) || 0);
+  const pad = Math.max(0, Number(margin !== undefined ? margin : 24) || 0);
+  const maxY = Math.max(0, contentH - viewH);
+  if (maxY <= 0 || viewH <= 0) return 0;
+
+  let target = cur;
+  if (top - pad < cur) {
+    target = top - pad;
+  } else if (top + h + pad > cur + viewH) {
+    target = top + h + pad - viewH;
+  }
+  return Math.max(0, Math.min(maxY, Math.round(target)));
+}
+
+/**
+ * Computes the minimal horizontal scroll offset to keep a focused tab or download pill visible.
+ */
+export function computeEnsureVisibleX(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin) {
+  return computeEnsureVisibleY(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin);
 }

@@ -140,6 +140,9 @@ Item {
     readonly property color alarm: Theme.palette.error
     readonly property color good: Theme.palette.success
     readonly property string colorSchemeName: Theme.isDark ? "dark" : "light"
+    readonly property color focusRing: Logic.focusRingColor(Theme.isDark)
+    readonly property color focusRingHalo: Logic.focusRingInnerColor(Theme.isDark)
+    readonly property bool hasModalDialog: addFavoriteOpen || renameFavoriteTarget !== null
     function px(size) { return Math.round(size * (Theme.typography.scale || 1)) }
     readonly property string sans: "Avenir Next"
     readonly property string mono: "Menlo"
@@ -149,6 +152,7 @@ Item {
     readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError)
     readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && activeTab.siteInfo !== null && !activeTab.siteInfo.hasSite && activeTab.staticDoc === null
     readonly property var activeBadge: Logic.formatBadgeState(activeTab, badgeExpanded)
+    readonly property var activeBadgeA11y: Logic.formatBadgeAccessibleInfo(activeBadge, activeTab)
     readonly property bool activeTabVerified: activeBadge.verified
     readonly property string activeTabMode: activeTab ? String(activeTab.mode || "") : ""
     readonly property var historyGroups: Logic.groupHistoryByDay(Logic.filterHistoryEntries(browsingHistory, historySearchQuery), Date.now())
@@ -650,11 +654,90 @@ Item {
         tileMenuTarget = null
     }
 
+    function focusActiveViewport() {
+        if (staticPageView && staticPageView.visible) {
+            staticPageView.focusViewport()
+        } else if (favoritesScroll && favoritesScroll.visible) {
+            favoritesScroll.forceActiveFocus()
+        } else if (historyScroll && historyScroll.visible) {
+            historyScroll.forceActiveFocus()
+        } else if (viewportFrame) {
+            viewportFrame.forceActiveFocus()
+        }
+    }
+
+    function leaveAddressBar() {
+        urlInput = (activeTab && activeTab.kind !== "internal") ? activeTab.url : ""
+        focusActiveViewport()
+    }
+
+    function ensureHorizontalVisible(flick, targetItem) {
+        if (!flick || !targetItem) return
+        var pt = targetItem.mapToItem(flick.contentItem, 0, 0)
+        var nextX = Logic.computeEnsureVisibleX(
+            flick.contentX,
+            pt.x,
+            targetItem.width,
+            flick.contentWidth,
+            flick.width,
+            12
+        )
+        if (Math.abs(nextX - flick.contentX) >= 1) flick.contentX = nextX
+    }
+
+    function ensureVerticalVisible(flick, contentRoot, targetItem) {
+        if (!flick || !contentRoot || !targetItem) return
+        var pt = targetItem.mapToItem(contentRoot, 0, 0)
+        var nextY = Logic.computeEnsureVisibleY(
+            flick.contentY,
+            pt.y,
+            targetItem.height,
+            flick.contentHeight,
+            flick.height,
+            24
+        )
+        if (Math.abs(nextY - flick.contentY) >= 1) flick.contentY = nextY
+    }
+
+    function scrollFlickableByAction(flick, action) {
+        if (!flick) return
+        flick.contentY = Logic.computeScrollTargetY(
+            flick.contentY,
+            flick.contentHeight,
+            flick.height,
+            action
+        )
+    }
+
+    function openBrowserMenu(focusFirst) {
+        navDropdownMode = ""
+        tileMenuTarget = null
+        menuOpen = !menuOpen
+        if (menuOpen && focusFirst) {
+            Qt.callLater(function() { if (menuHistItem) menuHistItem.forceActiveFocus() })
+        }
+    }
+
+    function openTileContextMenu(favModel, favIdx, anchorX, anchorY, focusFirst) {
+        menuOpen = false
+        navDropdownMode = ""
+        tileMenuTarget = {
+            url: favModel.url,
+            title: favModel.title || favModel.url,
+            index: favIdx,
+            x: anchorX,
+            y: anchorY
+        }
+        if (focusFirst) {
+            Qt.callLater(function() { if (tileMenuNewTabItem) tileMenuNewTabItem.forceActiveFocus() })
+        }
+    }
+
     function avatarUrlFor(nameOrUrl) {
         return Logic.getAvatarUrlForName(root.avatarMap, nameOrUrl)
     }
 
-    function openNavDropdown(mode) {
+    function openNavDropdown(mode, focusFirst) {
         menuOpen = false
         tileMenuTarget = null
         if (navDropdownMode === mode) {
@@ -666,6 +749,14 @@ Item {
             : Logic.getTabForwardList(activeTab, Logic.MAX_NAV_DROPDOWN_ITEMS)
         if (items.length > 0) {
             navDropdownMode = mode
+            if (focusFirst) {
+                Qt.callLater(function() {
+                    if (navDropRepeater && navDropRepeater.count > 0) {
+                        var first = navDropRepeater.itemAt(0)
+                        if (first) first.forceActiveFocus()
+                    }
+                })
+            }
         }
     }
 
@@ -4057,17 +4148,46 @@ Item {
     Shortcut {
         sequences: ["Escape"]
         onActivated: {
-            if (root.addFavoriteOpen) root.addFavoriteOpen = false
-            else if (root.renameFavoriteTarget !== null) root.renameFavoriteTarget = null
-            else if (root.menuOpen || root.navDropdownMode !== "" || root.tileMenuTarget !== null) root.closeAllPopups()
-            else if (root.historyClearConfirm) root.historyClearConfirm = false
-            else if (root.findOpen) root.findOpen = false
-            else if (root.pendingDownload !== null) root.pendingDownload = null
-            else if (root.pendingExternalUrl !== "") root.pendingExternalUrl = ""
-            else if (root.downloadsDrawerOpen) root.downloadsDrawerOpen = false
-            else if (root.settingsOpen) root.settingsOpen = false
-            else if (root.publishOpen) root.publishOpen = false
-            else if (root.verifiedDrawerOpen) root.verifiedDrawerOpen = false
+            if (root.addFavoriteOpen) {
+                root.addFavoriteOpen = false
+                root.focusActiveViewport()
+            } else if (root.renameFavoriteTarget !== null) {
+                root.renameFavoriteTarget = null
+                root.focusActiveViewport()
+            } else if (root.menuOpen) {
+                root.closeAllPopups()
+                if (menuBtn) menuBtn.forceActiveFocus()
+            } else if (root.navDropdownMode !== "") {
+                var wasMode = root.navDropdownMode
+                root.closeAllPopups()
+                if (wasMode === "forward" && fwdBtn) fwdBtn.forceActiveFocus()
+                else if (backBtn) backBtn.forceActiveFocus()
+            } else if (root.tileMenuTarget !== null) {
+                root.closeAllPopups()
+                root.focusActiveViewport()
+            } else if (root.historyClearConfirm) {
+                root.historyClearConfirm = false
+            } else if (root.findOpen) {
+                root.findOpen = false
+                root.focusActiveViewport()
+            } else if (root.pendingDownload !== null) {
+                root.pendingDownload = null
+            } else if (root.pendingExternalUrl !== "") {
+                root.pendingExternalUrl = ""
+            } else if (root.downloadsDrawerOpen) {
+                root.downloadsDrawerOpen = false
+            } else if (root.settingsOpen) {
+                root.settingsOpen = false
+            } else if (root.publishOpen) {
+                root.publishOpen = false
+            } else if (root.verifiedDrawerOpen) {
+                root.verifiedDrawerOpen = false
+                if (verBadge && verBadge.visible) verBadge.forceActiveFocus()
+            } else if (root.filesDrawerOpen) {
+                root.filesDrawerOpen = false
+            } else if (urlEdit && urlEdit.activeFocus) {
+                root.leaveAddressBar()
+            }
         }
     }
 
@@ -4079,6 +4199,7 @@ Item {
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
+            enabled: !root.hasModalDialog
 
             // 1. Tab Strip
             Rectangle {
@@ -4086,6 +4207,8 @@ Item {
                 Layout.fillWidth: true
                 height: px(36)
                 color: root.card
+                Accessible.role: Accessible.PageTabList
+                Accessible.name: "Browser tabs"
 
                 RowLayout {
                     anchors.fill: parent
@@ -4094,6 +4217,7 @@ Item {
                     spacing: px(4)
 
                     Flickable {
+                        id: tabStripFlick
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         contentWidth: tabRow.implicitWidth
@@ -4108,16 +4232,30 @@ Item {
                             Repeater {
                                 model: root.tabs
                                 delegate: Rectangle {
+                                    id: tabDelegate
                                     required property var modelData
                                     required property int index
                                     readonly property bool isCurrent: index === root.activeTabIndex
                                     readonly property bool hasSiteIcon: !!(modelData && modelData.url && modelData.kind !== "internal")
                                     readonly property string tabAvatarUrl: hasSiteIcon ? root.avatarUrlFor(modelData.host || modelData.url) : ""
+                                    readonly property string tabLabel: Logic.formatTabTitle(modelData)
                                     width: Math.max(px(120), Math.min(px(220), tabTitleTxt.implicitWidth + (hasSiteIcon ? px(62) : px(44))))
                                     height: px(28)
                                     radius: px(7)
                                     color: isCurrent ? root.slate : root.raised
                                     border.color: isCurrent ? root.brass : root.line
+                                    activeFocusOnTab: true
+                                    onActiveFocusChanged: if (activeFocus) root.ensureHorizontalVisible(tabStripFlick, tabDelegate)
+                                    Keys.onReturnPressed: function(event) { root.selectTab(index); event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { root.selectTab(index); event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { root.selectTab(index); event.accepted = true }
+                                    Accessible.role: Accessible.PageTab
+                                    Accessible.name: tabLabel
+                                    Accessible.description: isCurrent ? "Current tab" : "Switch to tab"
+                                    Accessible.selected: isCurrent
+                                    Accessible.focusable: true
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: root.selectTab(index)
 
                                     RowLayout {
                                         anchors.fill: parent
@@ -4133,6 +4271,7 @@ Item {
                                             color: tabAvatarImg.visible ? root.card : Logic.siteColorForName(modelData.host || modelData.url)
                                             clip: true
                                             Layout.alignment: Qt.AlignVCenter
+                                            Accessible.ignored: true
 
                                             Image {
                                                 id: tabAvatarImg
@@ -4143,6 +4282,7 @@ Item {
                                                 asynchronous: true
                                                 sourceSize.width: 64
                                                 sourceSize.height: 64
+                                                Accessible.ignored: true
                                             }
 
                                             Text {
@@ -4153,6 +4293,7 @@ Item {
                                                 color: "#ffffff"
                                                 font.pixelSize: px(10)
                                                 font.bold: true
+                                                Accessible.ignored: true
                                             }
                                         }
 
@@ -4160,21 +4301,43 @@ Item {
                                             id: tabTitleTxt
                                             Layout.fillWidth: true
                                             textFormat: Text.PlainText
-                                            text: (modelData.loading ? "◌ " : "") + Logic.formatTabTitle(modelData)
+                                            text: (modelData.loading ? "◌ " : "") + tabDelegate.tabLabel
                                             color: root.ink
                                             font.pixelSize: px(12)
                                             font.bold: isCurrent
                                             elide: Text.ElideRight
+                                            Accessible.ignored: true
                                         }
 
                                         Rectangle {
+                                            id: closeTabBtn
                                             width: px(18); height: px(18); radius: px(4)
                                             color: "transparent"
-                                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                            activeFocusOnTab: true
+                                            onActiveFocusChanged: if (activeFocus) root.ensureHorizontalVisible(tabStripFlick, tabDelegate)
+                                            Keys.onReturnPressed: function(event) { root.closeTabAt(index); event.accepted = true }
+                                            Keys.onEnterPressed: function(event) { root.closeTabAt(index); event.accepted = true }
+                                            Keys.onSpacePressed: function(event) { root.closeTabAt(index); event.accepted = true }
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "Close tab " + tabDelegate.tabLabel
+                                            Accessible.focusable: true
+                                            Accessible.focused: activeFocus
+                                            Accessible.onPressAction: root.closeTabAt(index)
+                                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                                             MouseArea {
                                                 anchors.fill: parent
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: function(mouse) { mouse.accepted = true; root.closeTabAt(index) }
+                                            }
+                                            Rectangle {
+                                                visible: closeTabBtn.activeFocus
+                                                anchors.fill: parent
+                                                radius: closeTabBtn.radius
+                                                color: "transparent"
+                                                border.width: 2
+                                                border.color: root.focusRing
+                                                z: 20
+                                                Accessible.ignored: true
                                             }
                                         }
                                     }
@@ -4185,22 +4348,55 @@ Item {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: root.selectTab(index)
                                     }
+
+                                    Rectangle {
+                                        visible: tabDelegate.activeFocus
+                                        anchors.fill: parent
+                                        radius: tabDelegate.radius
+                                        color: "transparent"
+                                        border.width: 2
+                                        border.color: root.focusRing
+                                        z: 20
+                                        Accessible.ignored: true
+                                    }
                                 }
                             }
                         }
                     }
 
                     Rectangle {
+                        id: newTabBtn
                         width: px(28); height: px(28); radius: px(6)
                         color: root.raised; border.color: root.line
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "+"; color: root.ink; font.pixelSize: px(15); font.bold: true }
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: function(event) { root.openNewTab("", true); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.openNewTab("", true); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.openNewTab("", true); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "New tab"
+                        Accessible.description: "Open a new tab (Ctrl+T)"
+                        Accessible.focusable: true
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.openNewTab("", true)
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "+"; color: root.ink; font.pixelSize: px(15); font.bold: true; Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openNewTab("", true) }
+                        Rectangle {
+                            visible: newTabBtn.activeFocus
+                            anchors.fill: parent
+                            radius: newTabBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
+                        }
                     }
                 }
 
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     height: 1; color: root.line
+                    Accessible.ignored: true
                 }
             }
 
@@ -4210,6 +4406,8 @@ Item {
                 Layout.fillWidth: true
                 height: px(46)
                 color: root.slate
+                Accessible.role: Accessible.ToolBar
+                Accessible.name: "Navigation toolbar"
 
                 RowLayout {
                     anchors.fill: parent
@@ -4217,18 +4415,30 @@ Item {
                     anchors.rightMargin: px(10)
                     spacing: px(6)
 
-                    // Back (click goes back; press-and-hold or right-click opens Back list)
+                    // Back (click goes back; press-and-hold, right-click, or Down arrow opens Back list)
                     Rectangle {
                         id: backBtn
+                        readonly property bool canBack: Logic.canTabGoBack(root.activeTab)
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.navDropdownMode === "back" ? root.card : root.raised
                         border.color: root.navDropdownMode === "back" ? root.brass : root.line
-                        opacity: Logic.canTabGoBack(root.activeTab) ? 1.0 : 0.4
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "←"; color: root.ink; font.pixelSize: px(14) }
+                        opacity: canBack ? 1.0 : 0.4
+                        activeFocusOnTab: canBack
+                        Keys.onReturnPressed: function(event) { if (canBack) { root.navDropdownMode = ""; root.goBack(); event.accepted = true } }
+                        Keys.onEnterPressed: function(event) { if (canBack) { root.navDropdownMode = ""; root.goBack(); event.accepted = true } }
+                        Keys.onSpacePressed: function(event) { if (canBack) { root.navDropdownMode = ""; root.goBack(); event.accepted = true } }
+                        Keys.onDownPressed: function(event) { if (canBack) { root.openNavDropdown("back", true); event.accepted = true } }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Back"
+                        Accessible.description: canBack ? "Go back (Ctrl+[). Press Down arrow for back history." : "Back unavailable"
+                        Accessible.focusable: canBack
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: if (canBack) { root.navDropdownMode = ""; root.goBack() }
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "←"; color: root.ink; font.pixelSize: px(14); Accessible.ignored: true }
                         MouseArea {
                             anchors.fill: parent
-                            enabled: Logic.canTabGoBack(root.activeTab)
+                            enabled: backBtn.canBack
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                             pressAndHoldInterval: 350
                             cursorShape: Qt.PointingHandCursor
@@ -4236,13 +4446,13 @@ Item {
                             onPressed: function(mouse) {
                                 heldOpen = false
                                 if (mouse.button === Qt.RightButton) {
-                                    root.openNavDropdown("back")
+                                    root.openNavDropdown("back", false)
                                 }
                             }
                             onPressAndHold: function(mouse) {
                                 if (mouse.button === Qt.LeftButton) {
                                     heldOpen = true
-                                    root.openNavDropdown("back")
+                                    root.openNavDropdown("back", false)
                                 }
                             }
                             onClicked: function(mouse) {
@@ -4252,20 +4462,42 @@ Item {
                                 }
                             }
                         }
+                        Rectangle {
+                            visible: backBtn.activeFocus
+                            anchors.fill: parent
+                            radius: backBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
+                        }
                     }
 
-                    // Forward (click goes forward; press-and-hold or right-click opens Forward list)
+                    // Forward (click goes forward; press-and-hold, right-click, or Down arrow opens Forward list)
                     Rectangle {
                         id: fwdBtn
+                        readonly property bool canFwd: Logic.canTabGoForward(root.activeTab)
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.navDropdownMode === "forward" ? root.card : root.raised
                         border.color: root.navDropdownMode === "forward" ? root.brass : root.line
-                        opacity: Logic.canTabGoForward(root.activeTab) ? 1.0 : 0.4
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "→"; color: root.ink; font.pixelSize: px(14) }
+                        opacity: canFwd ? 1.0 : 0.4
+                        activeFocusOnTab: canFwd
+                        Keys.onReturnPressed: function(event) { if (canFwd) { root.navDropdownMode = ""; root.goForward(); event.accepted = true } }
+                        Keys.onEnterPressed: function(event) { if (canFwd) { root.navDropdownMode = ""; root.goForward(); event.accepted = true } }
+                        Keys.onSpacePressed: function(event) { if (canFwd) { root.navDropdownMode = ""; root.goForward(); event.accepted = true } }
+                        Keys.onDownPressed: function(event) { if (canFwd) { root.openNavDropdown("forward", true); event.accepted = true } }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Forward"
+                        Accessible.description: canFwd ? "Go forward (Ctrl+]). Press Down arrow for forward history." : "Forward unavailable"
+                        Accessible.focusable: canFwd
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: if (canFwd) { root.navDropdownMode = ""; root.goForward() }
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "→"; color: root.ink; font.pixelSize: px(14); Accessible.ignored: true }
                         MouseArea {
                             anchors.fill: parent
-                            enabled: Logic.canTabGoForward(root.activeTab)
+                            enabled: fwdBtn.canFwd
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                             pressAndHoldInterval: 350
                             cursorShape: Qt.PointingHandCursor
@@ -4273,13 +4505,13 @@ Item {
                             onPressed: function(mouse) {
                                 heldOpen = false
                                 if (mouse.button === Qt.RightButton) {
-                                    root.openNavDropdown("forward")
+                                    root.openNavDropdown("forward", false)
                                 }
                             }
                             onPressAndHold: function(mouse) {
                                 if (mouse.button === Qt.LeftButton) {
                                     heldOpen = true
-                                    root.openNavDropdown("forward")
+                                    root.openNavDropdown("forward", false)
                                 }
                             }
                             onClicked: function(mouse) {
@@ -4289,35 +4521,88 @@ Item {
                                 }
                             }
                         }
+                        Rectangle {
+                            visible: fwdBtn.activeFocus
+                            anchors.fill: parent
+                            radius: fwdBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
+                        }
                     }
 
                     // Reload / Stop
                     Rectangle {
+                        id: reloadBtn
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.raised; border.color: root.line
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.loading) ? "✕" : "↻"; color: root.ink; font.pixelSize: px(14) }
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.reloadOrStop(); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.reloadOrStop(); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.reloadOrStop(); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: (root.activeTab && root.activeTab.loading) ? "Stop loading" : "Reload"
+                        Accessible.description: "Reload or stop current page (Ctrl+R)"
+                        Accessible.focusable: true
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: { root.closeAllPopups(); root.reloadOrStop() }
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.loading) ? "✕" : "↻"; color: root.ink; font.pixelSize: px(14); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeAllPopups(); root.reloadOrStop() } }
+                        Rectangle {
+                            visible: reloadBtn.activeFocus
+                            anchors.fill: parent
+                            radius: reloadBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
+                        }
                     }
 
                     // Home (Favorites)
                     Rectangle {
+                        id: homeBtn
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.activeTabIsNewTab ? root.card : root.raised
                         border.color: root.activeTabIsNewTab ? root.brass : root.line
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "⌂"; color: root.activeTabIsNewTab ? root.brass : root.ink; font.pixelSize: px(15) }
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: function(event) { root.goHome(); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.goHome(); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.goHome(); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Home"
+                        Accessible.description: "Show Favorites start page"
+                        Accessible.focusable: true
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.goHome()
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "⌂"; color: root.activeTabIsNewTab ? root.brass : root.ink; font.pixelSize: px(15); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.goHome() }
+                        Rectangle {
+                            visible: homeBtn.activeFocus
+                            anchors.fill: parent
+                            radius: homeBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
+                        }
                     }
 
-                    // Address Bar with Verified ✓ Badge + Favorite ☆ Star (Enter navigates)
+                    // Address Bar with Verified ✓ Badge + Favorite ☆ Star (Enter navigates, Escape leaves)
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.preferredHeight: px(34)
                         height: px(34)
                         radius: px(8)
                         color: root.card
-                        border.color: urlEdit.activeFocus ? root.brass : root.line
+                        border.width: urlEdit.activeFocus ? 2 : 1
+                        border.color: urlEdit.activeFocus ? root.focusRing : root.line
 
                         RowLayout {
                             anchors.fill: parent
@@ -4329,14 +4614,25 @@ Item {
                             Rectangle {
                                 id: verBadge
                                 visible: root.activeBadge.visible
-                                readonly property bool big: root.badgeExpanded && root.activeBadge.verified
+                                readonly property bool big: (root.badgeExpanded || activeFocus) && root.activeBadge.verified
                                 implicitWidth: (root.activeBadge.verified && !big) ? px(20) : verTxt.implicitWidth + px(14)
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
                                 Behavior on implicitWidth { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                                 color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.raised)
-                                border.color: root.verifiedDrawerOpen ? root.brass : "transparent"
+                                border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : (root.verifiedDrawerOpen ? root.brass : "transparent")
+                                activeFocusOnTab: visible
+                                Keys.onReturnPressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.verifiedDrawerOpen = !root.verifiedDrawerOpen; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: root.activeBadgeA11y.name
+                                Accessible.description: root.activeBadgeA11y.description
+                                Accessible.focusable: visible
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.verifiedDrawerOpen = !root.verifiedDrawerOpen
 
                                 Text {
                                     id: verTxt
@@ -4347,6 +4643,7 @@ Item {
                                     font.family: root.mono
                                     font.pixelSize: px(11)
                                     font.bold: true
+                                    Accessible.ignored: true
                                 }
                                 MouseArea {
                                     anchors.fill: parent
@@ -4366,9 +4663,20 @@ Item {
                                 font.family: root.mono
                                 font.pixelSize: px(13)
                                 selectByMouse: true
+                                activeFocusOnTab: true
                                 text: root.urlInput
                                 onTextEdited: root.urlInput = text
                                 onAccepted: root.navigateInActiveTab(text, true)
+                                Keys.onEscapePressed: function(event) {
+                                    root.leaveAddressBar()
+                                    event.accepted = true
+                                }
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "Address bar"
+                                Accessible.description: "Enter an LNS address (such as lns://nameswallet) or CID and press Enter. Press Escape to leave."
+                                Accessible.editable: true
+                                Accessible.focusable: true
+                                Accessible.focused: activeFocus
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -4378,27 +4686,52 @@ Item {
                                     color: root.dim
                                     font.family: root.mono
                                     font.pixelSize: px(12)
+                                    Accessible.ignored: true
                                 }
                             }
 
                             // Favorite Star inside address bar at right
                             Rectangle {
+                                id: favStarBtn
                                 visible: root.activeTabHasSite
                                 Layout.preferredWidth: px(26); Layout.preferredHeight: px(26)
                                 width: px(26); height: px(26); radius: px(6)
                                 color: "transparent"
                                 readonly property bool starred: root.activeTab ? Logic.isBookmarked(root.bookmarks, root.activeTab.url) : false
+                                activeFocusOnTab: visible
+                                Keys.onReturnPressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.toggleCurrentBookmark(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.checkable: true
+                                Accessible.checked: starred
+                                Accessible.name: starred ? "Remove from Favorites" : "Add to Favorites"
+                                Accessible.focusable: visible
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.toggleCurrentBookmark()
+                                Accessible.onToggleAction: root.toggleCurrentBookmark()
                                 Text {
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
                                     text: parent.starred ? "★" : "☆"
                                     color: parent.starred ? root.brass : root.dim
                                     font.pixelSize: px(15)
+                                    Accessible.ignored: true
                                 }
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: root.toggleCurrentBookmark()
+                                }
+                                Rectangle {
+                                    visible: favStarBtn.activeFocus
+                                    anchors.fill: parent
+                                    radius: favStarBtn.radius
+                                    color: "transparent"
+                                    border.width: 2
+                                    border.color: root.focusRing
+                                    z: 20
+                                    Accessible.ignored: true
                                 }
                             }
                         }
@@ -4411,6 +4744,17 @@ Item {
                         width: px(32); height: px(32); radius: px(7)
                         color: root.menuOpen ? root.brass : root.raised
                         border.color: root.menuOpen ? root.brass : root.line
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: function(event) { root.openBrowserMenu(true); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.openBrowserMenu(true); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.openBrowserMenu(true); event.accepted = true }
+                        Keys.onDownPressed: function(event) { if (!root.menuOpen) root.openBrowserMenu(true); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Browser menu"
+                        Accessible.description: "Open menu for History, Favorites, Downloads, Find, Publish, and Settings"
+                        Accessible.focusable: true
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.openBrowserMenu(true)
                         Text {
                             anchors.centerIn: parent
                             textFormat: Text.PlainText
@@ -4418,15 +4762,22 @@ Item {
                             color: root.menuOpen ? root.slate : root.ink
                             font.pixelSize: px(16)
                             font.bold: true
+                            Accessible.ignored: true
                         }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                root.navDropdownMode = ""
-                                root.tileMenuTarget = null
-                                root.menuOpen = !root.menuOpen
-                            }
+                            onClicked: root.openBrowserMenu(false)
+                        }
+                        Rectangle {
+                            visible: menuBtn.activeFocus
+                            anchors.fill: parent
+                            radius: menuBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
                         }
                     }
                 }
@@ -4437,6 +4788,9 @@ Item {
                 Layout.fillWidth: true
                 height: 2
                 color: root.line
+                Accessible.role: Accessible.ProgressBar
+                Accessible.name: "Page loading progress"
+                Accessible.ignored: !(root.activeTab && root.activeTab.loading)
                 Rectangle {
                     height: parent.height
                     width: (root.activeTab && root.activeTab.loading)
@@ -4444,6 +4798,7 @@ Item {
                         : 0
                     color: root.brass
                     Behavior on width { NumberAnimation { duration: 120 } }
+                    Accessible.ignored: true
                 }
             }
 
@@ -4453,28 +4808,55 @@ Item {
                 Layout.fillWidth: true
                 height: px(36)
                 color: root.card; border.color: root.line
+                Accessible.role: Accessible.ToolBar
+                Accessible.name: "Find in page"
 
                 RowLayout {
                     anchors.fill: parent; anchors.leftMargin: px(12); anchors.rightMargin: px(12); spacing: px(8)
-                    Text { textFormat: Text.PlainText; text: "Find:"; color: root.dim; font.pixelSize: px(11) }
+                    Text { textFormat: Text.PlainText; text: "Find:"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                     Rectangle {
                         Layout.preferredWidth: px(240); height: px(24); radius: px(6)
-                        color: root.slate; border.color: root.line
+                        color: root.slate
+                        border.width: findInput.activeFocus ? 2 : 1
+                        border.color: findInput.activeFocus ? root.focusRing : root.line
                         TextInput {
                             id: findInput
                             anchors.fill: parent; anchors.margins: px(4)
                             color: root.ink; font.pixelSize: px(11); selectByMouse: true
+                            activeFocusOnTab: root.findOpen
                             text: root.findQuery
                             onTextEdited: { root.findQuery = text; root.runFind() }
                             onAccepted: root.runFind()
+                            Keys.onEscapePressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
+                            Accessible.role: Accessible.EditableText
+                            Accessible.searchEdit: true
+                            Accessible.name: "Find in page"
+                            Accessible.editable: true
+                            Accessible.focusable: root.findOpen
+                            Accessible.focused: activeFocus
                         }
                     }
-                    Text { textFormat: Text.PlainText; text: root.findStatus; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                    Text {
+                        textFormat: Text.PlainText; text: root.findStatus; color: root.dim; font.family: root.mono; font.pixelSize: px(11)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: root.findStatus
+                    }
                     Item { Layout.fillWidth: true }
                     Rectangle {
+                        id: closeFindBtn
                         width: px(22); height: px(22); radius: px(4); color: root.raised
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                        activeFocusOnTab: root.findOpen
+                        Keys.onReturnPressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.findOpen = false; root.focusActiveViewport(); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Close find bar"
+                        Accessible.focusable: root.findOpen
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: { root.findOpen = false; root.focusActiveViewport() }
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.findOpen = false }
+                        Rectangle { visible: closeFindBtn.activeFocus; anchors.fill: parent; radius: closeFindBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                 }
             }
@@ -4485,6 +4867,8 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: extRow.implicitHeight + px(14)
                 color: root.card; border.color: root.brass
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: "External web link: " + root.pendingExternalUrl
 
                 RowLayout {
                     id: extRow
@@ -4494,10 +4878,22 @@ Item {
                         textFormat: Text.PlainText
                         text: "External web link: " + root.pendingExternalUrl
                         color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Rectangle {
+                        id: openExtBtn
                         implicitWidth: openExtTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
-                        Text { id: openExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Open in Browser"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        Keys.onReturnPressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = ""; event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Open external link in browser"
+                        Accessible.focusable: root.pendingExternalUrl.length > 0
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: { root.openExternalUrl(root.pendingExternalUrl); root.pendingExternalUrl = "" }
+                        Text { id: openExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Open in Browser"; color: root.slate; font.bold: true; font.pixelSize: px(11); Accessible.ignored: true }
                         MouseArea {
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                             onClicked: {
@@ -4505,16 +4901,39 @@ Item {
                                 root.pendingExternalUrl = ""
                             }
                         }
+                        Rectangle { visible: openExtBtn.activeFocus; anchors.fill: parent; radius: openExtBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                     Rectangle {
+                        id: copyExtBtn
                         implicitWidth: copyExtTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
-                        Text { id: copyExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Link"; color: root.ink; font.pixelSize: px(11) }
+                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        Keys.onReturnPressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.copyText(root.pendingExternalUrl); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Copy external link"
+                        Accessible.focusable: root.pendingExternalUrl.length > 0
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.copyText(root.pendingExternalUrl)
+                        Text { id: copyExtTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Link"; color: root.ink; font.pixelSize: px(11); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.copyText(root.pendingExternalUrl) }
+                        Rectangle { visible: copyExtBtn.activeFocus; anchors.fill: parent; radius: copyExtBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                     Rectangle {
+                        id: dismissExtBtn
                         width: px(24); height: px(24); radius: px(5); color: root.raised
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11) }
+                        activeFocusOnTab: root.pendingExternalUrl.length > 0
+                        Keys.onReturnPressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.pendingExternalUrl = ""; event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Dismiss external link bar"
+                        Accessible.focusable: root.pendingExternalUrl.length > 0
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.pendingExternalUrl = ""
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pendingExternalUrl = "" }
+                        Rectangle { visible: dismissExtBtn.activeFocus; anchors.fill: parent; radius: dismissExtBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                 }
             }
@@ -4525,11 +4944,14 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: dlConfirmRow.implicitHeight + px(14)
                 color: root.card; border.color: root.brass
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: dlConfirmTxt.text
 
                 RowLayout {
                     id: dlConfirmRow
                     anchors.fill: parent; anchors.margins: px(7); spacing: px(8)
                     Text {
+                        id: dlConfirmTxt
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
@@ -4539,19 +4961,43 @@ Item {
                                 + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8))
                             : ""
                         color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Rectangle {
+                        id: confirmDlBtn
                         implicitWidth: confirmDlTxt.implicitWidth + px(14); height: px(26); radius: px(6); color: root.brass
-                        Text { id: confirmDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Confirm Save"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                        activeFocusOnTab: root.pendingDownload !== null
+                        Keys.onReturnPressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.confirmPendingDownload(); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Confirm Save"
+                        Accessible.focusable: root.pendingDownload !== null
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.confirmPendingDownload()
+                        Text { id: confirmDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Confirm Save"; color: root.slate; font.bold: true; font.pixelSize: px(11); Accessible.ignored: true }
                         MouseArea {
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                             onClicked: root.confirmPendingDownload()
                         }
+                        Rectangle { visible: confirmDlBtn.activeFocus; anchors.fill: parent; radius: confirmDlBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                     Rectangle {
+                        id: cancelDlBtn
                         implicitWidth: cancelDlTxt.implicitWidth + px(12); height: px(26); radius: px(6); color: root.raised; border.color: root.line
-                        Text { id: cancelDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(11) }
+                        activeFocusOnTab: root.pendingDownload !== null
+                        Keys.onReturnPressed: function(event) { root.pendingDownload = null; event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.pendingDownload = null; event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.pendingDownload = null; event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Cancel download"
+                        Accessible.focusable: root.pendingDownload !== null
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.pendingDownload = null
+                        Text { id: cancelDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(11); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pendingDownload = null }
+                        Rectangle { visible: cancelDlBtn.activeFocus; anchors.fill: parent; radius: cancelDlBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                 }
             }
@@ -4563,6 +5009,8 @@ Item {
                 implicitHeight: dlStripCol.implicitHeight + px(12)
                 color: root.card
                 border.color: root.downloadBanner && root.downloadBanner.failed ? root.alarm : (root.downloadBanner && root.downloadBanner.verified ? root.good : root.line)
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: root.downloadBanner ? ((root.downloadBanner.status || "") + " " + (root.downloadBanner.message || "")) : ""
 
                 ColumnLayout {
                     id: dlStripCol
@@ -4574,23 +5022,40 @@ Item {
                             text: root.downloadBanner ? root.downloadBanner.status : ""
                             color: root.downloadBanner && root.downloadBanner.failed ? root.alarm : (root.downloadBanner && root.downloadBanner.verified ? root.good : root.brass)
                             font.bold: true; font.pixelSize: px(11)
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         Text {
                             Layout.fillWidth: true
                             textFormat: Text.PlainText
                             text: root.downloadBanner ? root.downloadBanner.message : ""
                             color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         Rectangle {
+                            id: dismissDlBannerBtn
                             width: px(22); height: px(22); radius: px(4); color: root.raised
-                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                            activeFocusOnTab: root.downloadBanner !== null
+                            Keys.onReturnPressed: function(event) { root.downloadBanner = null; event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.downloadBanner = null; event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.downloadBanner = null; event.accepted = true }
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "Dismiss download status"
+                            Accessible.focusable: root.downloadBanner !== null
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.downloadBanner = null
+                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.downloadBanner = null }
+                            Rectangle { visible: dismissDlBannerBtn.activeFocus; anchors.fill: parent; radius: dismissDlBannerBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                     }
                     ProgressBar {
                         visible: !!root.downloadBanner && !!root.downloadBanner.active
                         Layout.fillWidth: true
                         indeterminate: true
+                        Accessible.role: Accessible.ProgressBar
+                        Accessible.name: "Download in progress"
                     }
                 }
             }
@@ -4603,6 +5068,8 @@ Item {
                 height: px(36)
                 color: root.card; border.color: root.line
                 clip: true
+                Accessible.role: Accessible.ToolBar
+                Accessible.name: "Verified downloads"
 
                 RowLayout {
                     anchors.fill: parent
@@ -4615,9 +5082,11 @@ Item {
                         text: "Verified Downloads:"
                         color: root.dim; font.bold: true; font.pixelSize: px(11)
                         Layout.alignment: Qt.AlignVCenter
+                        Accessible.ignored: true
                     }
 
                     Flickable {
+                        id: dlBarFlick
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         contentWidth: dlChromeRow.implicitWidth
@@ -4633,10 +5102,23 @@ Item {
                             Repeater {
                                 model: root.activeTabVerifiedDownloads
                                 delegate: Rectangle {
+                                    id: dlPillBtn
                                     required property var modelData
+                                    readonly property string pillLabel: "Save " + (modelData.displayLabel || Logic.sanitizeFilenameDisplay(modelData.filename || "file"))
                                     width: Math.min(px(260), dlItemTxt.implicitWidth + px(16))
                                     height: px(24); radius: px(6)
                                     color: root.raised; border.color: root.brass
+                                    activeFocusOnTab: true
+                                    onActiveFocusChanged: if (activeFocus) root.ensureHorizontalVisible(dlBarFlick, dlPillBtn)
+                                    Keys.onReturnPressed: function(event) { root.requestNativeDownload(modelData); event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { root.requestNativeDownload(modelData); event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { root.requestNativeDownload(modelData); event.accepted = true }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: pillLabel
+                                    Accessible.description: "Download SHA-256 verified file to Downloads folder"
+                                    Accessible.focusable: true
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: root.requestNativeDownload(modelData)
                                     Text {
                                         id: dlItemTxt
                                         anchors.verticalCenter: parent.verticalCenter
@@ -4646,13 +5128,15 @@ Item {
                                         anchors.rightMargin: px(8)
                                         textFormat: Text.PlainText
                                         elide: Text.ElideRight
-                                        text: "Save " + (modelData.displayLabel || Logic.sanitizeFilenameDisplay(modelData.filename || "file"))
+                                        text: dlPillBtn.pillLabel
                                         color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                                        Accessible.ignored: true
                                     }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: root.requestNativeDownload(modelData)
                                     }
+                                    Rectangle { visible: dlPillBtn.activeFocus; anchors.fill: parent; radius: dlPillBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
                             }
                         }
@@ -4671,11 +5155,14 @@ Item {
                 implicitHeight: staleVersionRow.implicitHeight + px(12)
                 color: root.card
                 border.color: root.brass
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: staleVersionTxt.text
 
                 RowLayout {
                     id: staleVersionRow
                     anchors.fill: parent; anchors.margins: px(6); spacing: px(8)
                     Text {
+                        id: staleVersionTxt
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
@@ -4684,12 +5171,25 @@ Item {
                             : ""
                         color: root.ink
                         font.pixelSize: px(11)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Rectangle {
+                        id: staleRetryBtn
                         visible: !!(root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.status !== "loading")
                         implicitWidth: staleRetryTxt.implicitWidth + px(14)
                         height: px(24); radius: px(6)
                         color: root.brass
+                        activeFocusOnTab: visible
+                        Keys.onReturnPressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.retryActiveBackgroundUpdate(); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Retry"
+                        Accessible.description: "Retry loading the latest version of this page"
+                        Accessible.focusable: visible
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.retryActiveBackgroundUpdate()
                         Text {
                             id: staleRetryTxt
                             anchors.centerIn: parent
@@ -4698,12 +5198,14 @@ Item {
                             color: root.slate
                             font.bold: true
                             font.pixelSize: px(11)
+                            Accessible.ignored: true
                         }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.retryActiveBackgroundUpdate()
                         }
+                        Rectangle { visible: staleRetryBtn.activeFocus; anchors.fill: parent; radius: staleRetryBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                 }
             }
@@ -4717,6 +5219,8 @@ Item {
                 implicitHeight: msgRow.implicitHeight + px(10)
                 color: root.card
                 border.color: root.problem.length > 0 ? root.alarm : root.good
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: root.problem.length > 0 ? ("Error: " + root.problem) : (noticeBanner.showNotice ? root.notice : "")
 
                 RowLayout {
                     id: msgRow
@@ -4727,11 +5231,24 @@ Item {
                         text: root.problem.length > 0 ? root.problem : (noticeBanner.showNotice ? root.notice : "")
                         color: root.problem.length > 0 ? root.alarm : root.good
                         font.pixelSize: px(11)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Rectangle {
+                        id: dismissNoticeBtn
                         width: px(22); height: px(22); radius: px(4); color: root.raised
-                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                        activeFocusOnTab: noticeBanner.visible
+                        Keys.onReturnPressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.problem = ""; root.notice = ""; event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Dismiss message"
+                        Accessible.focusable: noticeBanner.visible
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: { root.problem = ""; root.notice = "" }
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.problem = ""; root.notice = "" } }
+                        Rectangle { visible: dismissNoticeBtn.activeFocus; anchors.fill: parent; radius: dismissNoticeBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                     }
                 }
             }
@@ -4742,6 +5259,8 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: Math.min(px(280), dlPanelCol.implicitHeight + px(24))
                 color: root.card; border.color: root.line
+                Accessible.role: Accessible.Pane
+                Accessible.name: "Downloads"
 
                 Flickable {
                     anchors.fill: parent; anchors.margins: px(12)
@@ -4753,13 +5272,24 @@ Item {
 
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.bold: true; font.pixelSize: px(14); Layout.fillWidth: true }
-                            Text { textFormat: Text.PlainText; text: root.downloadsDir || "~/Downloads"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                            Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.bold: true; font.pixelSize: px(14); Layout.fillWidth: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
+                            Text { textFormat: Text.PlainText; text: root.downloadsDir || "~/Downloads"; color: root.dim; font.family: root.mono; font.pixelSize: px(11); Accessible.role: Accessible.StaticText; Accessible.name: text }
                             Rectangle {
+                                id: closeDlPanelBtn
                                 Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
                                 width: px(24); height: px(24); radius: px(5); color: root.raised
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11) }
+                                activeFocusOnTab: root.downloadsDrawerOpen
+                                Keys.onReturnPressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.downloadsDrawerOpen = false; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Close downloads panel"
+                                Accessible.focusable: root.downloadsDrawerOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.downloadsDrawerOpen = false
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.downloadsDrawerOpen = false }
+                                Rectangle { visible: closeDlPanelBtn.activeFocus; anchors.fill: parent; radius: closeDlPanelBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
 
@@ -4768,6 +5298,8 @@ Item {
                             textFormat: Text.PlainText
                             text: "No downloads yet. Verified downloads are saved to your Downloads folder after SHA-256 verification."
                             color: root.dim; font.pixelSize: px(12); wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
 
                         Repeater {
@@ -4776,11 +5308,13 @@ Item {
                                 required property var modelData
                                 Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                                 color: root.slate; border.color: root.line
+                                Accessible.role: Accessible.ListItem
+                                Accessible.name: (modelData.filename || "") + ", " + (modelData.status || "") + (modelData.timeLabel ? (", " + modelData.timeLabel) : "")
                                 RowLayout {
                                     anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10); spacing: px(8)
-                                    Text { textFormat: Text.PlainText; text: modelData.filename || ""; color: root.ink; font.family: root.mono; font.pixelSize: px(12); elide: Text.ElideMiddle; Layout.fillWidth: true }
-                                    Text { textFormat: Text.PlainText; text: modelData.status || ""; color: modelData.failed ? root.alarm : root.good; font.pixelSize: px(12); font.bold: true }
-                                    Text { textFormat: Text.PlainText; text: modelData.timeLabel || ""; color: root.dim; font.pixelSize: px(11) }
+                                    Text { textFormat: Text.PlainText; text: modelData.filename || ""; color: root.ink; font.family: root.mono; font.pixelSize: px(12); elide: Text.ElideMiddle; Layout.fillWidth: true; Accessible.ignored: true }
+                                    Text { textFormat: Text.PlainText; text: modelData.status || ""; color: modelData.failed ? root.alarm : root.good; font.pixelSize: px(12); font.bold: true; Accessible.ignored: true }
+                                    Text { textFormat: Text.PlainText; text: modelData.timeLabel || ""; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                                 }
                             }
                         }
@@ -4794,6 +5328,8 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: Math.min(px(420), cfgFlick.contentHeight + px(20))
                 color: root.card; border.color: root.line
+                Accessible.role: Accessible.Pane
+                Accessible.name: "Browser and Logos Storage Settings"
 
                 Flickable {
                     id: cfgFlick
@@ -4804,7 +5340,7 @@ Item {
                         id: cfgCol
                         width: parent.width; spacing: px(8)
 
-                        Text { textFormat: Text.PlainText; text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13) }
+                        Text { textFormat: Text.PlainText; text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13); Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
 
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
@@ -4812,33 +5348,78 @@ Item {
                             text: root.basecampStorageInstalled
                                 ? ("Basecamp's built-in Logos Storage module is installed (" + (root.basecampStorageRunning ? "running" : "stopped") + "). It is used automatically unless you enter an external Storage API URL below.")
                                 : "No Logos Storage module is installed in this Basecamp build. On-Chain HTML (≤ 78 KB) works now; for CID sites, enter a real Logos Storage node URL below (port 8080 is Logos Blockchain, not Storage)."
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         RowLayout {
                             visible: root.basecampStorageInstalled
                             spacing: px(8)
                             Rectangle {
+                                id: startStBtn
                                 visible: !root.basecampStorageRunning
                                 implicitWidth: startStTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.brass
-                                Text { id: startStTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.basecampStorageStarting ? "Starting..." : "Start Basecamp Storage"; color: root.slate; font.bold: true; font.pixelSize: px(11) }
+                                activeFocusOnTab: root.settingsOpen && visible
+                                Keys.onReturnPressed: function(event) { root.startBasecampStorage(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.startBasecampStorage(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.startBasecampStorage(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: startStTxt.text
+                                Accessible.focusable: root.settingsOpen && visible
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.startBasecampStorage()
+                                Text { id: startStTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.basecampStorageStarting ? "Starting..." : "Start Basecamp Storage"; color: root.slate; font.bold: true; font.pixelSize: px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.startBasecampStorage() }
+                                Rectangle { visible: startStBtn.activeFocus; anchors.fill: parent; radius: startStBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                             Rectangle {
+                                id: useBcBtn
                                 visible: root.storageBackend !== "basecamp"
                                 implicitWidth: useBcTxt.implicitWidth + px(18); height: px(28); radius: px(6); color: root.raised; border.color: root.line
-                                Text { id: useBcTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Use Basecamp Storage Module"; color: root.ink; font.pixelSize: px(11) }
+                                activeFocusOnTab: root.settingsOpen && visible
+                                Keys.onReturnPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: useBcTxt.text
+                                Accessible.focusable: root.settingsOpen && visible
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: { root.storageApiInput = ""; root.saveSettings() }
+                                Text { id: useBcTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Use Basecamp Storage Module"; color: root.ink; font.pixelSize: px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
+                                Rectangle { visible: useBcBtn.activeFocus; anchors.fill: parent; radius: useBcBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
 
-                        Text { textFormat: Text.PlainText; text: "Storage peers (one per line: peerId /ip4/…/tcp/…):"; color: root.dim; font.pixelSize: px(11) }
+                        Text { textFormat: Text.PlainText; text: "Storage peers (one per line: peerId /ip4/…/tcp/…):"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(64); radius: px(6); color: root.slate; border.color: root.line
+                            Layout.fillWidth: true; height: px(64); radius: px(6); color: root.slate
+                            border.width: peersEdit.activeFocus ? 2 : 1
+                            border.color: peersEdit.activeFocus ? root.focusRing : root.line
                             Flickable {
                                 anchors.fill: parent; anchors.margins: px(6); contentHeight: peersEdit.implicitHeight; clip: true
                                 TextEdit {
                                     id: peersEdit; width: parent.width
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
+                                    activeFocusOnTab: root.settingsOpen
                                     text: root.storagePeersInput; onTextChanged: root.storagePeersInput = text
+                                    // Prevent Tab keyboard trap inside multiline TextEdit
+                                    Keys.onTabPressed: function(event) {
+                                        var nxt = nextItemInFocusChain(true)
+                                        if (nxt) nxt.forceActiveFocus(Qt.TabFocusReason)
+                                        event.accepted = true
+                                    }
+                                    Keys.onBacktabPressed: function(event) {
+                                        var prev = nextItemInFocusChain(false)
+                                        if (prev) prev.forceActiveFocus(Qt.BacktabFocusReason)
+                                        event.accepted = true
+                                    }
+                                    Accessible.role: Accessible.EditableText
+                                    Accessible.multiLine: true
+                                    Accessible.name: "Storage peers"
+                                    Accessible.description: "One per line: peerId /ip4/.../tcp/..."
+                                    Accessible.editable: true
+                                    Accessible.focusable: root.settingsOpen
+                                    Accessible.focused: activeFocus
                                 }
                             }
                         }
@@ -4849,14 +5430,28 @@ Item {
                                 id: seedToggle
                                 width: root.px(16); height: root.px(16); radius: root.px(3)
                                 color: root.useDefaultSeedPeer ? root.brass : root.slate
-                                border.color: root.line
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.useDefaultSeedPeer ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11) }
+                                border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                activeFocusOnTab: root.settingsOpen
+                                Keys.onReturnPressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer); event.accepted = true }
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.checkable: true
+                                Accessible.checked: root.useDefaultSeedPeer
+                                Accessible.name: "Use the built-in seed peer when you have no peers of your own"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer)
+                                Accessible.onToggleAction: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.useDefaultSeedPeer ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer) }
                             }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: root.px(11)
                                 textFormat: Text.PlainText
                                 text: "Use the built-in seed peer when you have no peers of your own (on by default)"
+                                Accessible.ignored: true
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setUseDefaultSeedPeer(!root.useDefaultSeedPeer) }
                             }
                         }
@@ -4864,6 +5459,8 @@ Item {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
                             textFormat: Text.PlainText
                             text: "The seed peer is a single fixed node. While it is in use, that node sees your IP address and which files you fetch from Logos Storage (pages are still checked against their SHA-256, so it cannot change what you see). With it off and no peers of your own, Storage finds peers by itself, which can be slower. Turning it off stops new dials at once; a connection already open stays until Basecamp's Storage node restarts."
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
@@ -4874,37 +5471,88 @@ Item {
                                 if (effSeed.seedDisabled) return "Built-in seed peer is off: no peer is dialed; Logos Storage uses its own peer discovery."
                                 return "Using your custom storage peers (replaces the built-in default seed peer)."
                             }
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         Text {
                             visible: root.peerConnectStatus.length > 0
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.family: root.mono; font.pixelSize: px(11)
                             textFormat: Text.PlainText
                             text: root.peerConnectStatus
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
 
-                        Text { textFormat: Text.PlainText; text: "External Logos Storage REST API URL (optional override — never port 8080):"; color: root.dim; font.pixelSize: px(11) }
+                        Text { textFormat: Text.PlainText; text: "External Logos Storage REST API URL (optional override — never port 8080):"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(30); radius: px(6); color: root.slate; border.color: root.line
-                            TextInput { anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12); text: root.storageApiInput; onTextEdited: root.storageApiInput = text }
+                            Layout.fillWidth: true; height: px(30); radius: px(6); color: root.slate
+                            border.width: storageApiField.activeFocus ? 2 : 1
+                            border.color: storageApiField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: storageApiField
+                                anchors.fill: parent; anchors.margins: px(6); color: root.ink; font.family: root.mono; font.pixelSize: px(12)
+                                activeFocusOnTab: root.settingsOpen
+                                text: root.storageApiInput; onTextEdited: root.storageApiInput = text
+                                onAccepted: root.saveSettings()
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "External Logos Storage REST API URL"
+                                Accessible.description: "Optional override URL; never port 8080"
+                                Accessible.editable: true
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                            }
                         }
 
                         RowLayout {
                             spacing: px(8)
                             Rectangle {
+                                id: saveSettingsBtn
                                 width: px(110); height: px(30); radius: px(6); color: root.brass
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(12) }
+                                activeFocusOnTab: root.settingsOpen
+                                Keys.onReturnPressed: function(event) { root.saveSettings(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.saveSettings(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.saveSettings(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Save settings"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.saveSettings()
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(12); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.saveSettings() }
+                                Rectangle { visible: saveSettingsBtn.activeFocus; anchors.fill: parent; radius: saveSettingsBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                             Rectangle {
+                                id: clearApiBtn
                                 visible: root.storageApiInput.length > 0
                                 width: px(96); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Clear URL"; color: root.ink; font.pixelSize: px(11) }
+                                activeFocusOnTab: root.settingsOpen && visible
+                                Keys.onReturnPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.storageApiInput = ""; root.saveSettings(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Clear URL"
+                                Accessible.focusable: root.settingsOpen && visible
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: { root.storageApiInput = ""; root.saveSettings() }
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Clear URL"; color: root.ink; font.pixelSize: px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.storageApiInput = ""; root.saveSettings() } }
+                                Rectangle { visible: clearApiBtn.activeFocus; anchors.fill: parent; radius: clearApiBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                             Rectangle {
+                                id: closeSettingsBtn
                                 width: px(76); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11) }
+                                activeFocusOnTab: root.settingsOpen
+                                Keys.onReturnPressed: function(event) { root.settingsOpen = false; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.settingsOpen = false; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.settingsOpen = false; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Close settings"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.settingsOpen = false
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.settingsOpen = false }
+                                Rectangle { visible: closeSettingsBtn.activeFocus; anchors.fill: parent; radius: closeSettingsBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
                     }
@@ -4917,56 +5565,127 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: Math.min(px(360), pubCol.implicitHeight + px(22))
                 color: root.card; border.color: root.brass
+                Accessible.role: Accessible.Pane
+                Accessible.name: "Publish LNS Website"
 
                 ColumnLayout {
                     id: pubCol
                     anchors.fill: parent; anchors.margins: px(11); spacing: px(7)
 
-                    Text { textFormat: Text.PlainText; text: "Publish LNS Website (hands off to Names to verify ownership & sign)"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                    Text { textFormat: Text.PlainText; text: "Publish LNS Website (hands off to Names to verify ownership & sign)"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true; wrapMode: Text.WordWrap; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
 
                     RowLayout {
                         spacing: px(8)
                         Rectangle {
+                            id: cidModeBtn
                             implicitWidth: cidModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "cid" ? root.brass : root.raised; border.color: root.line
-                            Text { id: cidModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Logos Storage CID (P2P)"; color: root.pubMode === "cid" ? root.slate : root.ink; font.bold: root.pubMode === "cid"; font.pixelSize: px(11) }
+                            activeFocusOnTab: root.publishOpen
+                            Keys.onReturnPressed: function(event) { root.pubMode = "cid"; event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.pubMode = "cid"; event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.pubMode = "cid"; event.accepted = true }
+                            Accessible.role: Accessible.RadioButton
+                            Accessible.checkable: true
+                            Accessible.checked: root.pubMode === "cid"
+                            Accessible.name: cidModeTxt.text
+                            Accessible.focusable: root.publishOpen
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.pubMode = "cid"
+                            Text { id: cidModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Logos Storage CID (P2P)"; color: root.pubMode === "cid" ? root.slate : root.ink; font.bold: root.pubMode === "cid"; font.pixelSize: px(11); Accessible.ignored: true }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pubMode = "cid" }
+                            Rectangle { visible: cidModeBtn.activeFocus; anchors.fill: parent; radius: cidModeBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                         Rectangle {
+                            id: pageModeBtn
                             implicitWidth: pageModeTxt.implicitWidth + px(16); height: px(26); radius: px(6)
                             color: root.pubMode === "page" ? root.brass : root.raised; border.color: root.line
-                            Text { id: pageModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "On-Chain HTML (≤ 78 KB)"; color: root.pubMode === "page" ? root.slate : root.ink; font.bold: root.pubMode === "page"; font.pixelSize: px(11) }
+                            activeFocusOnTab: root.publishOpen
+                            Keys.onReturnPressed: function(event) { root.pubMode = "page"; event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.pubMode = "page"; event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.pubMode = "page"; event.accepted = true }
+                            Accessible.role: Accessible.RadioButton
+                            Accessible.checkable: true
+                            Accessible.checked: root.pubMode === "page"
+                            Accessible.name: pageModeTxt.text
+                            Accessible.focusable: root.publishOpen
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.pubMode = "page"
+                            Text { id: pageModeTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "On-Chain HTML (≤ 78 KB)"; color: root.pubMode === "page" ? root.slate : root.ink; font.bold: root.pubMode === "page"; font.pixelSize: px(11); Accessible.ignored: true }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pubMode = "page" }
+                            Rectangle { visible: pageModeBtn.activeFocus; anchors.fill: parent; radius: pageModeBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true; spacing: px(8)
-                        Text { textFormat: Text.PlainText; text: "LNS Name:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76) }
+                        Text { textFormat: Text.PlainText; text: "LNS Name:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76); Accessible.ignored: true }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate; border.color: root.line
-                            TextInput { anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11); text: root.pubName; onTextEdited: root.pubName = text }
+                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate
+                            border.width: pubNameField.activeFocus ? 2 : 1
+                            border.color: pubNameField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: pubNameField
+                                anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                                activeFocusOnTab: root.publishOpen
+                                text: root.pubName; onTextEdited: root.pubName = text
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "LNS Name"
+                                Accessible.editable: true
+                                Accessible.focusable: root.publishOpen
+                                Accessible.focused: activeFocus
+                            }
                         }
                     }
 
                     RowLayout {
                         visible: root.pubMode === "cid"
                         Layout.fillWidth: true; spacing: px(8)
-                        Text { textFormat: Text.PlainText; text: "File path:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76) }
+                        Text { textFormat: Text.PlainText; text: "File path:"; color: root.dim; font.pixelSize: px(11); Layout.preferredWidth: px(76); Accessible.ignored: true }
                         Rectangle {
-                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate; border.color: root.line
-                            TextInput { anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11); text: root.pubLocalPath; onTextEdited: root.pubLocalPath = text }
+                            Layout.fillWidth: true; height: px(28); radius: px(6); color: root.slate
+                            border.width: pubPathField.activeFocus ? 2 : 1
+                            border.color: pubPathField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: pubPathField
+                                anchors.fill: parent; anchors.margins: px(5); color: root.ink; font.family: root.mono; font.pixelSize: px(11)
+                                activeFocusOnTab: root.publishOpen && root.pubMode === "cid"
+                                text: root.pubLocalPath; onTextEdited: root.pubLocalPath = text
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "Local file path"
+                                Accessible.editable: true
+                                Accessible.focusable: root.publishOpen && root.pubMode === "cid"
+                                Accessible.focused: activeFocus
+                            }
                         }
                     }
 
                     Rectangle {
-                        Layout.fillWidth: true; height: px(92); radius: px(6); color: root.slate; border.color: root.line
+                        Layout.fillWidth: true; height: px(92); radius: px(6); color: root.slate
+                        border.width: htmlEdit.activeFocus ? 2 : 1
+                        border.color: htmlEdit.activeFocus ? root.focusRing : root.line
                         Flickable {
                             anchors.fill: parent; anchors.margins: px(5); contentHeight: htmlEdit.implicitHeight; clip: true
                             TextEdit {
                                 id: htmlEdit; width: parent.width
                                 color: root.ink; font.family: root.mono; font.pixelSize: px(11); wrapMode: TextEdit.Wrap
+                                activeFocusOnTab: root.publishOpen
                                 text: root.pubHtml; onTextChanged: root.pubHtml = text
+                                Keys.onTabPressed: function(event) {
+                                    var nxt = nextItemInFocusChain(true)
+                                    if (nxt) nxt.forceActiveFocus(Qt.TabFocusReason)
+                                    event.accepted = true
+                                }
+                                Keys.onBacktabPressed: function(event) {
+                                    var prev = nextItemInFocusChain(false)
+                                    if (prev) prev.forceActiveFocus(Qt.BacktabFocusReason)
+                                    event.accepted = true
+                                }
+                                Accessible.role: Accessible.EditableText
+                                Accessible.multiLine: true
+                                Accessible.name: "HTML source"
+                                Accessible.editable: true
+                                Accessible.focusable: root.publishOpen
+                                Accessible.focused: activeFocus
                             }
                         }
                     }
@@ -4974,25 +5693,59 @@ Item {
                     RowLayout {
                         spacing: px(8)
                         Rectangle {
+                            id: pubSubmitBtn
                             implicitWidth: pubBtnTxt.implicitWidth + px(20); height: px(30); radius: px(6); color: root.brass
+                            activeFocusOnTab: root.publishOpen && !root.loading
+                            Keys.onReturnPressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
+                            Keys.onEnterPressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
+                            Keys.onSpacePressed: function(event) { if (!root.loading) { root.publishAndBind(); event.accepted = true } }
+                            Accessible.role: Accessible.Button
+                            Accessible.name: pubBtnTxt.text
+                            Accessible.focusable: root.publishOpen && !root.loading
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: if (!root.loading) root.publishAndBind()
                             Text {
                                 id: pubBtnTxt; anchors.centerIn: parent
                                 textFormat: Text.PlainText
                                 text: root.loading ? "Publishing..." : (root.pubMode === "cid" ? "Upload to Logos Storage & Publish" : "Publish On-Chain in Names")
                                 color: root.slate; font.bold: true; font.pixelSize: px(11)
+                                Accessible.ignored: true
                             }
                             MouseArea { anchors.fill: parent; enabled: !root.loading; cursorShape: Qt.PointingHandCursor; onClicked: root.publishAndBind() }
+                            Rectangle { visible: pubSubmitBtn.activeFocus; anchors.fill: parent; radius: pubSubmitBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                         Rectangle {
+                            id: copyDeepLinkBtn
                             visible: root.lastDeepLink.length > 0
                             implicitWidth: copyDlTxt.implicitWidth + px(14); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                            Text { id: copyDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Names Deep Link"; color: root.ink; font.pixelSize: px(11) }
+                            activeFocusOnTab: root.publishOpen && visible
+                            Keys.onReturnPressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.copyText(root.lastDeepLink); event.accepted = true }
+                            Accessible.role: Accessible.Button
+                            Accessible.name: copyDlTxt.text
+                            Accessible.focusable: root.publishOpen && visible
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.copyText(root.lastDeepLink)
+                            Text { id: copyDlTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Copy Names Deep Link"; color: root.ink; font.pixelSize: px(11); Accessible.ignored: true }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.copyText(root.lastDeepLink) }
+                            Rectangle { visible: copyDeepLinkBtn.activeFocus; anchors.fill: parent; radius: copyDeepLinkBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                         Rectangle {
+                            id: closePublishBtn
                             width: px(68); height: px(30); radius: px(6); color: root.raised; border.color: root.line
-                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11) }
+                            activeFocusOnTab: root.publishOpen
+                            Keys.onReturnPressed: function(event) { root.publishOpen = false; event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.publishOpen = false; event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.publishOpen = false; event.accepted = true }
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "Close publish panel"
+                            Accessible.focusable: root.publishOpen
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.publishOpen = false
+                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Close"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.publishOpen = false }
+                            Rectangle { visible: closePublishBtn.activeFocus; anchors.fill: parent; radius: closePublishBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                     }
                 }
@@ -5010,31 +5763,74 @@ Item {
                     Layout.preferredWidth: px(210)
                     Layout.fillHeight: true
                     color: root.card; border.color: root.line
+                    Accessible.role: Accessible.Pane
+                    Accessible.name: "Site Files"
 
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: px(8); spacing: px(6)
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
                             Rectangle {
+                                id: closeFilesBtn
                                 width: px(20); height: px(20); radius: px(4); color: root.raised
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                activeFocusOnTab: root.filesDrawerOpen && root.activeTabFiles.length > 0
+                                Keys.onReturnPressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.filesDrawerOpen = false; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Close Site Files drawer"
+                                Accessible.focusable: root.filesDrawerOpen && root.activeTabFiles.length > 0
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.filesDrawerOpen = false
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.filesDrawerOpen = false }
+                                Rectangle { visible: closeFilesBtn.activeFocus; anchors.fill: parent; radius: closeFilesBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
                         ListView {
                             Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: px(3)
                             model: root.activeTabFiles
+                            Accessible.role: Accessible.List
+                            Accessible.name: "Site files list"
                             delegate: Rectangle {
+                                id: siteFileRow
                                 required property var modelData
                                 width: ListView.view.width; height: px(26); radius: px(6)
                                 color: (root.activeTab && root.activeTab.path === modelData.path) ? root.raised : "transparent"
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) {
+                                    if (root.activeTab && root.activeTab.siteBase) {
+                                        root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
+                                        event.accepted = true
+                                    }
+                                }
+                                Keys.onEnterPressed: function(event) {
+                                    if (root.activeTab && root.activeTab.siteBase) {
+                                        root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
+                                        event.accepted = true
+                                    }
+                                }
+                                Keys.onSpacePressed: function(event) {
+                                    if (root.activeTab && root.activeTab.siteBase) {
+                                        root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
+                                        event.accepted = true
+                                    }
+                                }
+                                Accessible.role: Accessible.Link
+                                Accessible.name: modelData.path || modelData.name || ""
+                                Accessible.focusable: true
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: if (root.activeTab && root.activeTab.siteBase) {
+                                    root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
+                                }
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
                                     anchors.left: parent.left; anchors.right: parent.right; anchors.margins: px(7)
                                     textFormat: Text.PlainText
                                     text: modelData.path || modelData.name || ""
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(11); elide: Text.ElideMiddle
+                                    Accessible.ignored: true
                                 }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -5042,6 +5838,7 @@ Item {
                                         root.navigateInActiveTab(root.activeTab.siteBase + modelData.path, true)
                                     }
                                 }
+                                Rectangle { visible: siteFileRow.activeFocus; anchors.fill: parent; radius: siteFileRow.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
                     }
@@ -5074,6 +5871,8 @@ Item {
                         chromeLine: root.line
                         chromeBrass: root.brass
                         chromeDim: root.dim
+                        isDarkTheme: Theme.isDark
+                        pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
                         onViewportResized: function(newW) {
                             if (root.activeTab && root.activeTab.rawHtml) {
@@ -5091,6 +5890,8 @@ Item {
                             && !root.activeTab.storageError
                         anchors.fill: parent
                         color: root.slate
+                        Accessible.role: Accessible.AlertMessage
+                        Accessible.name: "Loading and verifying " + (root.activeTab ? root.activeTab.url : "")
 
                         ColumnLayout {
                             anchors.centerIn: parent
@@ -5100,12 +5901,16 @@ Item {
                                 textFormat: Text.PlainText
                                 text: "Loading & verifying " + (root.activeTab ? root.activeTab.url : "") + "..."
                                 color: root.ink; font.family: root.mono; font.pixelSize: px(12)
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
                             }
                             Text {
                                 Layout.alignment: Qt.AlignHCenter
                                 textFormat: Text.PlainText
                                 text: "Resolving LNS record · Checking CID & SHA-256 · Rendering LNS Static Profile v1"
                                 color: root.dim; font.pixelSize: px(11)
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
                             }
                         }
                     }
@@ -5121,12 +5926,16 @@ Item {
                             width: Math.min(parent.width - px(48), px(520))
                             implicitHeight: nfCol.implicitHeight + px(32)
                             radius: px(12); color: root.card; border.color: root.line
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: "No such page"
+                            Accessible.description: nfDetailTxt.text
 
                             ColumnLayout {
                                 id: nfCol
                                 anchors.fill: parent; anchors.margins: px(16); spacing: px(10)
-                                Text { textFormat: Text.PlainText; text: "No such page"; color: root.ink; font.pixelSize: px(18); font.bold: true }
+                                Text { textFormat: Text.PlainText; text: "No such page"; color: root.ink; font.pixelSize: px(18); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1" }
                                 Text {
+                                    id: nfDetailTxt
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                     color: root.dim; font.family: root.mono; font.pixelSize: px(12)
@@ -5135,14 +5944,29 @@ Item {
                                             ? ("Path " + root.activeTab.notFoundState.requestedPath + " does not exist (single-page site).")
                                             : ("Path " + root.activeTab.notFoundState.requestedPath + " was not found on " + root.activeTab.notFoundState.siteBase + "."))
                                         : ""
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
                                 Rectangle {
+                                    id: nfBackBtn
                                     implicitWidth: nfBackTxt.implicitWidth + px(20); height: px(32); radius: px(7); color: root.brass
+                                    activeFocusOnTab: root.activeTab !== null && !!root.activeTab.notFoundState
+                                    Keys.onReturnPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
+                                    Keys.onEnterPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
+                                    Keys.onSpacePressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: nfBackTxt.text
+                                    Accessible.focusable: root.activeTab !== null && !!root.activeTab.notFoundState
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: if (root.activeTab && root.activeTab.notFoundState) {
+                                        root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true)
+                                    }
                                     Text {
                                         id: nfBackTxt; anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: (root.activeTab && root.activeTab.notFoundState) ? ("Back to " + root.activeTab.notFoundState.siteBase + "/") : "Back to root"
                                         color: root.slate; font.bold: true; font.pixelSize: px(12)
+                                        Accessible.ignored: true
                                     }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -5150,6 +5974,7 @@ Item {
                                             root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true)
                                         }
                                     }
+                                    Rectangle { visible: nfBackBtn.activeFocus; anchors.fill: parent; radius: nfBackBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
                             }
                         }
@@ -5166,11 +5991,14 @@ Item {
                             width: Math.min(parent.width - px(48), px(560))
                             implicitHeight: seCol.implicitHeight + px(32)
                             radius: px(12); color: root.card; border.color: root.alarm
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: "Storage fetch failed"
+                            Accessible.description: seMsgTxt.text
 
                             ColumnLayout {
                                 id: seCol
                                 anchors.fill: parent; anchors.margins: px(16); spacing: px(10)
-                                Text { textFormat: Text.PlainText; text: "Storage fetch failed"; color: root.alarm; font.pixelSize: px(17); font.bold: true }
+                                Text { textFormat: Text.PlainText; text: "Storage fetch failed"; color: root.alarm; font.pixelSize: px(17); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1" }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
                                     textFormat: Text.PlainText
@@ -5178,17 +6006,34 @@ Item {
                                     text: (root.activeTab && root.activeTab.storageError)
                                         ? ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : ""))
                                         : ""
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
                                 Text {
+                                    id: seMsgTxt
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                     color: root.dim; font.pixelSize: px(12)
                                     text: (root.activeTab && root.activeTab.storageError) ? root.activeTab.storageError.message : ""
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
                                 Rectangle {
+                                    id: storageRetryBtn
                                     implicitWidth: retryTxt.implicitWidth + px(22); height: px(30); radius: px(7); color: root.brass
-                                    Text { id: retryTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Retry"; color: root.slate; font.bold: true; font.pixelSize: px(12) }
+                                    activeFocusOnTab: root.activeTab !== null && !root.activeTab.notFoundState && !!root.activeTab.storageError
+                                    Keys.onReturnPressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
+                                    Keys.onEnterPressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
+                                    Keys.onSpacePressed: function(event) { if (root.activeTab) { root.navigateInActiveTab(root.activeTab.url, false); event.accepted = true } }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "Retry"
+                                    Accessible.description: "Retry loading page from Logos Storage"
+                                    Accessible.focusable: root.activeTab !== null && !root.activeTab.notFoundState && !!root.activeTab.storageError
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: if (root.activeTab) root.navigateInActiveTab(root.activeTab.url, false)
+                                    Text { id: retryTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Retry"; color: root.slate; font.bold: true; font.pixelSize: px(12); Accessible.ignored: true }
                                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (root.activeTab) root.navigateInActiveTab(root.activeTab.url, false) }
+                                    Rectangle { visible: storageRetryBtn.activeFocus; anchors.fill: parent; radius: storageRetryBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
                             }
                         }
@@ -5205,23 +6050,28 @@ Item {
                             width: Math.min(parent.width - px(48), px(500))
                             implicitHeight: nsCol.implicitHeight + px(32)
                             radius: px(12); color: root.card; border.color: root.line
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: ((root.activeTab && root.activeTab.siteInfo) ? (root.activeTab.siteInfo.display + ": ") : "") + "This LNS name has no website published yet."
                             ColumnLayout {
                                 id: nsCol
                                 anchors.fill: parent; anchors.margins: px(16); spacing: px(8)
-                                Text { textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.display : ""; color: root.ink; font.pixelSize: px(18); font.bold: true }
+                                Text { textFormat: Text.PlainText; text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.display : ""; color: root.ink; font.pixelSize: px(18); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1" }
                                 Text {
                                     visible: !!(root.activeTab && root.activeTab.siteInfo && root.activeTab.siteInfo.bio)
                                     textFormat: Text.PlainText
                                     text: (root.activeTab && root.activeTab.siteInfo) ? root.activeTab.siteInfo.bio : ""
                                     color: root.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
-                                Text { textFormat: Text.PlainText; text: "This LNS name has no website published yet."; color: root.dim; font.pixelSize: px(12) }
+                                Text { textFormat: Text.PlainText; text: "This LNS name has no website published yet."; color: root.dim; font.pixelSize: px(12); Accessible.role: Accessible.StaticText; Accessible.name: text }
                             }
                         }
                     }
 
                     // F. Home / New-Tab Page = Favorites only (left-aligned, clean browser tiles)
                     Flickable {
+                        id: favoritesScroll
                         visible: root.activeTabIsNewTab
                         anchors.fill: parent
                         anchors.leftMargin: px(28)
@@ -5231,6 +6081,15 @@ Item {
                         contentWidth: width
                         contentHeight: favCol.implicitHeight + px(16)
                         clip: true
+                        Keys.onPressed: function(event) {
+                            if (event.key === Qt.Key_Up) { root.scrollFlickableByAction(favoritesScroll, "lineUp"); event.accepted = true }
+                            else if (event.key === Qt.Key_Down) { root.scrollFlickableByAction(favoritesScroll, "lineDown"); event.accepted = true }
+                            else if (event.key === Qt.Key_PageUp) { root.scrollFlickableByAction(favoritesScroll, "pageUp"); event.accepted = true }
+                            else if (event.key === Qt.Key_PageDown) { root.scrollFlickableByAction(favoritesScroll, "pageDown"); event.accepted = true }
+                            else if (event.key === Qt.Key_Home) { root.scrollFlickableByAction(favoritesScroll, "home"); event.accepted = true }
+                            else if (event.key === Qt.Key_End) { root.scrollFlickableByAction(favoritesScroll, "end"); event.accepted = true }
+                            else if (event.key === Qt.Key_Space) { root.scrollFlickableByAction(favoritesScroll, (event.modifiers & Qt.ShiftModifier) ? "pageUp" : "pageDown"); event.accepted = true }
+                        }
 
                         ColumnLayout {
                             id: favCol
@@ -5244,11 +6103,16 @@ Item {
                                 font.pixelSize: px(22)
                                 font.bold: true
                                 Layout.alignment: Qt.AlignLeft
+                                Accessible.role: Accessible.Heading
+                                Accessible.name: "Favorites"
+                                Accessible.description: "Heading level 1"
                             }
 
                             Flow {
                                 Layout.fillWidth: true
                                 spacing: px(16)
+                                Accessible.role: Accessible.List
+                                Accessible.name: "Favorite sites"
 
                                 Repeater {
                                     model: root.bookmarks
@@ -5258,11 +6122,23 @@ Item {
                                         required property int index
                                         readonly property string favAvatarUrl: root.avatarUrlFor(modelData.name || modelData.url)
                                         readonly property bool menuActive: root.tileMenuTarget !== null && root.tileMenuTarget.url === modelData.url
+                                        readonly property string tileTitle: modelData.title || modelData.name || modelData.url
                                         width: px(108)
                                         height: px(116)
                                         radius: px(12)
-                                        color: (tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || menuActive) ? root.card : "transparent"
+                                        color: (tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || menuActive || activeFocus) ? root.card : "transparent"
                                         border.color: menuActive ? root.brass : ((tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse) ? root.line : "transparent")
+                                        activeFocusOnTab: true
+                                        onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(favoritesScroll, favCol, favTile)
+                                        Keys.onReturnPressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                        Keys.onEnterPressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                        Keys.onSpacePressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                        Accessible.role: Accessible.Link
+                                        Accessible.name: tileTitle
+                                        Accessible.description: modelData.url
+                                        Accessible.focusable: true
+                                        Accessible.focused: activeFocus
+                                        Accessible.onPressAction: root.navigateInActiveTab(modelData.url, true)
 
                                         MouseArea {
                                             id: tileHoverArea
@@ -5273,15 +6149,7 @@ Item {
                                             onClicked: function(mouse) {
                                                 if (mouse.button === Qt.RightButton) {
                                                     var pt = favTile.mapToItem(root, mouse.x, mouse.y)
-                                                    root.menuOpen = false
-                                                    root.navDropdownMode = ""
-                                                    root.tileMenuTarget = {
-                                                        url: modelData.url,
-                                                        title: modelData.title || modelData.url,
-                                                        index: index,
-                                                        x: pt.x,
-                                                        y: pt.y
-                                                    }
+                                                    root.openTileContextMenu(modelData, index, pt.x, pt.y, false)
                                                 } else {
                                                     root.navigateInActiveTab(modelData.url, true)
                                                 }
@@ -5302,6 +6170,7 @@ Item {
                                                 color: favAvatarImg.visible ? root.card : Logic.siteColorForName(modelData.name || modelData.url)
                                                 border.color: favAvatarImg.visible ? root.line : "transparent"
                                                 clip: true
+                                                Accessible.ignored: true
 
                                                 Image {
                                                     id: favAvatarImg
@@ -5313,6 +6182,7 @@ Item {
                                                     asynchronous: true
                                                     sourceSize.width: 128
                                                     sourceSize.height: 128
+                                                    Accessible.ignored: true
                                                 }
 
                                                 Text {
@@ -5323,6 +6193,7 @@ Item {
                                                     color: "#ffffff"
                                                     font.pixelSize: px(26)
                                                     font.bold: true
+                                                    Accessible.ignored: true
                                                 }
                                             }
 
@@ -5330,18 +6201,21 @@ Item {
                                             Text {
                                                 Layout.fillWidth: true
                                                 textFormat: Text.PlainText
-                                                text: modelData.title || modelData.name || modelData.url
+                                                text: favTile.tileTitle
                                                 color: root.ink
                                                 font.pixelSize: px(13)
                                                 horizontalAlignment: Text.AlignHCenter
                                                 elide: Text.ElideRight
                                                 maximumLineCount: 1
+                                                Accessible.ignored: true
                                             }
                                         }
 
-                                        // Small ⋯ button on hover
+                                        // Small ⋯ button (visible on hover or keyboard focus so keyboard users can rename/remove)
                                         Rectangle {
-                                            visible: tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || favTile.menuActive
+                                            id: tileMenuBtn
+                                            visible: true
+                                            opacity: (tileHoverArea.containsMouse || tileMenuBtnArea.containsMouse || favTile.menuActive || favTile.activeFocus || tileMenuBtn.activeFocus) ? 1.0 : 0.0
                                             anchors.top: parent.top
                                             anchors.right: parent.right
                                             anchors.topMargin: px(6)
@@ -5349,6 +6223,31 @@ Item {
                                             width: px(22); height: px(22); radius: px(6)
                                             color: favTile.menuActive ? root.brass : root.raised
                                             border.color: root.line
+                                            activeFocusOnTab: true
+                                            onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(favoritesScroll, favCol, favTile)
+                                            Keys.onReturnPressed: function(event) {
+                                                var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
+                                                root.openTileContextMenu(modelData, index, pt.x, pt.y, true)
+                                                event.accepted = true
+                                            }
+                                            Keys.onEnterPressed: function(event) {
+                                                var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
+                                                root.openTileContextMenu(modelData, index, pt.x, pt.y, true)
+                                                event.accepted = true
+                                            }
+                                            Keys.onSpacePressed: function(event) {
+                                                var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
+                                                root.openTileContextMenu(modelData, index, pt.x, pt.y, true)
+                                                event.accepted = true
+                                            }
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "Options for " + favTile.tileTitle
+                                            Accessible.focusable: true
+                                            Accessible.focused: activeFocus
+                                            Accessible.onPressAction: {
+                                                var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
+                                                root.openTileContextMenu(modelData, index, pt.x, pt.y, true)
+                                            }
 
                                             Text {
                                                 anchors.centerIn: parent
@@ -5357,6 +6256,7 @@ Item {
                                                 color: favTile.menuActive ? root.slate : root.ink
                                                 font.pixelSize: px(12)
                                                 font.bold: true
+                                                Accessible.ignored: true
                                             }
 
                                             MouseArea {
@@ -5367,28 +6267,34 @@ Item {
                                                 onClicked: function(mouse) {
                                                     mouse.accepted = true
                                                     var pt = favTile.mapToItem(root, favTile.width - px(6), px(30))
-                                                    root.menuOpen = false
-                                                    root.navDropdownMode = ""
-                                                    root.tileMenuTarget = {
-                                                        url: modelData.url,
-                                                        title: modelData.title || modelData.url,
-                                                        index: index,
-                                                        x: pt.x,
-                                                        y: pt.y
-                                                    }
+                                                    root.openTileContextMenu(modelData, index, pt.x, pt.y, false)
                                                 }
                                             }
+                                            Rectangle { visible: tileMenuBtn.activeFocus; anchors.fill: parent; radius: tileMenuBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                         }
+
+                                        Rectangle { visible: favTile.activeFocus; anchors.fill: parent; radius: favTile.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                     }
                                 }
 
                                 // Last "+" tile to add a favorite
                                 Rectangle {
+                                    id: addFavTile
                                     width: px(108)
                                     height: px(116)
                                     radius: px(12)
-                                    color: addTileArea.containsMouse ? root.card : "transparent"
+                                    color: (addTileArea.containsMouse || activeFocus) ? root.card : "transparent"
                                     border.color: addTileArea.containsMouse ? root.line : "transparent"
+                                    activeFocusOnTab: true
+                                    onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(favoritesScroll, favCol, addFavTile)
+                                    Keys.onReturnPressed: function(event) { root.openAddFavoriteDialog(); event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { root.openAddFavoriteDialog(); event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { root.openAddFavoriteDialog(); event.accepted = true }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "Add favorite"
+                                    Accessible.focusable: true
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: root.openAddFavoriteDialog()
 
                                     ColumnLayout {
                                         anchors.horizontalCenter: parent.horizontalCenter
@@ -5402,12 +6308,14 @@ Item {
                                             width: px(64); height: px(64); radius: px(14)
                                             color: root.card
                                             border.color: addTileArea.containsMouse ? root.brass : root.line
+                                            Accessible.ignored: true
                                             Text {
                                                 anchors.centerIn: parent
                                                 textFormat: Text.PlainText
                                                 text: "+"
                                                 color: addTileArea.containsMouse ? root.brass : root.dim
                                                 font.pixelSize: px(28)
+                                                Accessible.ignored: true
                                             }
                                         }
 
@@ -5420,6 +6328,7 @@ Item {
                                             horizontalAlignment: Text.AlignHCenter
                                             elide: Text.ElideRight
                                             maximumLineCount: 1
+                                            Accessible.ignored: true
                                         }
                                     }
 
@@ -5430,6 +6339,7 @@ Item {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: root.openAddFavoriteDialog()
                                     }
+                                    Rectangle { visible: addFavTile.activeFocus; anchors.fill: parent; radius: addFavTile.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
                             }
                         }
@@ -5437,6 +6347,7 @@ Item {
 
                     // G. Dedicated History Page (opened from ⋯ → History or ⌘Y, shown in current tab)
                     Flickable {
+                        id: historyScroll
                         visible: root.activeTabIsHistory
                         anchors.fill: parent
                         anchors.leftMargin: px(28)
@@ -5446,6 +6357,15 @@ Item {
                         contentWidth: width
                         contentHeight: historyPageCol.implicitHeight + px(24)
                         clip: true
+                        Keys.onPressed: function(event) {
+                            if (event.key === Qt.Key_Up) { root.scrollFlickableByAction(historyScroll, "lineUp"); event.accepted = true }
+                            else if (event.key === Qt.Key_Down) { root.scrollFlickableByAction(historyScroll, "lineDown"); event.accepted = true }
+                            else if (event.key === Qt.Key_PageUp) { root.scrollFlickableByAction(historyScroll, "pageUp"); event.accepted = true }
+                            else if (event.key === Qt.Key_PageDown) { root.scrollFlickableByAction(historyScroll, "pageDown"); event.accepted = true }
+                            else if (event.key === Qt.Key_Home) { root.scrollFlickableByAction(historyScroll, "home"); event.accepted = true }
+                            else if (event.key === Qt.Key_End) { root.scrollFlickableByAction(historyScroll, "end"); event.accepted = true }
+                            else if (event.key === Qt.Key_Space) { root.scrollFlickableByAction(historyScroll, (event.modifiers & Qt.ShiftModifier) ? "pageUp" : "pageDown"); event.accepted = true }
+                        }
 
                         ScrollBar.vertical: ScrollBar {
                             policy: ScrollBar.AsNeeded
@@ -5467,16 +6387,29 @@ Item {
                                     color: root.ink
                                     font.pixelSize: px(22)
                                     font.bold: true
+                                    Accessible.role: Accessible.Heading
+                                    Accessible.name: "History"
+                                    Accessible.description: "Heading level 1"
                                 }
 
                                 Item { Layout.fillWidth: true }
 
                                 Rectangle {
+                                    id: clearHistBtn
                                     visible: root.browsingHistory.length > 0 && !root.historyClearConfirm
                                     implicitWidth: clearHistBtnTxt.implicitWidth + px(20)
                                     Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32)
                                     height: px(32); radius: px(7)
                                     color: root.raised; border.color: root.line
+                                    activeFocusOnTab: root.activeTabIsHistory && visible
+                                    Keys.onReturnPressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { root.historyClearConfirm = true; event.accepted = true }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "Clear history"
+                                    Accessible.focusable: root.activeTabIsHistory && visible
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: root.historyClearConfirm = true
                                     Text {
                                         id: clearHistBtnTxt
                                         anchors.centerIn: parent
@@ -5484,12 +6417,14 @@ Item {
                                         text: "Clear history"
                                         color: root.ink
                                         font.pixelSize: px(13)
+                                        Accessible.ignored: true
                                     }
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: root.historyClearConfirm = true
                                     }
+                                    Rectangle { visible: clearHistBtn.activeFocus; anchors.fill: parent; radius: clearHistBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
 
                                 RowLayout {
@@ -5503,12 +6438,24 @@ Item {
                                         font.pixelSize: px(13)
                                         wrapMode: Text.WordWrap
                                         Layout.maximumWidth: root.px(420)
+                                        Accessible.role: Accessible.AlertMessage
+                                        Accessible.name: text
                                     }
                                     Rectangle {
+                                        id: confirmClrBtn
                                         implicitWidth: confirmClrTxt.implicitWidth + px(18)
                                         Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
                                         height: px(30); radius: px(7)
                                         color: root.alarm
+                                        activeFocusOnTab: root.activeTabIsHistory && root.historyClearConfirm
+                                        Keys.onReturnPressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
+                                        Keys.onEnterPressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
+                                        Keys.onSpacePressed: function(event) { root.clearBrowsingHistory(); event.accepted = true }
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: "Confirm clear history"
+                                        Accessible.focusable: root.activeTabIsHistory && root.historyClearConfirm
+                                        Accessible.focused: activeFocus
+                                        Accessible.onPressAction: root.clearBrowsingHistory()
                                         Text {
                                             id: confirmClrTxt
                                             anchors.centerIn: parent
@@ -5517,18 +6464,30 @@ Item {
                                             color: "#ffffff"
                                             font.pixelSize: px(12)
                                             font.bold: true
+                                            Accessible.ignored: true
                                         }
                                         MouseArea {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: root.clearBrowsingHistory()
                                         }
+                                        Rectangle { visible: confirmClrBtn.activeFocus; anchors.fill: parent; radius: confirmClrBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                     }
                                     Rectangle {
+                                        id: cancelClrBtn
                                         implicitWidth: cancelClrTxt.implicitWidth + px(16)
                                         Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(30)
                                         height: px(30); radius: px(7)
                                         color: root.raised; border.color: root.line
+                                        activeFocusOnTab: root.activeTabIsHistory && root.historyClearConfirm
+                                        Keys.onReturnPressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
+                                        Keys.onEnterPressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
+                                        Keys.onSpacePressed: function(event) { root.historyClearConfirm = false; event.accepted = true }
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: "Cancel clearing history"
+                                        Accessible.focusable: root.activeTabIsHistory && root.historyClearConfirm
+                                        Accessible.focused: activeFocus
+                                        Accessible.onPressAction: root.historyClearConfirm = false
                                         Text {
                                             id: cancelClrTxt
                                             anchors.centerIn: parent
@@ -5536,12 +6495,14 @@ Item {
                                             text: "Cancel"
                                             color: root.ink
                                             font.pixelSize: px(12)
+                                            Accessible.ignored: true
                                         }
                                         MouseArea {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: root.historyClearConfirm = false
                                         }
+                                        Rectangle { visible: cancelClrBtn.activeFocus; anchors.fill: parent; radius: cancelClrBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                     }
                                 }
                             }
@@ -5553,7 +6514,8 @@ Item {
                                 Layout.preferredHeight: px(36)
                                 height: px(36); radius: px(8)
                                 color: root.card
-                                border.color: histSearchInput.activeFocus ? root.brass : root.line
+                                border.width: histSearchInput.activeFocus ? 2 : 1
+                                border.color: histSearchInput.activeFocus ? root.focusRing : root.line
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -5568,8 +6530,15 @@ Item {
                                         color: root.ink
                                         font.pixelSize: px(13)
                                         selectByMouse: true
+                                        activeFocusOnTab: root.activeTabIsHistory
                                         text: root.historySearchQuery
                                         onTextEdited: root.historySearchQuery = text
+                                        Accessible.role: Accessible.EditableText
+                                        Accessible.searchEdit: true
+                                        Accessible.name: "Search history"
+                                        Accessible.editable: true
+                                        Accessible.focusable: root.activeTabIsHistory
+                                        Accessible.focused: activeFocus
 
                                         Text {
                                             anchors.verticalCenter: parent.verticalCenter
@@ -5578,16 +6547,28 @@ Item {
                                             text: "Search history..."
                                             color: root.dim
                                             font.pixelSize: px(13)
+                                            Accessible.ignored: true
                                         }
                                     }
 
                                     Rectangle {
+                                        id: clearHistSearchBtn
                                         visible: root.historySearchQuery.length > 0
                                         Layout.preferredWidth: px(22); Layout.preferredHeight: px(22)
                                         width: px(22); height: px(22); radius: px(5)
                                         color: root.raised
-                                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "×"; color: root.dim; font.pixelSize: px(13) }
+                                        activeFocusOnTab: root.activeTabIsHistory && visible
+                                        Keys.onReturnPressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
+                                        Keys.onEnterPressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
+                                        Keys.onSpacePressed: function(event) { root.historySearchQuery = ""; event.accepted = true }
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: "Clear history search"
+                                        Accessible.focusable: root.activeTabIsHistory && visible
+                                        Accessible.focused: activeFocus
+                                        Accessible.onPressAction: root.historySearchQuery = ""
+                                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "×"; color: root.dim; font.pixelSize: px(13); Accessible.ignored: true }
                                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.historySearchQuery = "" }
+                                        Rectangle { visible: clearHistSearchBtn.activeFocus; anchors.fill: parent; radius: clearHistSearchBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                     }
                                 }
                             }
@@ -5602,6 +6583,8 @@ Item {
                                 color: root.dim
                                 font.pixelSize: px(14)
                                 Layout.topMargin: px(8)
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
                             }
 
                             // Day-grouped history list
@@ -5619,6 +6602,9 @@ Item {
                                         font.pixelSize: px(13)
                                         font.bold: true
                                         Layout.topMargin: px(4)
+                                        Accessible.role: Accessible.Heading
+                                        Accessible.name: modelData.label
+                                        Accessible.description: "Heading level 2"
                                     }
 
                                     Rectangle {
@@ -5629,6 +6615,8 @@ Item {
                                         color: root.card
                                         border.color: root.line
                                         clip: true
+                                        Accessible.role: Accessible.List
+                                        Accessible.name: modelData.label
 
                                         ColumnLayout {
                                             id: groupRowsCol
@@ -5645,12 +6633,24 @@ Item {
                                                     Layout.fillWidth: true
                                                     Layout.preferredHeight: px(42)
                                                     height: px(42)
-                                                    color: (histRowArea.containsMouse || histDelArea.containsMouse) ? root.raised : "transparent"
+                                                    color: (histRowArea.containsMouse || histDelArea.containsMouse || histRow.activeFocus) ? root.raised : "transparent"
+                                                    activeFocusOnTab: true
+                                                    onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(historyScroll, historyPageCol, histRow)
+                                                    Keys.onReturnPressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                                    Keys.onEnterPressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                                    Keys.onSpacePressed: function(event) { root.navigateInActiveTab(modelData.url, true); event.accepted = true }
+                                                    Accessible.role: Accessible.Link
+                                                    Accessible.name: (modelData.title || modelData.url) + (modelData.timeLabel ? (", " + modelData.timeLabel) : "")
+                                                    Accessible.description: modelData.url
+                                                    Accessible.focusable: true
+                                                    Accessible.focused: activeFocus
+                                                    Accessible.onPressAction: root.navigateInActiveTab(modelData.url, true)
 
                                                     Rectangle {
                                                         visible: index > 0
                                                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                                                         height: 1; color: root.line; opacity: 0.6
+                                                        Accessible.ignored: true
                                                     }
 
                                                     MouseArea {
@@ -5673,6 +6673,7 @@ Item {
                                                             width: px(22); height: px(22); radius: px(6)
                                                             color: histRowAvatarImg.visible ? root.slate : Logic.siteColorForName(modelData.name || modelData.url)
                                                             clip: true
+                                                            Accessible.ignored: true
 
                                                             Image {
                                                                 id: histRowAvatarImg
@@ -5683,6 +6684,7 @@ Item {
                                                                 asynchronous: true
                                                                 sourceSize.width: 64
                                                                 sourceSize.height: 64
+                                                                Accessible.ignored: true
                                                             }
 
                                                             Text {
@@ -5693,6 +6695,7 @@ Item {
                                                                 color: "#ffffff"
                                                                 font.pixelSize: px(12)
                                                                 font.bold: true
+                                                                Accessible.ignored: true
                                                             }
                                                         }
 
@@ -5705,6 +6708,7 @@ Item {
                                                             elide: Text.ElideRight
                                                             maximumLineCount: 1
                                                             Layout.maximumWidth: px(260)
+                                                            Accessible.ignored: true
                                                         }
 
                                                         // Address in grey, elided in the middle
@@ -5717,6 +6721,7 @@ Item {
                                                             font.pixelSize: px(12)
                                                             elide: Text.ElideMiddle
                                                             maximumLineCount: 1
+                                                            Accessible.ignored: true
                                                         }
 
                                                         // Visit time on right
@@ -5727,20 +6732,33 @@ Item {
                                                             color: root.dim
                                                             font.family: root.mono
                                                             font.pixelSize: px(12)
+                                                            Accessible.ignored: true
                                                         }
 
-                                                        // Small × on hover removes that single entry
+                                                        // Small × removes that single entry (visible on hover or keyboard focus)
                                                         Rectangle {
+                                                            id: histDelBtn
                                                             Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
                                                             width: px(24); height: px(24); radius: px(5)
-                                                            color: histDelArea.containsMouse ? root.card : "transparent"
-                                                            opacity: (histRowArea.containsMouse || histDelArea.containsMouse) ? 1.0 : 0.0
+                                                            color: (histDelArea.containsMouse || histDelBtn.activeFocus) ? root.card : "transparent"
+                                                            opacity: (histRowArea.containsMouse || histDelArea.containsMouse || histRow.activeFocus || histDelBtn.activeFocus) ? 1.0 : 0.0
+                                                            activeFocusOnTab: true
+                                                            onActiveFocusChanged: if (activeFocus) root.ensureVerticalVisible(historyScroll, historyPageCol, histRow)
+                                                            Keys.onReturnPressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
+                                                            Keys.onEnterPressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
+                                                            Keys.onSpacePressed: function(event) { root.removeHistoryEntry(modelData.url); event.accepted = true }
+                                                            Accessible.role: Accessible.Button
+                                                            Accessible.name: "Remove " + (modelData.title || modelData.url) + " from history"
+                                                            Accessible.focusable: true
+                                                            Accessible.focused: activeFocus
+                                                            Accessible.onPressAction: root.removeHistoryEntry(modelData.url)
                                                             Text {
                                                                 anchors.centerIn: parent
                                                                 textFormat: Text.PlainText
                                                                 text: "×"
                                                                 color: root.dim
                                                                 font.pixelSize: px(15)
+                                                                Accessible.ignored: true
                                                             }
                                                             MouseArea {
                                                                 id: histDelArea
@@ -5752,8 +6770,11 @@ Item {
                                                                     root.removeHistoryEntry(modelData.url)
                                                                 }
                                                             }
+                                                            Rectangle { visible: histDelBtn.activeFocus; anchors.fill: parent; radius: histDelBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                                         }
                                                     }
+
+                                                    Rectangle { visible: histRow.activeFocus; anchors.fill: parent; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                                 }
                                             }
                                         }
@@ -5770,16 +6791,29 @@ Item {
                     Layout.preferredWidth: px(300)
                     Layout.fillHeight: true
                     color: root.card; border.color: root.line
+                    Accessible.role: Accessible.Pane
+                    Accessible.name: "Verified Site Inspector"
 
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: px(10); spacing: px(8)
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { textFormat: Text.PlainText; text: "Verified Site Inspector"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: "Verified Site Inspector"; color: root.ink; font.bold: true; font.pixelSize: px(12); Layout.fillWidth: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
                             Rectangle {
+                                id: closeVerBtn
                                 width: px(20); height: px(20); radius: px(4); color: root.raised
-                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10) }
+                                activeFocusOnTab: root.verifiedDrawerOpen && root.activeTabHasSite
+                                Keys.onReturnPressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.verifiedDrawerOpen = false; if (verBadge && verBadge.visible) verBadge.forceActiveFocus(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Close Verified Site Inspector"
+                                Accessible.focusable: root.verifiedDrawerOpen && root.activeTabHasSite
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.verifiedDrawerOpen = false
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.verifiedDrawerOpen = false }
+                                Rectangle { visible: closeVerBtn.activeFocus; anchors.fill: parent; radius: closeVerBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                             }
                         }
 
@@ -5801,6 +6835,8 @@ Item {
                                         : (root.activeBadge.stale
                                             ? "Showing older version (verified against this name's previous record; current record is still loading or unavailable)"
                                             : "Unverified (no verified SHA-256 commitment loaded)")
+                                    Accessible.role: root.activeBadge.verified ? Accessible.StaticText : Accessible.AlertMessage
+                                    Accessible.name: text
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
@@ -5815,13 +6851,17 @@ Item {
                                             ? ("\nPending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
                                                 + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
                                             : "")
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
-                                Text { textFormat: Text.PlainText; text: "Security Policy"; color: root.dim; font.bold: true; font.pixelSize: px(11) }
+                                Text { textFormat: Text.PlainText; text: "Security Policy"; color: root.dim; font.bold: true; font.pixelSize: px(11); Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 3" }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                     color: root.dim; font.family: root.mono; font.pixelSize: px(10)
                                     text: "Zero JavaScript · Zero web engine · Zero external subresources · Verified site-local CSS/images/fonts only · Click-to-confirm https:// & downloads"
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
                                 Text {
                                     visible: root.activeTab && root.activeTab.staticDoc
@@ -5833,6 +6873,8 @@ Item {
                                             + "  ·  Images: " + Logic.toArray(root.activeTab.staticDoc.images).length
                                             + "  ·  Fonts: " + Logic.toArray(root.activeTab.staticDoc.fonts).length)
                                         : ""
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
                                 }
                             }
                         }
@@ -5845,10 +6887,13 @@ Item {
                 Layout.fillWidth: true
                 height: px(26)
                 color: root.card
+                Accessible.role: Accessible.StatusBar
+                Accessible.name: "Browser status"
 
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                     height: 1; color: root.line
+                    Accessible.ignored: true
                 }
 
                 RowLayout {
@@ -5874,6 +6919,8 @@ Item {
                             ? root.good : root.dim
                         font.family: root.mono
                         font.pixelSize: px(10)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Item { Layout.fillWidth: true }
                     Text {
@@ -5882,6 +6929,8 @@ Item {
                         color: root.dim
                         font.family: root.mono
                         font.pixelSize: px(10)
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                 }
             }
@@ -5908,6 +6957,8 @@ Item {
             radius: px(10)
             color: root.card
             border.color: root.line
+            Accessible.role: Accessible.PopupMenu
+            Accessible.name: "Browser menu"
 
             ColumnLayout {
                 id: mainMenuCol
@@ -5917,51 +6968,108 @@ Item {
 
                 // History (⌘Y)
                 Rectangle {
+                    id: menuHistItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mHistArea.containsMouse ? root.raised : "transparent"
+                    color: (mHistArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.down: menuFavItem
+                    KeyNavigation.up: menuSettingsItem
+                    Keys.onReturnPressed: function(event) { root.openHistoryPage(); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.openHistoryPage(); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.openHistoryPage(); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "History"
+                    Accessible.description: "Shortcut Ctrl+Y"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: root.openHistoryPage()
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "History"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
-                        Text { textFormat: Text.PlainText; text: "⌘Y"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                        Text { textFormat: Text.PlainText; text: "History"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
+                        Text { textFormat: Text.PlainText; text: "⌘Y"; color: root.dim; font.family: root.mono; font.pixelSize: px(11); Accessible.ignored: true }
                     }
                     MouseArea { id: mHistArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openHistoryPage() }
+                    Rectangle { visible: menuHistItem.activeFocus; anchors.fill: parent; radius: menuHistItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 // Favorites
                 Rectangle {
+                    id: menuFavItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mFavArea.containsMouse ? root.raised : "transparent"
+                    color: (mFavArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.up: menuHistItem
+                    KeyNavigation.down: menuDlItem
+                    Keys.onReturnPressed: function(event) { root.goHome(); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.goHome(); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.goHome(); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Favorites"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: root.goHome()
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Favorites"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Favorites"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
                     }
                     MouseArea { id: mFavArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.goHome() }
+                    Rectangle { visible: menuFavItem.activeFocus; anchors.fill: parent; radius: menuFavItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 // Downloads
                 Rectangle {
+                    id: menuDlItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mDlArea.containsMouse ? root.raised : "transparent"
+                    color: (mDlArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.up: menuFavItem
+                    KeyNavigation.down: menuFindItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false; event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false; event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false; event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Downloads"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Downloads"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
                     }
                     MouseArea {
                         id: mDlArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.closeAllPopups(); root.downloadsDrawerOpen = !root.downloadsDrawerOpen; root.settingsOpen = false; root.publishOpen = false }
                     }
+                    Rectangle { visible: menuDlItem.activeFocus; anchors.fill: parent; radius: menuDlItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
-                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3) }
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3); Accessible.ignored: true }
 
                 // Find (⌘F)
                 Rectangle {
+                    id: menuFindItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mFindArea.containsMouse ? root.raised : "transparent"
+                    color: (mFindArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.up: menuDlItem
+                    KeyNavigation.down: menuFilesItem.visible ? menuFilesItem : menuPubItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Find in Page"
+                    Accessible.description: "Shortcut Ctrl+F"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: {
+                        root.closeAllPopups()
+                        root.findOpen = true
+                        Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() })
+                    }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Find in Page"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
-                        Text { textFormat: Text.PlainText; text: "⌘F"; color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                        Text { textFormat: Text.PlainText; text: "Find in Page"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
+                        Text { textFormat: Text.PlainText; text: "⌘F"; color: root.dim; font.family: root.mono; font.pixelSize: px(11); Accessible.ignored: true }
                     }
                     MouseArea {
                         id: mFindArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -5971,52 +7079,92 @@ Item {
                             Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() })
                         }
                     }
+                    Rectangle { visible: menuFindItem.activeFocus; anchors.fill: parent; radius: menuFindItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 // Site Files (when current site has a file list)
                 Rectangle {
+                    id: menuFilesItem
                     visible: root.activeTabFiles.length > 0
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mFilesArea.containsMouse ? root.raised : "transparent"
+                    color: (mFilesArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen && visible
+                    KeyNavigation.up: menuFindItem
+                    KeyNavigation.down: menuPubItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Site Files (" + root.activeTabFiles.length + ")"
+                    Accessible.focusable: root.menuOpen && visible
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
-                        Text { textFormat: Text.PlainText; text: String(root.activeTabFiles.length); color: root.dim; font.family: root.mono; font.pixelSize: px(11) }
+                        Text { textFormat: Text.PlainText; text: "Site Files"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
+                        Text { textFormat: Text.PlainText; text: String(root.activeTabFiles.length); color: root.dim; font.family: root.mono; font.pixelSize: px(11); Accessible.ignored: true }
                     }
                     MouseArea {
                         id: mFilesArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen }
                     }
+                    Rectangle { visible: menuFilesItem.activeFocus; anchors.fill: parent; radius: menuFilesItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
-                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3) }
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; height: 1; color: root.line; Layout.topMargin: px(3); Layout.bottomMargin: px(3); Accessible.ignored: true }
 
                 // Publish
                 Rectangle {
+                    id: menuPubItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mPubArea.containsMouse ? root.raised : "transparent"
+                    color: (mPubArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.up: menuFilesItem.visible ? menuFilesItem : menuFindItem
+                    KeyNavigation.down: menuSettingsItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Publish Site"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Publish Site"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Publish Site"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
                     }
                     MouseArea {
                         id: mPubArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false }
                     }
+                    Rectangle { visible: menuPubItem.activeFocus; anchors.fill: parent; radius: menuPubItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 // Settings
                 Rectangle {
+                    id: menuSettingsItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
-                    color: mCfgArea.containsMouse ? root.raised : "transparent"
+                    color: (mCfgArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.menuOpen
+                    KeyNavigation.up: menuPubItem
+                    KeyNavigation.down: menuHistItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Settings"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
-                        Text { textFormat: Text.PlainText; text: "Settings"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Settings"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
                     }
                     MouseArea {
                         id: mCfgArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false }
                     }
+                    Rectangle { visible: menuSettingsItem.activeFocus; anchors.fill: parent; radius: menuSettingsItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
             }
         }
@@ -6032,6 +7180,8 @@ Item {
             color: root.card
             border.color: root.line
             clip: true
+            Accessible.role: Accessible.PopupMenu
+            Accessible.name: root.navDropdownMode === "forward" ? "Forward history" : "Back history"
 
             Flickable {
                 anchors.fill: parent; anchors.margins: px(6)
@@ -6044,15 +7194,39 @@ Item {
                     spacing: px(2)
 
                     Repeater {
+                        id: navDropRepeater
                         model: root.navDropdownItems
                         delegate: Rectangle {
                             id: navEntryRow
                             required property var modelData
+                            required property int index
                             readonly property string navAvatarUrl: modelData.isInternal ? "" : root.avatarUrlFor(modelData.name || modelData.url)
                             Layout.fillWidth: true
                             Layout.preferredHeight: px(36)
                             height: px(36); radius: px(6)
-                            color: navEntryArea.containsMouse ? root.raised : "transparent"
+                            color: (navEntryArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                            activeFocusOnTab: true
+                            Keys.onUpPressed: function(event) {
+                                var prevIdx = index > 0 ? (index - 1) : (navDropRepeater.count - 1)
+                                var prevItem = navDropRepeater.itemAt(prevIdx)
+                                if (prevItem) prevItem.forceActiveFocus()
+                                event.accepted = true
+                            }
+                            Keys.onDownPressed: function(event) {
+                                var nextIdx = (index + 1) < navDropRepeater.count ? (index + 1) : 0
+                                var nextItem = navDropRepeater.itemAt(nextIdx)
+                                if (nextItem) nextItem.forceActiveFocus()
+                                event.accepted = true
+                            }
+                            Keys.onReturnPressed: function(event) { root.jumpToTabHistoryIndex(modelData.index); event.accepted = true }
+                            Keys.onEnterPressed: function(event) { root.jumpToTabHistoryIndex(modelData.index); event.accepted = true }
+                            Keys.onSpacePressed: function(event) { root.jumpToTabHistoryIndex(modelData.index); event.accepted = true }
+                            Accessible.role: Accessible.MenuItem
+                            Accessible.name: modelData.title || modelData.address
+                            Accessible.description: modelData.address || ""
+                            Accessible.focusable: true
+                            Accessible.focused: activeFocus
+                            Accessible.onPressAction: root.jumpToTabHistoryIndex(modelData.index)
 
                             RowLayout {
                                 anchors.fill: parent
@@ -6064,6 +7238,7 @@ Item {
                                     width: px(18); height: px(18); radius: px(5)
                                     color: navAvatarImg.visible ? root.slate : Logic.siteColorForName(modelData.name || modelData.url || modelData.title)
                                     clip: true
+                                    Accessible.ignored: true
 
                                     Image {
                                         id: navAvatarImg
@@ -6074,6 +7249,7 @@ Item {
                                         asynchronous: true
                                         sourceSize.width: 64
                                         sourceSize.height: 64
+                                        Accessible.ignored: true
                                     }
 
                                     Text {
@@ -6084,6 +7260,7 @@ Item {
                                         color: "#ffffff"
                                         font.pixelSize: px(10)
                                         font.bold: true
+                                        Accessible.ignored: true
                                     }
                                 }
 
@@ -6095,6 +7272,7 @@ Item {
                                     elide: Text.ElideRight
                                     maximumLineCount: 1
                                     Layout.maximumWidth: px(160)
+                                    Accessible.ignored: true
                                 }
 
                                 Text {
@@ -6107,6 +7285,7 @@ Item {
                                     font.pixelSize: px(11)
                                     elide: Text.ElideMiddle
                                     maximumLineCount: 1
+                                    Accessible.ignored: true
                                 }
                             }
 
@@ -6117,6 +7296,7 @@ Item {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.jumpToTabHistoryIndex(modelData.index)
                             }
+                            Rectangle { visible: navEntryRow.activeFocus; anchors.fill: parent; radius: navEntryRow.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                         }
                     }
                 }
@@ -6133,6 +7313,8 @@ Item {
             radius: px(10)
             color: root.card
             border.color: root.line
+            Accessible.role: Accessible.PopupMenu
+            Accessible.name: "Favorite options"
 
             ColumnLayout {
                 id: tileMenuCol
@@ -6141,11 +7323,24 @@ Item {
                 spacing: px(2)
 
                 Rectangle {
+                    id: tileMenuNewTabItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
-                    color: tmNewTabArea.containsMouse ? root.raised : "transparent"
+                    color: (tmNewTabArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.tileMenuTarget !== null
+                    KeyNavigation.down: tileMenuRenItem
+                    KeyNavigation.up: tileMenuRmItem
+                    Keys.onReturnPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; root.closeAllPopups(); if (u) root.openNewTab(u, false); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; root.closeAllPopups(); if (u) root.openNewTab(u, false); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; root.closeAllPopups(); if (u) root.openNewTab(u, false); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Open in new tab"
+                    Accessible.focusable: root.tileMenuTarget !== null
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; root.closeAllPopups(); if (u) root.openNewTab(u, false) }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
                         textFormat: Text.PlainText; text: "Open in new tab"; color: root.ink; font.pixelSize: px(13)
+                        Accessible.ignored: true
                     }
                     MouseArea {
                         id: tmNewTabArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -6155,14 +7350,28 @@ Item {
                             if (targetUrl) root.openNewTab(targetUrl, false)
                         }
                     }
+                    Rectangle { visible: tileMenuNewTabItem.activeFocus; anchors.fill: parent; radius: tileMenuNewTabItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 Rectangle {
+                    id: tileMenuRenItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
-                    color: tmRenArea.containsMouse ? root.raised : "transparent"
+                    color: (tmRenArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.tileMenuTarget !== null
+                    KeyNavigation.up: tileMenuNewTabItem
+                    KeyNavigation.down: tileMenuRmItem
+                    Keys.onReturnPressed: function(event) { var target = root.tileMenuTarget; root.openRenameFavoriteDialog(target); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { var target = root.tileMenuTarget; root.openRenameFavoriteDialog(target); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { var target = root.tileMenuTarget; root.openRenameFavoriteDialog(target); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Rename"
+                    Accessible.focusable: root.tileMenuTarget !== null
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { var target = root.tileMenuTarget; root.openRenameFavoriteDialog(target) }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
                         textFormat: Text.PlainText; text: "Rename"; color: root.ink; font.pixelSize: px(13)
+                        Accessible.ignored: true
                     }
                     MouseArea {
                         id: tmRenArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -6171,14 +7380,28 @@ Item {
                             root.openRenameFavoriteDialog(target)
                         }
                     }
+                    Rectangle { visible: tileMenuRenItem.activeFocus; anchors.fill: parent; radius: tileMenuRenItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
                 Rectangle {
+                    id: tileMenuRmItem
                     Layout.fillWidth: true; Layout.preferredHeight: px(32); height: px(32); radius: px(6)
-                    color: tmRmArea.containsMouse ? root.raised : "transparent"
+                    color: (tmRmArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: root.tileMenuTarget !== null
+                    KeyNavigation.up: tileMenuRenItem
+                    KeyNavigation.down: tileMenuNewTabItem
+                    Keys.onReturnPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; if (u) root.removeBookmarkUrl(u); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; if (u) root.removeBookmarkUrl(u); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; if (u) root.removeBookmarkUrl(u); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Remove"
+                    Accessible.focusable: root.tileMenuTarget !== null
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { var u = root.tileMenuTarget ? root.tileMenuTarget.url : ""; if (u) root.removeBookmarkUrl(u) }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: px(10)
                         textFormat: Text.PlainText; text: "Remove"; color: root.alarm; font.pixelSize: px(13)
+                        Accessible.ignored: true
                     }
                     MouseArea {
                         id: tmRmArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -6187,6 +7410,7 @@ Item {
                             if (targetUrl) root.removeBookmarkUrl(targetUrl)
                         }
                     }
+                    Rectangle { visible: tileMenuRmItem.activeFocus; anchors.fill: parent; radius: tileMenuRmItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
             }
         }
@@ -6199,88 +7423,145 @@ Item {
 
             MouseArea { anchors.fill: parent; onClicked: root.addFavoriteOpen = false }
 
-            Rectangle {
+            FocusScope {
+                id: addFavDialogScope
                 anchors.centerIn: parent
                 width: Math.min(parent.width - px(48), px(420))
-                implicitHeight: addFavCol.implicitHeight + px(36)
-                radius: px(12)
-                color: root.card
-                border.color: root.line
+                height: addFavCol.implicitHeight + px(36)
+                Accessible.role: Accessible.Dialog
+                Accessible.name: "Add Favorite"
 
-                MouseArea { anchors.fill: parent }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: px(12)
+                    color: root.card
+                    border.color: root.line
 
-                ColumnLayout {
-                    id: addFavCol
-                    anchors.left: parent.left; anchors.right: parent.right
-                    anchors.top: parent.top; anchors.margins: px(18)
-                    spacing: px(10)
+                    MouseArea { anchors.fill: parent }
 
-                    Text { textFormat: Text.PlainText; text: "Add Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true }
+                    ColumnLayout {
+                        id: addFavCol
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.top: parent.top; anchors.margins: px(18)
+                        spacing: px(10)
 
-                    Text { textFormat: Text.PlainText; text: "Address"; color: root.dim; font.pixelSize: px(12) }
-                    Rectangle {
-                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: addFavUrlField.activeFocus ? root.brass : root.line
-                        TextInput {
-                            id: addFavUrlField
-                            anchors.fill: parent; anchors.margins: px(7)
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: root.ink; font.family: root.mono; font.pixelSize: px(13); selectByMouse: true
-                            text: root.addFavoriteUrlInput
-                            onTextEdited: { root.addFavoriteUrlInput = text; root.addFavoriteError = "" }
-                            onAccepted: root.submitAddFavorite()
+                        Text { textFormat: Text.PlainText; text: "Add Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
 
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: addFavUrlField.text.length === 0
-                                textFormat: Text.PlainText
-                                text: "lns://nameswallet"
-                                color: root.dim; font.family: root.mono; font.pixelSize: px(12)
+                        Text { textFormat: Text.PlainText; text: "Address"; color: root.dim; font.pixelSize: px(12); Accessible.ignored: true }
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate
+                            border.width: addFavUrlField.activeFocus ? 2 : 1
+                            border.color: addFavUrlField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: addFavUrlField
+                                anchors.fill: parent; anchors.margins: px(7)
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: root.ink; font.family: root.mono; font.pixelSize: px(13); selectByMouse: true
+                                activeFocusOnTab: root.addFavoriteOpen
+                                KeyNavigation.tab: addFavTitleField
+                                KeyNavigation.backtab: saveAddFavBtn
+                                text: root.addFavoriteUrlInput
+                                onTextEdited: { root.addFavoriteUrlInput = text; root.addFavoriteError = "" }
+                                onAccepted: root.submitAddFavorite()
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "Address"
+                                Accessible.editable: true
+                                Accessible.focusable: root.addFavoriteOpen
+                                Accessible.focused: activeFocus
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: addFavUrlField.text.length === 0
+                                    textFormat: Text.PlainText
+                                    text: "lns://nameswallet"
+                                    color: root.dim; font.family: root.mono; font.pixelSize: px(12)
+                                    Accessible.ignored: true
+                                }
                             }
                         }
-                    }
 
-                    Text { textFormat: Text.PlainText; text: "Title (optional)"; color: root.dim; font.pixelSize: px(12) }
-                    Rectangle {
-                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: addFavTitleField.activeFocus ? root.brass : root.line
-                        TextInput {
-                            id: addFavTitleField
-                            anchors.fill: parent; anchors.margins: px(7)
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: root.ink; font.pixelSize: px(13); selectByMouse: true
-                            text: root.addFavoriteTitleInput
-                            onTextEdited: root.addFavoriteTitleInput = text
-                            onAccepted: root.submitAddFavorite()
+                        Text { textFormat: Text.PlainText; text: "Title (optional)"; color: root.dim; font.pixelSize: px(12); Accessible.ignored: true }
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate
+                            border.width: addFavTitleField.activeFocus ? 2 : 1
+                            border.color: addFavTitleField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: addFavTitleField
+                                anchors.fill: parent; anchors.margins: px(7)
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: root.ink; font.pixelSize: px(13); selectByMouse: true
+                                activeFocusOnTab: root.addFavoriteOpen
+                                KeyNavigation.tab: cancelAddFavBtn
+                                KeyNavigation.backtab: addFavUrlField
+                                text: root.addFavoriteTitleInput
+                                onTextEdited: root.addFavoriteTitleInput = text
+                                onAccepted: root.submitAddFavorite()
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "Title (optional)"
+                                Accessible.editable: true
+                                Accessible.focusable: root.addFavoriteOpen
+                                Accessible.focused: activeFocus
 
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: addFavTitleField.text.length === 0
-                                textFormat: Text.PlainText
-                                text: "Names Wallet"
-                                color: root.dim; font.pixelSize: px(12)
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: addFavTitleField.text.length === 0
+                                    textFormat: Text.PlainText
+                                    text: "Names Wallet"
+                                    color: root.dim; font.pixelSize: px(12)
+                                    Accessible.ignored: true
+                                }
                             }
                         }
-                    }
 
-                    Text {
-                        visible: root.addFavoriteError.length > 0
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.addFavoriteError
-                        color: root.alarm; font.pixelSize: px(12)
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
-                        Item { Layout.fillWidth: true }
-                        Rectangle {
-                            implicitWidth: cancelAddFavTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
-                            Text { id: cancelAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.addFavoriteOpen = false }
+                        Text {
+                            visible: root.addFavoriteError.length > 0
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: root.addFavoriteError
+                            color: root.alarm; font.pixelSize: px(12)
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: text
                         }
-                        Rectangle {
-                            implicitWidth: saveAddFavTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
-                            Text { id: saveAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Add"; color: root.slate; font.bold: true; font.pixelSize: px(13) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitAddFavorite() }
+
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                id: cancelAddFavBtn
+                                implicitWidth: cancelAddFavTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
+                                activeFocusOnTab: root.addFavoriteOpen
+                                KeyNavigation.tab: saveAddFavBtn
+                                KeyNavigation.backtab: addFavTitleField
+                                Keys.onReturnPressed: function(event) { root.addFavoriteOpen = false; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.addFavoriteOpen = false; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.addFavoriteOpen = false; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Cancel"
+                                Accessible.focusable: root.addFavoriteOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.addFavoriteOpen = false
+                                Text { id: cancelAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.addFavoriteOpen = false }
+                                Rectangle { visible: cancelAddFavBtn.activeFocus; anchors.fill: parent; radius: cancelAddFavBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                            Rectangle {
+                                id: saveAddFavBtn
+                                implicitWidth: saveAddFavTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
+                                activeFocusOnTab: root.addFavoriteOpen
+                                KeyNavigation.tab: addFavUrlField
+                                KeyNavigation.backtab: cancelAddFavBtn
+                                Keys.onReturnPressed: function(event) { root.submitAddFavorite(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.submitAddFavorite(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.submitAddFavorite(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Add favorite"
+                                Accessible.focusable: root.addFavoriteOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.submitAddFavorite()
+                                Text { id: saveAddFavTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Add"; color: root.slate; font.bold: true; font.pixelSize: px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitAddFavorite() }
+                                Rectangle { visible: saveAddFavBtn.activeFocus; anchors.fill: parent; radius: saveAddFavBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
                         }
                     }
                 }
@@ -6295,49 +7576,92 @@ Item {
 
             MouseArea { anchors.fill: parent; onClicked: root.renameFavoriteTarget = null }
 
-            Rectangle {
+            FocusScope {
+                id: renameFavDialogScope
                 anchors.centerIn: parent
                 width: Math.min(parent.width - px(48), px(380))
-                implicitHeight: renFavCol.implicitHeight + px(36)
-                radius: px(12)
-                color: root.card
-                border.color: root.line
+                height: renFavCol.implicitHeight + px(36)
+                Accessible.role: Accessible.Dialog
+                Accessible.name: "Rename Favorite"
 
-                MouseArea { anchors.fill: parent }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: px(12)
+                    color: root.card
+                    border.color: root.line
 
-                ColumnLayout {
-                    id: renFavCol
-                    anchors.left: parent.left; anchors.right: parent.right
-                    anchors.top: parent.top; anchors.margins: px(18)
-                    spacing: px(10)
+                    MouseArea { anchors.fill: parent }
 
-                    Text { textFormat: Text.PlainText; text: "Rename Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true }
+                    ColumnLayout {
+                        id: renFavCol
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.top: parent.top; anchors.margins: px(18)
+                        spacing: px(10)
 
-                    Rectangle {
-                        Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate; border.color: renameFavField.activeFocus ? root.brass : root.line
-                        TextInput {
-                            id: renameFavField
-                            anchors.fill: parent; anchors.margins: px(7)
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: root.ink; font.pixelSize: px(13); selectByMouse: true
-                            text: root.renameFavoriteInput
-                            onTextEdited: root.renameFavoriteInput = text
-                            onAccepted: root.submitRenameFavorite()
-                        }
-                    }
+                        Text { textFormat: Text.PlainText; text: "Rename Favorite"; color: root.ink; font.pixelSize: px(16); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
 
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
-                        Item { Layout.fillWidth: true }
                         Rectangle {
-                            implicitWidth: cancelRenTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
-                            Text { id: cancelRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.renameFavoriteTarget = null }
+                            Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(7); color: root.slate
+                            border.width: renameFavField.activeFocus ? 2 : 1
+                            border.color: renameFavField.activeFocus ? root.focusRing : root.line
+                            TextInput {
+                                id: renameFavField
+                                anchors.fill: parent; anchors.margins: px(7)
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: root.ink; font.pixelSize: px(13); selectByMouse: true
+                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                KeyNavigation.tab: cancelRenFavBtn
+                                KeyNavigation.backtab: saveRenFavBtn
+                                text: root.renameFavoriteInput
+                                onTextEdited: root.renameFavoriteInput = text
+                                onAccepted: root.submitRenameFavorite()
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "Favorite title"
+                                Accessible.editable: true
+                                Accessible.focusable: root.renameFavoriteTarget !== null
+                                Accessible.focused: activeFocus
+                            }
                         }
-                        Rectangle {
-                            implicitWidth: saveRenTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
-                            Text { id: saveRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(13) }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitRenameFavorite() }
+
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.topMargin: px(4); spacing: px(8)
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                id: cancelRenFavBtn
+                                implicitWidth: cancelRenTxt.implicitWidth + px(20); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.raised; border.color: root.line
+                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                KeyNavigation.tab: saveRenFavBtn
+                                KeyNavigation.backtab: renameFavField
+                                Keys.onReturnPressed: function(event) { root.renameFavoriteTarget = null; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.renameFavoriteTarget = null; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.renameFavoriteTarget = null; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Cancel"
+                                Accessible.focusable: root.renameFavoriteTarget !== null
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.renameFavoriteTarget = null
+                                Text { id: cancelRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Cancel"; color: root.ink; font.pixelSize: px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.renameFavoriteTarget = null }
+                                Rectangle { visible: cancelRenFavBtn.activeFocus; anchors.fill: parent; radius: cancelRenFavBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                            Rectangle {
+                                id: saveRenFavBtn
+                                implicitWidth: saveRenTxt.implicitWidth + px(24); Layout.preferredWidth: implicitWidth; Layout.preferredHeight: px(32); height: px(32); radius: px(7); color: root.brass
+                                activeFocusOnTab: root.renameFavoriteTarget !== null
+                                KeyNavigation.tab: renameFavField
+                                KeyNavigation.backtab: cancelRenFavBtn
+                                Keys.onReturnPressed: function(event) { root.submitRenameFavorite(); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.submitRenameFavorite(); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.submitRenameFavorite(); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Save favorite name"
+                                Accessible.focusable: root.renameFavoriteTarget !== null
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.submitRenameFavorite()
+                                Text { id: saveRenTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Save"; color: root.slate; font.bold: true; font.pixelSize: px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitRenameFavorite() }
+                                Rectangle { visible: saveRenFavBtn.activeFocus; anchors.fill: parent; radius: saveRenFavBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
                         }
                     }
                 }

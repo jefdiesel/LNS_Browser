@@ -221,6 +221,22 @@ import {
   STORAGE_PEER_REDIAL_MS,
   storagePeersKey,
 } from "./qml/logic.mjs";
+import {
+  computeEnsureVisibleX,
+  computeEnsureVisibleY,
+  computeNodeAccessibleInfo,
+  computeScrollTargetY,
+  computeTableCellHeaders,
+  extractHtmlLang,
+  extractInlineLinks,
+  extractNodePlainText,
+  focusRingColor,
+  focusRingInnerColor,
+  formatBadgeAccessibleInfo,
+  headingLevelForTag,
+  highlightFocusedRichLink,
+  normalizeQtLocaleName,
+} from "./qml/logic.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2808,4 +2824,257 @@ test("RECHECK-FIXES3 N3: the name record's bio is stripped of BiDi/control chara
   assert.ok(info.bio.startsWith("Hi evil there"));
   assert.ok(info.bio.length <= 500);
   assert.equal(extractSiteInfo({ texts: { bio: 42 } }, "x").bio, "");
+});
+
+// ── Accessibility Steps 1 & 2 (Keyboard Access + Screen Readers) ────────
+
+test("A11y: focus ring colors, html lang extraction, and Qt locale normalization", () => {
+  assert.equal(focusRingColor(true), "#ffd166");
+  assert.equal(focusRingColor(false), "#0055ff");
+  assert.equal(focusRingInnerColor(true), "#0f172a");
+  assert.equal(focusRingInnerColor(false), "#ffffff");
+
+  assert.equal(extractHtmlLang('<!doctype html><html lang="en-US"><body></body></html>'), "en-US");
+  assert.equal(extractHtmlLang("<HTML dir='rtl' LANG='fr'><body></body></html>"), "fr");
+  assert.equal(extractHtmlLang("<html><body>no lang</body></html>"), "");
+  assert.equal(extractHtmlLang('<html lang="en;drop table"><body></body></html>'), "");
+
+  assert.equal(normalizeQtLocaleName("en"), "en");
+  assert.equal(normalizeQtLocaleName("fr-CA"), "fr_CA");
+  assert.equal(normalizeQtLocaleName("zh-Hans-CN"), "zh_Hans_CN");
+  assert.equal(normalizeQtLocaleName(""), "");
+  assert.equal(normalizeQtLocaleName("not valid!"), "");
+  assert.equal(normalizeQtLocaleName("a".repeat(40)), "");
+
+  // Fallback static tree carries lang
+  const fb = buildFallbackStaticTree('<!doctype html><html lang="de"><body><p>Hallo</p></body></html>', "lns://demo", "/", "light");
+  assert.equal(fb.lang, "de");
+});
+
+test("A11y: heading levels, plain text extraction, and inline links + focused link highlight", () => {
+  assert.equal(headingLevelForTag("h1"), 1);
+  assert.equal(headingLevelForTag("H6"), 6);
+  assert.equal(headingLevelForTag("h7"), 0);
+  assert.equal(headingLevelForTag("p"), 0);
+
+  const mixedNode = {
+    kind: "text",
+    tag: "p",
+    href: null,
+    runs: [
+      { text: "Visit ", href: null },
+      { text: "Logos ", href: "lns://logos" },
+      { text: "Home", href: "lns://logos" },
+      { text: " or ", href: null },
+      { text: "→", href: "lns://next", aria_label: "Next page" },
+      { text: ".", href: null },
+    ],
+    rich_html:
+      'Visit <a href="lns://logos" style="color:#2563eb;text-decoration:underline">Logos </a><a href="lns://logos" style="color:#2563eb;font-weight:700">Home</a> or <a href="lns://next" style="color:#2563eb">→</a>.',
+  };
+
+  assert.equal(extractNodePlainText(mixedNode), "Visit Logos Home or →.");
+  const links = extractInlineLinks(mixedNode);
+  assert.equal(links.length, 2);
+  assert.equal(links[0].href, "lns://logos");
+  assert.equal(links[0].label, "Logos Home");
+  assert.equal(links[1].href, "lns://next");
+  assert.equal(links[1].label, "Next page");
+
+  // Single-link text node returns no separate inline links (handled on the node itself)
+  const singleLinkNode = {
+    kind: "text",
+    tag: "a",
+    href: "lns://jef",
+    runs: [{ text: "Jef", href: "lns://jef" }],
+    rich_html: "Jef",
+  };
+  assert.deepEqual(extractInlineLinks(singleLinkNode), []);
+
+  // Focusing link 0 highlights BOTH adjacent <a> fragments for lns://logos, leaving lns://next untouched
+  const hl0Light = highlightFocusedRichLink(mixedNode, 0, false);
+  assert.equal((hl0Light.match(/background-color:#0055ff;color:#ffffff/g) || []).length, 2);
+  assert.ok(hl0Light.includes('<a href="lns://next" style="color:#2563eb">→</a>'));
+
+  // Focusing link 1 highlights only lns://next in dark mode colors
+  const hl1Dark = highlightFocusedRichLink(mixedNode, 1, true);
+  assert.equal((hl1Dark.match(/background-color:#ffd166;color:#0f172a/g) || []).length, 1);
+  assert.ok(hl1Dark.includes('<a href="lns://logos" style="color:#2563eb;text-decoration:underline">Logos </a>'));
+
+  // Negative index returns original rich_html unchanged
+  assert.equal(highlightFocusedRichLink(mixedNode, -1, false), mixedNode.rich_html);
+});
+
+test("A11y: computeNodeAccessibleInfo covers headings, links, images, SVGs, lists, details, and tables with headers", () => {
+  // Headings h1..h6
+  const h2 = computeNodeAccessibleInfo({ kind: "text", tag: "h2", runs: [{ text: "3.1 Goals" }] });
+  assert.equal(h2.roleKey, "heading");
+  assert.equal(h2.name, "3.1 Goals");
+  assert.equal(h2.description, "Heading level 2");
+  assert.equal(h2.headingLevel, 2);
+
+  // Links: link text vs aria-label vs inherited parentHref deduplication
+  const linkByText = computeNodeAccessibleInfo({ kind: "box", tag: "a", href: "lns://demo/about", children: [{ kind: "text", runs: [{ text: "About us" }] }] });
+  assert.equal(linkByText.roleKey, "link");
+  assert.equal(linkByText.name, "About us");
+  assert.equal(linkByText.isLink, true);
+
+  const linkByAria = computeNodeAccessibleInfo({ kind: "box", tag: "a", href: "lns://demo/", aria_label: "Home page", children: [{ kind: "svg", ops: [] }] });
+  assert.equal(linkByAria.roleKey, "link");
+  assert.equal(linkByAria.name, "Home page");
+
+  const childTextInLinkBox = computeNodeAccessibleInfo(
+    { kind: "text", tag: "a", href: "lns://demo/about", runs: [{ text: "About us", href: "lns://demo/about" }] },
+    { parentHref: "lns://demo/about" },
+  );
+  assert.equal(childTextInLinkBox.isLink, false);
+  assert.equal(childTextInLinkBox.ignored, true);
+
+  // Images: alt text, missing alt -> "image", explicit empty alt="" -> decorative ignored
+  const imgAlt = computeNodeAccessibleInfo({ kind: "image", tag: "img", alt: "Sunset over harbor" });
+  assert.equal(imgAlt.roleKey, "graphic");
+  assert.equal(imgAlt.name, "Sunset over harbor");
+  assert.equal(imgAlt.ignored, false);
+
+  const imgMissingAlt = computeNodeAccessibleInfo({ kind: "image", tag: "img", alt: null });
+  assert.equal(imgMissingAlt.roleKey, "graphic");
+  assert.equal(imgMissingAlt.name, "image");
+  assert.equal(imgMissingAlt.ignored, false);
+
+  const imgDecorative = computeNodeAccessibleInfo({ kind: "image", tag: "img", alt: "" });
+  assert.equal(imgDecorative.roleKey, "graphic");
+  assert.equal(imgDecorative.ignored, true);
+
+  // SVG keeps aria-label (via alt or aria_label) and falls back to "image" when missing
+  const svgLabel = computeNodeAccessibleInfo({ kind: "svg", tag: "svg", alt: "HELLO WORLD" });
+  assert.equal(svgLabel.roleKey, "graphic");
+  assert.equal(svgLabel.name, "HELLO WORLD");
+  assert.equal(svgLabel.ignored, false);
+
+  const svgUnlabeled = computeNodeAccessibleInfo({ kind: "svg", tag: "svg", alt: null });
+  assert.equal(svgUnlabeled.roleKey, "graphic");
+  assert.equal(svgUnlabeled.name, "image");
+
+  // Standalone SVG patched via patchStaticTreeImages preserves aria-label/alt
+  const patchedSvgDoc = patchStaticDocAssets(
+    { root: { kind: "image", tag: "img", src_path: "/logo.svg", alt: null, children: [] }, fonts: [] },
+    { "/logo.svg": { kind: "svg", alt: "Brand Mark", ops: [{ op: "rect", fill: "#000" }] } },
+    null,
+  );
+  assert.equal(patchedSvgDoc.root.kind, "svg");
+  assert.equal(patchedSvgDoc.root.alt, "Brand Mark");
+  assert.equal(patchedSvgDoc.root.aria_label, "Brand Mark");
+
+  // Paragraphs, lists, list items, details
+  assert.equal(computeNodeAccessibleInfo({ kind: "text", tag: "p", runs: [{ text: "Hello" }] }).roleKey, "paragraph");
+  assert.equal(computeNodeAccessibleInfo({ kind: "box", tag: "ul", children: [] }).roleKey, "list");
+  assert.equal(computeNodeAccessibleInfo({ kind: "box", tag: "ol", children: [] }).name, "Ordered list");
+  const li = computeNodeAccessibleInfo({ kind: "box", tag: "li", children: [{ kind: "text", runs: [{ text: "Item A" }] }] });
+  assert.equal(li.roleKey, "listItem");
+  assert.equal(li.name, "Item A");
+
+  const detCollapsed = computeNodeAccessibleInfo(
+    { kind: "details", tag: "details", summary: { kind: "text", tag: "summary", runs: [{ text: "FAQ" }] }, children: [] },
+    { detailsExpanded: false },
+  );
+  assert.equal(detCollapsed.roleKey, "button");
+  assert.equal(detCollapsed.name, "FAQ");
+  assert.match(detCollapsed.description, /Collapsed/);
+
+  const detExpanded = computeNodeAccessibleInfo(
+    { kind: "details", tag: "details", summary: { kind: "text", tag: "summary", runs: [{ text: "FAQ" }] }, children: [] },
+    { detailsExpanded: true },
+  );
+  assert.match(detExpanded.description, /Expanded/);
+
+  // Tables: column and row headers associated with td cells
+  const tableNode = {
+    kind: "table",
+    tag: "table",
+    children: [
+      {
+        kind: "box",
+        tag: "tr",
+        children: [
+          { kind: "box", tag: "th", children: [{ kind: "text", runs: [{ text: "Feature" }] }] },
+          { kind: "box", tag: "th", children: [{ kind: "text", runs: [{ text: "Status" }] }] },
+        ],
+      },
+      {
+        kind: "box",
+        tag: "tr",
+        children: [
+          { kind: "box", tag: "td", children: [{ kind: "text", runs: [{ text: "Keyboard" }] }] },
+          { kind: "box", tag: "td", children: [{ kind: "text", runs: [{ text: "Done" }] }] },
+        ],
+      },
+    ],
+  };
+  const headers = computeTableCellHeaders(tableNode);
+  assert.deepEqual(headers.colHeaders, ["Feature", "Status"]);
+  assert.equal(headers.rows[0][0].isHeader, true);
+  assert.equal(headers.rows[0][0].isRowHeader, false);
+  assert.equal(headers.rows[1][0].headerText, "Feature");
+  assert.equal(headers.rows[1][1].headerText, "Status");
+
+  const tdCellInfo = computeNodeAccessibleInfo(tableNode.children[1].children[0], {
+    tableHeaderText: headers.rows[1][0].headerText,
+  });
+  assert.equal(tdCellInfo.roleKey, "cell");
+  assert.equal(tdCellInfo.name, "Feature: Keyboard");
+  assert.equal(tdCellInfo.description, "Column: Feature");
+});
+
+test("A11y: verified/unverified badge descriptions and keyboard scroll math", () => {
+  const verified = formatBadgeAccessibleInfo({ visible: true, verified: true, label: "✓" }, { mode: "links", onChainVerified: false });
+  assert.equal(verified.name, "Verified");
+  assert.equal(verified.isAlert, false);
+
+  const onChain = formatBadgeAccessibleInfo({ visible: true, verified: true, label: "✓ ON CHAIN" }, { mode: "onchain-page", onChainVerified: true });
+  assert.equal(onChain.name, "Verified on chain");
+
+  const unverified = formatBadgeAccessibleInfo({ visible: true, verified: false, label: "UNVERIFIED" }, { loading: false });
+  assert.equal(unverified.name, "Unverified");
+  assert.equal(unverified.isAlert, true);
+
+  const stale = formatBadgeAccessibleInfo({ visible: true, verified: false, stale: true, label: "older version" }, {});
+  assert.equal(stale.name, "Older cached version");
+  assert.equal(stale.isAlert, true);
+
+  // Scroll actions clamp to [0, maxY]
+  assert.equal(computeScrollTargetY(100, 2000, 600, "lineDown"), 148);
+  assert.equal(computeScrollTargetY(100, 2000, 600, "lineUp"), 52);
+  assert.equal(computeScrollTargetY(20, 2000, 600, "lineUp"), 0);
+  assert.equal(computeScrollTargetY(0, 2000, 600, "pageDown"), 510);
+  assert.equal(computeScrollTargetY(600, 2000, 600, "pageUp"), 90);
+  assert.equal(computeScrollTargetY(500, 2000, 600, "home"), 0);
+  assert.equal(computeScrollTargetY(500, 2000, 600, "end"), 1400);
+  assert.equal(computeScrollTargetY(0, 400, 600, "end"), 0);
+
+  // Ensure-visible keeps already-visible items still and scrolls minimally otherwise
+  assert.equal(computeEnsureVisibleY(200, 300, 40, 2000, 600, 24), 200);
+  assert.equal(computeEnsureVisibleY(200, 100, 40, 2000, 600, 24), 76);
+  assert.equal(computeEnsureVisibleY(200, 900, 40, 2000, 600, 24), 364);
+  assert.equal(computeEnsureVisibleX(0, 500, 140, 1200, 400, 12), 252);
+});
+
+test("A11y: QML views wire activeFocusOnTab, focus rings, keyboard scrolling, Escape from address bar, and Accessible roles", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+
+  assert.ok(mainQml.includes("function leaveAddressBar()"), "Main.qml must support Escape leaving the address bar");
+  assert.ok(mainQml.includes("activeFocusOnTab:"), "Main.qml chrome controls must participate in Tab order");
+  assert.ok(mainQml.includes("Accessible.AlertMessage"), "Main.qml error cards/banners must use alert role");
+  assert.ok(mainQml.includes("Logic.formatBadgeAccessibleInfo"), "Main.qml verified/unverified badge must compute accessible label");
+  assert.ok(mainQml.includes("FocusScope"), "Main.qml dialogs must scope keyboard focus");
+
+  assert.ok(pageQml.includes("Qt.Key_PageDown") && pageQml.includes("Qt.Key_Home") && pageQml.includes("Qt.Key_End"), "StaticPage.qml must handle keyboard scrolling keys");
+  assert.ok(pageQml.includes("locale:") && pageQml.includes("Qt.locale("), "StaticPage.qml must honour page lang via Control.locale");
+  assert.ok(pageQml.includes("Accessible.Document"), "StaticPage.qml must expose Document role");
+
+  assert.ok(nodeQml.includes("Logic.computeNodeAccessibleInfo"), "StaticNode.qml must compute Accessible roles/names from render tree");
+  assert.ok(nodeQml.includes("Logic.extractInlineLinks"), "StaticNode.qml must expose inline links for keyboard Tab and screen readers");
+  assert.ok(nodeQml.includes("Logic.computeTableCellHeaders"), "StaticNode.qml must pass table header text to td cells");
+  assert.ok(nodeQml.includes("Accessible.Heading") && nodeQml.includes("Accessible.Link") && nodeQml.includes("Accessible.Graphic"), "StaticNode.qml must map semantic roles");
 });

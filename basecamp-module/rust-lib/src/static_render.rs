@@ -469,6 +469,7 @@ impl ResolvedStyle {
 pub struct TextRun {
     pub text: String,
     pub href: Option<String>,
+    pub aria_label: Option<String>,
     pub color: String,
     pub bg_color: Option<String>,
     pub font_family: String,
@@ -487,6 +488,7 @@ impl TextRun {
         json!({
             "text": self.text,
             "href": self.href,
+            "aria_label": self.aria_label,
             "color": self.color,
             "bg_color": self.bg_color,
             "font_family": self.font_family,
@@ -508,6 +510,7 @@ pub struct RenderNode {
     pub tag: String,
     pub style: Box<ResolvedStyle>,
     pub href: Option<String>,
+    pub aria_label: Option<String>,
     pub list_marker: Option<String>,
     pub children: Vec<RenderNode>,
     pub runs: Vec<TextRun>,
@@ -550,6 +553,7 @@ impl RenderNode {
             tag: tag.to_owned(),
             style: Box::new(style),
             href: None,
+            aria_label: None,
             list_marker: None,
             children: Vec::new(),
             runs: Vec::new(),
@@ -603,6 +607,7 @@ impl RenderNode {
             "tag": self.tag,
             "style": self.style.to_json(),
             "href": self.href,
+            "aria_label": self.aria_label,
             "list_marker": self.list_marker,
             "children": children,
             "runs": runs,
@@ -661,6 +666,7 @@ impl RenderNode {
 pub struct StaticDocument {
     pub version: u32,
     pub title: Option<String>,
+    pub lang: Option<String>,
     pub viewport_width: f64,
     pub color_scheme: String,
     pub truncated: bool,
@@ -729,6 +735,7 @@ impl StaticDocument {
         json!({
             "version": self.version,
             "title": self.title,
+            "lang": self.lang,
             "viewport_width": self.viewport_width,
             "color_scheme": self.color_scheme,
             "truncated": self.truncated,
@@ -765,6 +772,7 @@ impl StaticDocument {
         msg.runs.push(TextRun {
             text: "This page could not be rendered.".to_owned(),
             href: None,
+            aria_label: None,
             color: page_color.clone(),
             bg_color: None,
             font_family: "sans-serif".to_owned(),
@@ -781,6 +789,7 @@ impl StaticDocument {
         Self {
             version: 1,
             title: None,
+            lang: None,
             viewport_width: vp_w,
             color_scheme: opts.color_scheme.as_str().to_owned(),
             truncated: true,
@@ -946,6 +955,7 @@ fn render_static_html_inner(
     StaticDocument {
         version: 1,
         title: parsed.title,
+        lang: parsed.lang,
         viewport_width: vp_w,
         color_scheme: opts.color_scheme.as_str().to_owned(),
         truncated,
@@ -1025,6 +1035,7 @@ struct DomNode {
     classes: Vec<String>,
     inline_style: Option<String>,
     href: Option<String>,
+    aria_label: Option<String>,
     src: Option<String>,
     alt: Option<String>,
     width_attr: Option<u32>,
@@ -1041,10 +1052,25 @@ struct ParsedDom {
     html_idx: usize,
     body_idx: usize,
     title: Option<String>,
+    lang: Option<String>,
     stylesheet_refs: Vec<SiteAssetRef>,
     css_chunks: Vec<(String, String)>,
     has_svg: bool,
     truncated: bool,
+}
+
+fn sanitize_lang_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 35 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn is_allowed_tag(tag: &str) -> bool {
@@ -1089,6 +1115,7 @@ fn new_element_node(parent: Option<usize>, tag: &str) -> DomNode {
         classes: Vec::new(),
         inline_style: None,
         href: None,
+        aria_label: None,
         src: None,
         alt: None,
         width_attr: None,
@@ -1169,6 +1196,13 @@ fn apply_element_attrs(node: &mut DomNode, attrs: &str) {
     if node.tag == "details" {
         node.open_attr = has_attr_flag(attrs, "open");
     }
+    if let Some(label) = extract_attr(attrs, "aria-label") {
+        let dec = decode_entities(&label);
+        let clean = crate::links::clean_display_text(&dec, MAX_TITLE);
+        if !clean.is_empty() {
+            node.aria_label = Some(clean);
+        }
+    }
     node.raw_attrs = attrs.to_owned();
 }
 
@@ -1224,6 +1258,7 @@ fn parse_html_dom(
         classes: Vec::new(),
         inline_style: None,
         href: None,
+        aria_label: None,
         src: None,
         alt: None,
         width_attr: None,
@@ -1245,6 +1280,7 @@ fn parse_html_dom(
     let mut stack: Vec<usize> = vec![body_idx];
     let mut in_head = false;
     let mut title: Option<String> = None;
+    let mut lang: Option<String> = None;
     let mut stylesheet_refs: Vec<SiteAssetRef> = Vec::new();
     let mut seen_sheets: HashSet<String> = HashSet::new();
     let mut css_chunks: Vec<(String, String)> = Vec::new();
@@ -1274,6 +1310,7 @@ fn parse_html_dom(
                         classes: Vec::new(),
                         inline_style: None,
                         href: None,
+                        aria_label: None,
                         src: None,
                         alt: None,
                         width_attr: None,
@@ -1418,6 +1455,11 @@ fn parse_html_dom(
         if tag_name == "html" {
             if !is_close {
                 apply_element_attrs(&mut nodes[html_idx], attrs);
+                if lang.is_none() {
+                    if let Some(raw_lang) = extract_attr(attrs, "lang") {
+                        lang = sanitize_lang_tag(&decode_entities(&raw_lang));
+                    }
+                }
             }
             continue;
         }
@@ -1514,6 +1556,7 @@ fn parse_html_dom(
         html_idx,
         body_idx,
         title,
+        lang,
         stylesheet_refs,
         css_chunks,
         has_svg,
@@ -4488,6 +4531,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     let mut rn = RenderNode::empty_box("img", style);
     rn.kind = "image".to_owned();
     rn.href = inherited_href.map(ToOwned::to_owned);
+    rn.aria_label = node.aria_label.clone();
     rn.data_uri = data_uri;
     rn.src_cid = src_cid;
     rn.src_path = src_path;
@@ -4531,6 +4575,7 @@ fn resolve_svg_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     let mut rn = RenderNode::empty_box("svg", style);
     rn.kind = "svg".to_owned();
     rn.href = inherited_href.map(ToOwned::to_owned);
+    rn.aria_label = node.aria_label.clone().or_else(|| block.alt.clone());
     rn.alt = block.alt;
     rn.natural_width = block.width;
     rn.natural_height = block.height;
@@ -4693,6 +4738,7 @@ fn build_rich_html_from_runs(
 fn collect_inline_runs(
     node_idx: usize,
     inherited_href: Option<&str>,
+    inherited_aria_label: Option<&str>,
     preserve_ws: bool,
     runs: &mut Vec<TextRun>,
     ctx: &mut BuildCtx,
@@ -4715,6 +4761,7 @@ fn collect_inline_runs(
         runs.push(TextRun {
             text: transformed,
             href: inherited_href.map(ToOwned::to_owned),
+            aria_label: inherited_aria_label.map(ToOwned::to_owned),
             color: style.color.clone(),
             bg_color: None,
             font_family: style.font_family.clone(),
@@ -4734,6 +4781,7 @@ fn collect_inline_runs(
         runs.push(TextRun {
             text: "\n".to_owned(),
             href: inherited_href.map(ToOwned::to_owned),
+            aria_label: inherited_aria_label.map(ToOwned::to_owned),
             color: style.color.clone(),
             bg_color: None,
             font_family: style.font_family.clone(),
@@ -4750,6 +4798,7 @@ fn collect_inline_runs(
     }
 
     let mut active_href = inherited_href.map(ToOwned::to_owned);
+    let mut active_aria_label = inherited_aria_label.map(ToOwned::to_owned);
     if node.tag == "a" {
         if let Some(ref raw_h) = node.href {
             if let Some(safe) = resolve_safe_link(raw_h, ctx.site_base, ctx.current_path) {
@@ -4761,8 +4810,13 @@ fn collect_inline_runs(
                     }
                 }
                 active_href = Some(safe);
+                if node.aria_label.is_some() {
+                    active_aria_label = node.aria_label.clone();
+                }
             }
         }
+    } else if node.aria_label.is_some() && active_aria_label.is_none() {
+        active_aria_label = node.aria_label.clone();
     }
 
     let is_code = node.tag == "code";
@@ -4770,7 +4824,14 @@ fn collect_inline_runs(
     let start_len = runs.len();
     let children = node.children.clone();
     for ch in children {
-        collect_inline_runs(ch, active_href.as_deref(), preserve_ws, runs, ctx);
+        collect_inline_runs(
+            ch,
+            active_href.as_deref(),
+            active_aria_label.as_deref(),
+            preserve_ws,
+            runs,
+            ctx,
+        );
     }
     if inline_bg.is_some() || is_code {
         for r in &mut runs[start_len..] {
@@ -4850,6 +4911,12 @@ fn build_box_node(
     let mut ol_counter: usize = 0;
     let text_child_style = ResolvedStyle::text_child_of(&style);
     let box_handles_href = active_href.as_deref();
+    let node_aria_label = node.aria_label.clone();
+    let inherited_link_label = if node.tag == "a" {
+        node_aria_label.as_deref()
+    } else {
+        None
+    };
 
     let dom_children = node.children.clone();
     for ch_idx in dom_children {
@@ -4863,7 +4930,14 @@ fn build_box_node(
             if is_flex_or_grid && ch.text.trim().is_empty() {
                 continue;
             }
-            collect_inline_runs(ch_idx, active_href.as_deref(), preserve_ws, &mut pending_runs, ctx);
+            collect_inline_runs(
+                ch_idx,
+                active_href.as_deref(),
+                inherited_link_label,
+                preserve_ws,
+                &mut pending_runs,
+                ctx,
+            );
             continue;
         }
 
@@ -4923,7 +4997,14 @@ fn build_box_node(
             && !contains_block_or_media_child(ch_idx, ctx);
 
         if treat_as_inline {
-            collect_inline_runs(ch_idx, active_href.as_deref(), preserve_ws, &mut pending_runs, ctx);
+            collect_inline_runs(
+                ch_idx,
+                active_href.as_deref(),
+                inherited_link_label,
+                preserve_ws,
+                &mut pending_runs,
+                ctx,
+            );
             continue;
         }
 
@@ -4970,11 +5051,15 @@ fn build_box_node(
         let mut only = out_children.remove(0);
         only.tag = node.tag.clone();
         only.style = Box::new(style);
+        if only.aria_label.is_none() {
+            only.aria_label = node_aria_label;
+        }
         return only;
     }
 
     let mut box_rn = RenderNode::empty_box(&node.tag, style);
     box_rn.href = active_href;
+    box_rn.aria_label = node_aria_label;
     box_rn.children = out_children;
     box_rn
 }
@@ -4982,6 +5067,7 @@ fn build_box_node(
 fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut BuildCtx) -> RenderNode {
     let node = &ctx.nodes[node_idx];
     let style = ctx.styles[node_idx].clone();
+    let details_aria_label = node.aria_label.clone();
     let text_child_style = ResolvedStyle::text_child_of(&style);
     let open = node.open_attr;
     let mut summary_node: Option<RenderNode> = None;
@@ -5004,7 +5090,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
                 && ch_style.display == "inline"
                 && !contains_block_or_media_child(ch_idx, ctx));
         if treat_as_inline {
-            collect_inline_runs(ch_idx, inherited_href, false, &mut pending_runs, ctx);
+            collect_inline_runs(ch_idx, inherited_href, None, false, &mut pending_runs, ctx);
         } else {
             if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), false, None) {
                 body_children.push(tn);
@@ -5022,6 +5108,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
         let run = TextRun {
             text: "Details".to_owned(),
             href: None,
+            aria_label: None,
             color: s_style.color.clone(),
             bg_color: None,
             font_family: s_style.font_family.clone(),
@@ -5039,6 +5126,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
 
     let mut rn = RenderNode::empty_box("details", style);
     rn.kind = "details".to_owned();
+    rn.aria_label = details_aria_label;
     rn.open = open;
     rn.summary = Some(Box::new(fallback_summary));
     rn.children = body_children;
@@ -5047,10 +5135,12 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
 
 fn build_table_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut BuildCtx) -> RenderNode {
     let style = ctx.styles[node_idx].clone();
+    let table_aria_label = ctx.nodes[node_idx].aria_label.clone();
     let mut rows: Vec<RenderNode> = Vec::new();
     collect_table_rows(node_idx, inherited_href, &mut rows, ctx);
     let mut rn = RenderNode::empty_box("table", style);
     rn.kind = "table".to_owned();
+    rn.aria_label = table_aria_label;
     rn.children = rows;
     rn
 }
@@ -5943,5 +6033,43 @@ mod tests {
             })
             .expect("spawn small stack thread");
         handle.join().expect("small stack thread must not overflow");
+    }
+
+    #[test]
+    fn preserves_html_lang_and_aria_label_in_render_tree() {
+        let html = r##"<!doctype html>
+        <html lang="fr-CA">
+        <head><title>Bonjour</title></head>
+        <body>
+          <nav aria-label="Main sections">
+            <a href="./home.html" style="display:inline-block" aria-label="Go home">Home</a>
+          </nav>
+          <p>See <a href="./next.html" aria-label="Next chapter">→</a> now.</p>
+          <svg viewBox="0 0 20 20" aria-label="Site logo"><circle cx="10" cy="10" r="8"/></svg>
+        </body>
+        </html>"##;
+        let doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(doc.lang.as_deref(), Some("fr-CA"));
+        let json_val = doc.to_json();
+        assert_eq!(json_val["lang"].as_str(), Some("fr-CA"));
+
+        let nav = &doc.root.children[0];
+        assert_eq!(nav.tag, "nav");
+        assert_eq!(nav.aria_label.as_deref(), Some("Main sections"));
+        let box_link = &nav.children[0];
+        assert_eq!(box_link.aria_label.as_deref(), Some("Go home"));
+
+        let p = &doc.root.children[1];
+        let inline_link_run = p
+            .runs
+            .iter()
+            .find(|r| r.href.as_deref() == Some("lns://demo/next.html"))
+            .expect("inline link run");
+        assert_eq!(inline_link_run.aria_label.as_deref(), Some("Next chapter"));
+
+        let svg = &doc.root.children[2];
+        assert_eq!(svg.kind, "svg");
+        assert_eq!(svg.alt.as_deref(), Some("Site logo"));
+        assert_eq!(svg.aria_label.as_deref(), Some("Site logo"));
     }
 }

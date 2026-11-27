@@ -17,10 +17,50 @@ Item {
     property real forcedHeight: -1
     property bool parentMeasureIntrinsic: false
     property bool parentHovered: false
+    property string parentHref: ""
+    property string tableHeaderText: ""
+    property bool isRowHeaderCell: false
 
     readonly property var st: (node && node.style) ? node.style : ({})
     readonly property string kind: node ? String(node.kind || "box") : "box"
     readonly property real zoom: pageController ? pageController.zoomScale : 1.0
+    readonly property string ownHref: (node && node.href) ? String(node.href).trim() : ""
+    readonly property bool handlesOwnLink: ownHref.length > 0 && ownHref !== parentHref
+    readonly property string effectiveChildHref: ownHref.length > 0 ? ownHref : parentHref
+    readonly property bool isDarkPageTheme: pageController ? pageController.isDarkTheme : true
+    readonly property color focusRingColor: pageController ? pageController.focusRing : "#ffd166"
+    readonly property color focusRingHaloColor: pageController ? pageController.focusRingHalo : "#0f172a"
+    readonly property var a11yInfo: Logic.computeNodeAccessibleInfo(node, {
+        parentHref: parentHref,
+        tableHeaderText: tableHeaderText,
+        isRowHeader: isRowHeaderCell,
+        detailsExpanded: detailsCol.expanded
+    })
+    readonly property var inlineLinks: (kind === "text" && !handlesOwnLink && parentHref.length === 0)
+        ? Logic.extractInlineLinks(node)
+        : []
+    property int focusedInlineLinkIndex: -1
+    onNodeChanged: focusedInlineLinkIndex = -1
+
+    function qtAccessibleRole(roleKey) {
+        if (roleKey === "heading") return Accessible.Heading
+        if (roleKey === "link") return Accessible.Link
+        if (roleKey === "graphic") return Accessible.Graphic
+        if (roleKey === "paragraph") return Accessible.Paragraph
+        if (roleKey === "staticText") return Accessible.StaticText
+        if (roleKey === "list") return Accessible.List
+        if (roleKey === "listItem") return Accessible.ListItem
+        if (roleKey === "table") return Accessible.Table
+        if (roleKey === "row") return Accessible.Row
+        if (roleKey === "columnHeader") return Accessible.ColumnHeader
+        if (roleKey === "rowHeader") return Accessible.RowHeader
+        if (roleKey === "cell") return Accessible.Cell
+        if (roleKey === "button") return Accessible.Button
+        if (roleKey === "separator") return Accessible.Separator
+        if (roleKey === "complementary") return Accessible.ComplementaryContent
+        if (roleKey === "grouping") return Accessible.Grouping
+        return Accessible.NoRole
+    }
 
     readonly property real mTop: Math.max(0, Number(st.margin_top || 0) * zoom)
     readonly property real mRight: Math.max(0, Number(st.margin_right || 0) * zoom)
@@ -261,6 +301,35 @@ Item {
         Rectangle {
             id: boxRect
             width: nodeItem.resolvedBoxW
+            activeFocusOnTab: nodeItem.kind === "box" && nodeItem.handlesOwnLink
+            onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(boxRect)
+            Keys.onReturnPressed: function(event) {
+                if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    event.accepted = true
+                }
+            }
+            Keys.onEnterPressed: function(event) {
+                if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    event.accepted = true
+                }
+            }
+            Keys.onSpacePressed: function(event) {
+                if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                    nodeItem.pageController.activateLink(nodeItem.ownHref)
+                    event.accepted = true
+                }
+            }
+            Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
+            Accessible.name: nodeItem.a11yInfo.name
+            Accessible.description: nodeItem.a11yInfo.description
+            Accessible.ignored: nodeItem.a11yInfo.ignored
+            Accessible.focusable: nodeItem.handlesOwnLink
+            Accessible.focused: boxRect.activeFocus
+            Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+            }
             readonly property real contentNaturalH: {
                 if (nodeItem.layoutMode === "grid") return gridContainer.naturalHeight
                 if (nodeItem.layoutMode === "flex-row" || nodeItem.layoutMode === "flex-wrap") return flexHorizContainer.naturalHeight
@@ -380,6 +449,7 @@ Item {
                     nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
                 )
                 font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+                Accessible.ignored: true
             }
 
             // Box inner content area
@@ -431,6 +501,7 @@ Item {
                                 item.forcedHeight = -1
                                 item.availableWidth = Qt.binding(function() { return blockColContainer.width })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.node = modelData
                             }
                         }
@@ -543,6 +614,7 @@ Item {
                                 item.availableWidth = Qt.binding(function() { return boxInner.width })
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.node = modelData
                             }
                         }
@@ -661,6 +733,7 @@ Item {
                                 item.availableWidth = Qt.binding(function() { return slotWidth })
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.node = modelData
                             }
                         }
@@ -740,6 +813,7 @@ Item {
                                 item.availableWidth = Qt.binding(function() { return colW })
                                 item.forcedHeight = Qt.binding(function() { return myForcedH })
                                 item.parentHovered = Qt.binding(function() { return nodeItem.effectiveHovered })
+                                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.node = modelData
                             }
                         }
@@ -763,6 +837,29 @@ Item {
                     }
                 }
             }
+
+            // Dual-contrast >=2px focus ring for keyboard-focused link boxes (cannot be hidden by page CSS)
+            Rectangle {
+                visible: boxRect.activeFocus
+                anchors.fill: parent
+                anchors.margins: -2
+                radius: boxRect.radius + 2
+                color: "transparent"
+                border.width: 2
+                border.color: nodeItem.focusRingColor
+                z: 99
+                Accessible.ignored: true
+
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: boxRect.radius
+                    color: "transparent"
+                    border.width: 1
+                    border.color: nodeItem.focusRingHaloColor
+                    Accessible.ignored: true
+                }
+            }
         }
     }
 
@@ -775,7 +872,40 @@ Item {
         width: nodeItem.resolvedBoxW
         textFormat: Text.RichText
         wrapMode: Text.WordWrap
-        text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html) ? nodeItem.node.rich_html : ""
+        text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html)
+            ? (nodeItem.focusedInlineLinkIndex >= 0
+                ? Logic.highlightFocusedRichLink(nodeItem.node, nodeItem.focusedInlineLinkIndex, nodeItem.isDarkPageTheme)
+                : nodeItem.node.rich_html)
+            : ""
+        activeFocusOnTab: nodeItem.kind === "text" && nodeItem.handlesOwnLink
+        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textItem)
+        Keys.onReturnPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onEnterPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onSpacePressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
+        Accessible.name: nodeItem.a11yInfo.name
+        Accessible.description: nodeItem.a11yInfo.description
+        Accessible.ignored: nodeItem.a11yInfo.ignored
+        Accessible.focusable: nodeItem.handlesOwnLink
+        Accessible.focused: textItem.activeFocus
+        Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+            nodeItem.pageController.activateLink(nodeItem.ownHref)
+        }
 
         color: {
             if (nodeItem.effectiveHovered && nodeItem.st.hover_color) {
@@ -823,6 +953,79 @@ Item {
                 nodeItem.pageController.activateLink(link)
             }
         }
+
+        // Dual-contrast >=2px focus ring when a single-link text node or an inline link inside it has focus
+        Rectangle {
+            visible: textItem.activeFocus || nodeItem.focusedInlineLinkIndex >= 0
+            anchors.fill: parent
+            anchors.margins: -3
+            radius: 4
+            color: "transparent"
+            border.width: 2
+            border.color: nodeItem.focusRingColor
+            z: 99
+            Accessible.ignored: true
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: 2
+                color: "transparent"
+                border.width: 1
+                border.color: nodeItem.focusRingHaloColor
+                Accessible.ignored: true
+            }
+        }
+
+        // Keyboard-focusable & screen-reader-accessible companion items for inline `<a href>` runs
+        // inside mixed-text paragraphs (no MouseArea so mouse clicks still hit Text.onLinkActivated).
+        Repeater {
+            model: nodeItem.inlineLinks
+            delegate: Item {
+                required property var modelData
+                required property int index
+                visible: nodeItem.kind === "text"
+                x: 0
+                y: 0
+                width: Math.max(24, textItem.width)
+                height: Math.max(18, textItem.height)
+                activeFocusOnTab: true
+                onActiveFocusChanged: {
+                    if (activeFocus) {
+                        nodeItem.focusedInlineLinkIndex = index
+                        if (nodeItem.pageController) nodeItem.pageController.ensureItemVisible(textItem)
+                    } else if (nodeItem.focusedInlineLinkIndex === index) {
+                        nodeItem.focusedInlineLinkIndex = -1
+                    }
+                }
+                Keys.onReturnPressed: function(event) {
+                    if (nodeItem.pageController) {
+                        nodeItem.pageController.activateLink(modelData.href)
+                        event.accepted = true
+                    }
+                }
+                Keys.onEnterPressed: function(event) {
+                    if (nodeItem.pageController) {
+                        nodeItem.pageController.activateLink(modelData.href)
+                        event.accepted = true
+                    }
+                }
+                Keys.onSpacePressed: function(event) {
+                    if (nodeItem.pageController) {
+                        nodeItem.pageController.activateLink(modelData.href)
+                        event.accepted = true
+                    }
+                }
+                Accessible.role: Accessible.Link
+                Accessible.name: modelData.label
+                Accessible.description: modelData.href
+                Accessible.focusable: true
+                Accessible.focused: activeFocus
+                Accessible.onPressAction: if (nodeItem.pageController) {
+                    nodeItem.pageController.activateLink(modelData.href)
+                }
+            }
+        }
     }
 
     // ── 3. IMAGE NODE (Strictly verified local `file://` URL + object-fit, never `data:`) ─
@@ -832,6 +1035,35 @@ Item {
         x: nodeItem.boxXOffset
         y: nodeItem.mTop
         clip: true
+        activeFocusOnTab: nodeItem.kind === "image" && nodeItem.handlesOwnLink
+        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(imageFrame)
+        Keys.onReturnPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onEnterPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onSpacePressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
+        Accessible.name: nodeItem.a11yInfo.name
+        Accessible.description: nodeItem.a11yInfo.description
+        Accessible.ignored: nodeItem.a11yInfo.ignored
+        Accessible.focusable: nodeItem.handlesOwnLink
+        Accessible.focused: imageFrame.activeFocus
+        Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+            nodeItem.pageController.activateLink(nodeItem.ownHref)
+        }
 
         readonly property string imgFileUrl: (nodeItem.kind === "image"
             && nodeItem.node
@@ -923,6 +1155,7 @@ Item {
             text: altStr
             color: "#94a3b8"
             font.pixelSize: Math.max(10, Math.round(12 * nodeItem.zoom))
+            Accessible.ignored: true
         }
 
         MouseArea {
@@ -933,6 +1166,27 @@ Item {
                 nodeItem.pageController.activateLink(nodeItem.node.href)
             }
         }
+
+        Rectangle {
+            visible: imageFrame.activeFocus
+            anchors.fill: parent
+            radius: imageFrame.radius
+            color: "transparent"
+            border.width: 2
+            border.color: nodeItem.focusRingColor
+            z: 99
+            Accessible.ignored: true
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: Math.max(0, imageFrame.radius - 2)
+                color: "transparent"
+                border.width: 1
+                border.color: nodeItem.focusRingHaloColor
+                Accessible.ignored: true
+            }
+        }
     }
 
     // ── 4. INLINE / SVG-FILE NODE (Zero QtSvg — native Canvas draw ops) ──
@@ -941,6 +1195,35 @@ Item {
         visible: nodeItem.kind === "svg"
         x: nodeItem.boxXOffset
         y: nodeItem.mTop
+        activeFocusOnTab: nodeItem.kind === "svg" && nodeItem.handlesOwnLink
+        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(svgCanvas)
+        Keys.onReturnPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onEnterPressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Keys.onSpacePressed: function(event) {
+            if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+                nodeItem.pageController.activateLink(nodeItem.ownHref)
+                event.accepted = true
+            }
+        }
+        Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
+        Accessible.name: nodeItem.a11yInfo.name
+        Accessible.description: nodeItem.a11yInfo.description
+        Accessible.ignored: nodeItem.a11yInfo.ignored
+        Accessible.focusable: nodeItem.handlesOwnLink
+        Accessible.focused: svgCanvas.activeFocus
+        Accessible.onPressAction: if (nodeItem.handlesOwnLink && nodeItem.pageController) {
+            nodeItem.pageController.activateLink(nodeItem.ownHref)
+        }
         property var svgNode: nodeItem.kind === "svg" ? nodeItem.node : null
         width: {
             var rawW = nodeItem.resolvedBoxW
@@ -976,6 +1259,28 @@ Item {
                 nodeItem.pageController.activateLink(nodeItem.node.href)
             }
         }
+
+        Rectangle {
+            visible: svgCanvas.activeFocus
+            anchors.fill: parent
+            anchors.margins: -2
+            radius: 4
+            color: "transparent"
+            border.width: 2
+            border.color: nodeItem.focusRingColor
+            z: 99
+            Accessible.ignored: true
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: 2
+                color: "transparent"
+                border.width: 1
+                border.color: nodeItem.focusRingHaloColor
+                Accessible.ignored: true
+            }
+        }
     }
 
     // ── 5. HORIZONTAL RULE (<hr>) ────────────────────────────────────────
@@ -987,6 +1292,9 @@ Item {
         width: nodeItem.resolvedBoxW
         height: Math.max(1, Number(nodeItem.st.height || 1))
         color: Logic.qtColor(nodeItem.st.bg_color || nodeItem.st.border_color, "#94a3b8")
+        Accessible.role: Accessible.Separator
+        Accessible.name: nodeItem.a11yInfo.name
+        Accessible.ignored: nodeItem.a11yInfo.ignored
     }
 
     // ── 6. COLLAPSIBLE DETAILS (<details>/<summary>, zero JS) ────────────
@@ -1000,6 +1308,7 @@ Item {
         property bool expanded: !!(nodeItem.node && nodeItem.node.open)
 
         Rectangle {
+            id: summaryToggle
             width: detailsCol.width
             implicitHeight: sumRow.implicitHeight + Math.round(10 * nodeItem.zoom)
             height: implicitHeight
@@ -1007,6 +1316,20 @@ Item {
             color: Logic.qtColor(nodeItem.st.bg_color, "transparent")
             border.width: nodeItem.borderW
             border.color: (nodeItem.borderW > 0 && !Logic.isTransparentColor(nodeItem.st.border_color)) ? Logic.qtColor(nodeItem.st.border_color, "#94a3b8") : "transparent"
+            activeFocusOnTab: nodeItem.kind === "details"
+            onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(summaryToggle)
+            Keys.onReturnPressed: function(event) { detailsCol.expanded = !detailsCol.expanded; event.accepted = true }
+            Keys.onEnterPressed: function(event) { detailsCol.expanded = !detailsCol.expanded; event.accepted = true }
+            Keys.onSpacePressed: function(event) { detailsCol.expanded = !detailsCol.expanded; event.accepted = true }
+            Accessible.role: Accessible.Button
+            Accessible.name: nodeItem.a11yInfo.name
+            Accessible.description: nodeItem.a11yInfo.description
+            Accessible.checkable: true
+            Accessible.checked: detailsCol.expanded
+            Accessible.focusable: true
+            Accessible.focused: summaryToggle.activeFocus
+            Accessible.onPressAction: detailsCol.expanded = !detailsCol.expanded
+            Accessible.onToggleAction: detailsCol.expanded = !detailsCol.expanded
 
             Row {
                 id: sumRow
@@ -1020,6 +1343,7 @@ Item {
                     text: detailsCol.expanded ? "▾" : "▸"
                     color: Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
                     font.pixelSize: Math.max(11, Math.round(Number(nodeItem.st.font_size || 15) * nodeItem.zoom))
+                    Accessible.ignored: true
                 }
                 Loader {
                     width: Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom))
@@ -1029,6 +1353,7 @@ Item {
                         item.parentMeasureIntrinsic = false
                         item.inFlexRow = false
                         item.availableWidth = Qt.binding(function() { return Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom)) })
+                        item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                         item.node = nodeItem.node.summary
                     }
                 }
@@ -1038,6 +1363,28 @@ Item {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 onClicked: detailsCol.expanded = !detailsCol.expanded
+            }
+
+            Rectangle {
+                visible: summaryToggle.activeFocus
+                anchors.fill: parent
+                anchors.margins: -2
+                radius: summaryToggle.radius + 2
+                color: "transparent"
+                border.width: 2
+                border.color: nodeItem.focusRingColor
+                z: 99
+                Accessible.ignored: true
+
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: summaryToggle.radius
+                    color: "transparent"
+                    border.width: 1
+                    border.color: nodeItem.focusRingHaloColor
+                    Accessible.ignored: true
+                }
             }
         }
 
@@ -1059,6 +1406,7 @@ Item {
                         item.parentMeasureIntrinsic = false
                         item.inFlexRow = false
                         item.availableWidth = Qt.binding(function() { return detailsBodyCol.width })
+                        item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                         item.node = modelData
                     }
                 }
@@ -1074,17 +1422,26 @@ Item {
         y: nodeItem.mTop
         width: nodeItem.resolvedBoxW
         spacing: 0
+        readonly property var headerMeta: nodeItem.kind === "table"
+            ? Logic.computeTableCellHeaders(nodeItem.node)
+            : ({ colHeaders: [], rows: [] })
+        Accessible.role: Accessible.Table
+        Accessible.name: nodeItem.a11yInfo.name
 
         Repeater {
             model: nodeItem.kind === "table" ? nodeItem.childNodes : []
             delegate: Rectangle {
+                id: tableRowRect
                 required property var modelData
                 required property int index
+                readonly property int rowIndex: index
                 readonly property var cells: modelData ? Logic.toArray(modelData.children) : []
                 readonly property var rowStyle: (modelData && modelData.style) ? modelData.style : ({})
                 width: tableCol.width
                 height: tableRow.implicitHeight
                 color: Logic.qtColor(rowStyle.bg_color, "transparent")
+                Accessible.role: Accessible.Row
+                Accessible.name: "Row " + (index + 1)
 
                 Row {
                     id: tableRow
@@ -1095,6 +1452,14 @@ Item {
                         model: cells
                         delegate: Loader {
                             required property var modelData
+                            required property int index
+                            readonly property var cellMeta: {
+                                var rows = tableCol.headerMeta ? tableCol.headerMeta.rows : []
+                                if (tableRowRect.rowIndex < rows.length && index < rows[tableRowRect.rowIndex].length) {
+                                    return rows[tableRowRect.rowIndex][index]
+                                }
+                                return { isHeader: false, isRowHeader: false, headerText: "" }
+                            }
                             width: tableRow.cellW
                             source: "StaticNode.qml"
                             onLoaded: {
@@ -1102,6 +1467,9 @@ Item {
                                 item.parentMeasureIntrinsic = false
                                 item.inFlexRow = false
                                 item.availableWidth = Qt.binding(function() { return tableRow.cellW })
+                                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                                item.tableHeaderText = Qt.binding(function() { return cellMeta.headerText })
+                                item.isRowHeaderCell = Qt.binding(function() { return cellMeta.isRowHeader })
                                 item.node = modelData
                             }
                         }
@@ -1113,6 +1481,7 @@ Item {
                     height: 1
                     color: Logic.qtColor(nodeItem.st.border_color, "#334155")
                     opacity: 0.45
+                    Accessible.ignored: true
                 }
             }
         }

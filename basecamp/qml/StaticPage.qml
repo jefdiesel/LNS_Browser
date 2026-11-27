@@ -21,6 +21,8 @@ Rectangle {
     property color chromeLine: "#2b364a"
     property color chromeBrass: "#e5a93b"
     property color chromeDim: "#8a99ad"
+    property bool isDarkTheme: true
+    property string pageLang: ""
 
     signal linkRequested(string href)
     signal viewportResized(int newWidth)
@@ -32,6 +34,10 @@ Rectangle {
     readonly property real zoomScale: Logic.clampZoomPercent(zoomPercent) / 100.0
     readonly property color defaultFg: (doc && doc.page_color) ? Logic.qtColor(doc.page_color, fallbackFg) : fallbackFg
     readonly property var pageGradMeta: doc ? Logic.computeGradientMeta(doc.page_bg_gradient) : null
+    readonly property color focusRing: Logic.focusRingColor(isDarkTheme)
+    readonly property color focusRingHalo: Logic.focusRingInnerColor(isDarkTheme)
+    readonly property string effectiveLang: (doc && doc.lang) ? String(doc.lang) : pageLang
+    readonly property string qtLocaleName: Logic.normalizeQtLocaleName(effectiveLang)
 
     // Map of lowercased CSS font-family name -> loaded Qt FontLoader.name (verified site fonts ONLY)
     property var loadedFontMap: ({})
@@ -55,6 +61,36 @@ Rectangle {
         var s = String(rawHref || "").trim()
         if (!s) return
         linkRequested(s)
+    }
+
+    function focusViewport() {
+        if (scrollView) scrollView.forceActiveFocus()
+    }
+
+    function scrollByAction(action) {
+        if (!scrollView) return
+        scrollView.contentY = Logic.computeScrollTargetY(
+            scrollView.contentY,
+            scrollView.contentHeight,
+            scrollView.height,
+            action
+        )
+    }
+
+    function ensureItemVisible(targetItem) {
+        if (!targetItem || !scrollView || !pageStack) return
+        var pt = targetItem.mapToItem(pageStack, 0, 0)
+        var nextY = Logic.computeEnsureVisibleY(
+            scrollView.contentY,
+            pt.y,
+            targetItem.height,
+            scrollView.contentHeight,
+            scrollView.height,
+            24
+        )
+        if (Math.abs(nextY - scrollView.contentY) >= 1) {
+            scrollView.contentY = nextY
+        }
     }
 
     color: pageGradMeta ? "transparent" : ((doc && doc.page_bg) ? Logic.qtColor(doc.page_bg, fallbackBg) : fallbackBg)
@@ -142,84 +178,146 @@ Rectangle {
         if (scrollView) scrollView.contentY = 0
     }
 
-    Flickable {
-        id: scrollView
+    // Document locale & accessibility container (honours `<html lang>` via Qt Quick Control.locale)
+    Control {
+        id: pageLocaleScope
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: pageStack.implicitHeight + ((truncNotice.visible || unverifiedNotice.visible) ? 16 : 0)
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
+        padding: 0
+        background: null
+        locale: staticPage.qtLocaleName ? Qt.locale(staticPage.qtLocaleName) : Qt.locale()
+        Accessible.role: Accessible.Document
+        Accessible.name: (staticPage.doc && staticPage.doc.title) ? String(staticPage.doc.title) : "Web page"
+        Accessible.description: staticPage.effectiveLang ? ("Language: " + staticPage.effectiveLang) : ""
 
-        ScrollBar.vertical: ScrollBar {
-            policy: ScrollBar.AsNeeded
+        contentItem: Flickable {
+            id: scrollView
+            contentWidth: width
+            contentHeight: pageStack.implicitHeight + ((truncNotice.visible || unverifiedNotice.visible) ? 16 : 0)
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            activeFocusOnTab: staticPage.visible
+            Accessible.role: Accessible.Pane
+            Accessible.name: (staticPage.doc && staticPage.doc.title) ? String(staticPage.doc.title) : "Page content"
+            Accessible.description: "Use arrow keys, Page Up, Page Down, Home, End, or Space to scroll; Tab to move through links."
+            Accessible.focusable: true
+            Accessible.focused: activeFocus
+
+            // Keyboard scrolling (works both when scrollView itself is focused and when bubbled
+            // from a focused link or disclosure inside the page).
+            Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Up) {
+                    staticPage.scrollByAction("lineUp")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Down) {
+                    staticPage.scrollByAction("lineDown")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageUp) {
+                    staticPage.scrollByAction("pageUp")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageDown) {
+                    staticPage.scrollByAction("pageDown")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Home) {
+                    staticPage.scrollByAction("home")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_End) {
+                    staticPage.scrollByAction("end")
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Space) {
+                    staticPage.scrollByAction((event.modifiers & Qt.ShiftModifier) ? "pageUp" : "pageDown")
+                    event.accepted = true
+                }
+            }
+
+            ScrollBar.vertical: ScrollBar {
+                policy: ScrollBar.AsNeeded
+            }
+
+            Column {
+                id: pageStack
+                width: scrollView.width
+                spacing: 16
+
+                // Root render tree node (<body>)
+                Loader {
+                    id: rootNodeLoader
+                    width: pageStack.width
+                    source: (staticPage.doc && staticPage.doc.root) ? "StaticNode.qml" : ""
+                    onLoaded: {
+                        item.pageController = staticPage
+                        item.inFlexRow = false
+                        item.parentMeasureIntrinsic = false
+                        item.availableWidth = Qt.binding(function() { return pageStack.width })
+                        item.node = Qt.binding(function() { return staticPage.doc ? staticPage.doc.root : null })
+                    }
+                }
+
+                // Unverified subresource notice (Finding 6: unpinned/tampered subresources are never loaded)
+                Rectangle {
+                    id: unverifiedNotice
+                    visible: staticPage.effectiveSkippedCount > 0
+                    x: 20
+                    width: Math.max(0, pageStack.width - 40)
+                    height: unverifiedTxt.implicitHeight + 16
+                    radius: 8
+                    color: staticPage.chromeCard
+                    border.color: staticPage.chromeBrass
+                    Accessible.role: Accessible.AlertMessage
+                    Accessible.name: unverifiedTxt.text
+
+                    Text {
+                        id: unverifiedTxt
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: "Unverified file skipped — " + staticPage.effectiveSkippedCount + " unpinned or tampered subresource(s) were not loaded."
+                        color: staticPage.chromeBrass
+                        font.family: staticPage.defaultMono
+                        font.pixelSize: 11
+                        Accessible.ignored: true
+                    }
+                }
+
+                // Truncation notice when a page exceeded LNS Static Profile caps
+                Rectangle {
+                    id: truncNotice
+                    visible: !!(staticPage.doc && staticPage.doc.truncated)
+                    x: 20
+                    width: Math.max(0, pageStack.width - 40)
+                    height: truncTxt.implicitHeight + 16
+                    radius: 8
+                    color: staticPage.chromeCard
+                    border.color: staticPage.chromeLine
+                    Accessible.role: Accessible.AlertMessage
+                    Accessible.name: truncTxt.text
+
+                    Text {
+                        id: truncTxt
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: "This page exceeded LNS Static Profile size/node limits and was safely truncated."
+                        color: staticPage.chromeDim
+                        font.family: staticPage.defaultMono
+                        font.pixelSize: 11
+                        Accessible.ignored: true
+                    }
+                }
+            }
         }
+    }
 
-        Column {
-            id: pageStack
-            width: scrollView.width
-            spacing: 16
-
-            // Root render tree node (<body>)
-            Loader {
-                id: rootNodeLoader
-                width: pageStack.width
-                source: (staticPage.doc && staticPage.doc.root) ? "StaticNode.qml" : ""
-                onLoaded: {
-                    item.pageController = staticPage
-                    item.inFlexRow = false
-                    item.parentMeasureIntrinsic = false
-                    item.availableWidth = Qt.binding(function() { return pageStack.width })
-                    item.node = Qt.binding(function() { return staticPage.doc ? staticPage.doc.root : null })
-                }
-            }
-
-            // Unverified subresource notice (Finding 6: unpinned/tampered subresources are never loaded)
-            Rectangle {
-                id: unverifiedNotice
-                visible: staticPage.effectiveSkippedCount > 0
-                x: 20
-                width: Math.max(0, pageStack.width - 40)
-                height: unverifiedTxt.implicitHeight + 16
-                radius: 8
-                color: staticPage.chromeCard
-                border.color: staticPage.chromeBrass
-
-                Text {
-                    id: unverifiedTxt
-                    anchors.fill: parent
-                    anchors.margins: 8
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                    text: "Unverified file skipped — " + staticPage.effectiveSkippedCount + " unpinned or tampered subresource(s) were not loaded."
-                    color: staticPage.chromeBrass
-                    font.family: staticPage.defaultMono
-                    font.pixelSize: 11
-                }
-            }
-
-            // Truncation notice when a page exceeded LNS Static Profile caps
-            Rectangle {
-                id: truncNotice
-                visible: !!(staticPage.doc && staticPage.doc.truncated)
-                x: 20
-                width: Math.max(0, pageStack.width - 40)
-                height: truncTxt.implicitHeight + 16
-                radius: 8
-                color: staticPage.chromeCard
-                border.color: staticPage.chromeLine
-
-                Text {
-                    id: truncTxt
-                    anchors.fill: parent
-                    anchors.margins: 8
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                    text: "This page exceeded LNS Static Profile size/node limits and was safely truncated."
-                    color: staticPage.chromeDim
-                    font.family: staticPage.defaultMono
-                    font.pixelSize: 11
-                }
-            }
-        }
+    // Visible 2px high-contrast viewport focus ring when scrollView itself has keyboard focus
+    Rectangle {
+        visible: scrollView.activeFocus
+        anchors.fill: parent
+        anchors.margins: 1
+        color: "transparent"
+        border.width: 2
+        border.color: staticPage.focusRing
+        z: 100
+        Accessible.ignored: true
     }
 }
