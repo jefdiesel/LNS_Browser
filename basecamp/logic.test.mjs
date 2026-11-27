@@ -3893,7 +3893,7 @@ test("Storage: a refused start (node busy) does not leave the browser waiting fo
   const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "qml", "Main.qml"), "utf8");
   assert.ok(src.includes("id: storageReadyPollTimer"), "readiness poll timer exists");
   assert.ok(/running: root\.bridgeReady && root\.basecampStorageInstalled && root\.storageBackend === "basecamp" && !root\.basecampStorageReady/.test(src), "poll runs only while Basecamp storage is not ready");
-  assert.ok(src.includes("if (accepted === false) basecampStorageStarting = false"), "start() answering false clears the starting flag");
+  assert.ok(/if \(accepted === false\) \{\s*basecampStorageStarting = false/.test(src), "start() answering false clears the starting flag");
   assert.ok(src.includes('callCore("storage_module", "start", [], onStartReply, onStartError, 15000)'), "both start paths use the reply handler");
   assert.ok(src.includes("retryActiveTabAfterStorageReady()"), "the still-starting tab reloads once storage is ready");
 });

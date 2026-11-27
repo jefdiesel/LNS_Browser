@@ -442,6 +442,7 @@ Item {
             if (!payload) return
 
             if (eventName === "storageStart") {
+                console.log("lns_browser: storageStart event success=" + payload.success)
                 root.basecampStorageStarting = false
                 if (payload.success) {
                     root.basecampStorageRunning = true
@@ -1775,6 +1776,7 @@ Item {
         callCore("storage_module", "peerId", [], function(pid) {
             var cleanPid = String(pid || "").trim()
             if (cleanPid !== "") {
+                if (!basecampStorageReady) console.log("lns_browser: storage ready, peer " + cleanPid)
                 basecampPeerId = cleanPid
                 basecampStorageRunning = true
                 basecampStorageReady = true
@@ -1787,7 +1789,8 @@ Item {
             } else {
                 basecampStorageReady = false
             }
-        }, function() {
+        }, function(err) {
+            console.log("lns_browser: storage peerId failed: " + err)
             basecampStorageReady = false
         }, 5000)
     }
@@ -1879,6 +1882,7 @@ Item {
         callCore("storage_module", "isRunning", [], function(running) {
             storageReadyPollBusy = false
             if (running === true) {
+                console.log("lns_browser: storage poll: node is running")
                 basecampStorageStarting = false
                 basecampStorageRunning = true
                 verifyBasecampStorageReadyAndConnect()
@@ -1907,7 +1911,10 @@ Item {
         var onStartReply = function(accepted) {
             // false = refused (the node is busy starting or stopping): no storageStart event follows
             // for this call, so stop waiting for one; storageReadyPollTimer picks the node up.
-            if (accepted === false) basecampStorageStarting = false
+            if (accepted === false) {
+                basecampStorageStarting = false
+                console.log("lns_browser: storage start refused (node busy); polling until it is up")
+            }
         }
         var onStartError = function(err) {
             basecampStorageStarting = false
