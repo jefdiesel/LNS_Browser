@@ -274,6 +274,10 @@ Rectangle {
                     font.family: readingPage.fontFamily
                     font.pixelSize: blockRoot.blockFontSize
                     font.bold: true
+                    // The item text uses a fixed line height, and Qt puts the extra space above the
+                    // glyphs, so align the marker to the bottom of a first-line-high box.
+                    height: Math.max(implicitHeight, Math.round(blockRoot.blockFontSize * readingPage.lineSpacingPreset.percent / 100))
+                    verticalAlignment: Text.AlignBottom
                     Accessible.ignored: true
                 }
 
@@ -307,6 +311,7 @@ Rectangle {
                                 theme: readingPage.theme,
                                 monoFamily: readingPage.monoFamily,
                                 lineHeightPercent: readingPage.lineSpacingPreset.percent,
+                                fontSizePx: blockRoot.blockFontSize,
                                 focusedLinkIndex: blockRoot.focusedLinkIndex,
                                 isHeading: blockRoot.isHeading,
                                 isTerm: !!(blockRoot.block && blockRoot.block.isTerm)
@@ -560,6 +565,7 @@ Rectangle {
                                     theme: readingPage.theme,
                                     monoFamily: readingPage.monoFamily,
                                     lineHeightPercent: readingPage.lineSpacingPreset.percent,
+                                    fontSizePx: readingPage.bodyFontSize,
                                     focusedLinkIndex: cellWrap.focusedCellLinkIdx,
                                     isHeading: !!(cellWrap.modelData && cellWrap.modelData.isHeader)
                                 })
@@ -835,6 +841,7 @@ Rectangle {
                             theme: readingPage.theme,
                             monoFamily: readingPage.monoFamily,
                             lineHeightPercent: readingPage.lineSpacingPreset.percent,
+                            fontSizePx: Math.max(13, Math.round(readingPage.bodyFontSize * 0.9)),
                             focusedLinkIndex: altTextCard.altLinkFocused ? 0 : -1
                         })
                         onLinkActivated: function(link) { readingPage.activateLink(link) }

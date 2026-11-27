@@ -3815,6 +3815,8 @@ test("Reading View: flattens headings, paragraphs, lists, quotes, code, tables t
   });
   assert.ok(!htmlUnfocused.includes("#ff00ff") && !htmlUnfocused.includes("Comic"), "page CSS colors/fonts must be dropped");
   assert.ok(htmlUnfocused.includes("line-height:190%"));
+  const htmlFixed = formatReadingRunsHtml(para.runs, { theme: hcTheme, lineHeightPercent: 160, fontSizePx: 20 });
+  assert.ok(htmlFixed.includes("line-height:32px;-qt-line-height-type:fixed"), "line spacing is a multiple of the font size, as in CSS");
   assert.ok(htmlUnfocused.includes("color:" + hcTheme.link + ";text-decoration:underline"));
 
   const htmlFocused = formatReadingRunsHtml(para.runs, {

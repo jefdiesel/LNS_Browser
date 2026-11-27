@@ -7602,7 +7602,14 @@ export function formatReadingRunsHtml(runs, opts) {
     }
   }
 
-  return '<div style="margin:0;line-height:' + lhPct + '%;color:' + theme.fg + ';">' + body + "</div>";
+  // Qt's proportional line-height multiplies the font's natural line spacing (about 1.3x the
+  // pixel size), so 160% drew close to double spacing. With the block's pixel size known, use a
+  // fixed line height (Qt's -qt-line-height-type) so the presets mean what CSS means.
+  const fontPx = Number(o.fontSizePx);
+  const lineHeightCss = (fontPx > 0 && isFinite(fontPx))
+    ? (Math.round(fontPx * lhPct / 100) + "px;-qt-line-height-type:fixed")
+    : (lhPct + "%");
+  return '<div style="margin:0;line-height:' + lineHeightCss + ';color:' + theme.fg + ';">' + body + "</div>";
 }
 
 /**
