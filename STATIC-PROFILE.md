@@ -1,22 +1,23 @@
 # LNS Static Profile v1 (`STATIC-PROFILE.md`)
 
-**LNS Static Profile v1** is the native, script-free rendering profile for `lns://` and `cid://` websites inside Basecamp's `lns_browser`.
+**LNS Static Profile v1** is the native, script-free rendering profile for `lns://` websites inside Basecamp's `lns_browser` (direct `cid://` navigation is refused because bare CIDs have no pinned SHA-256 hash).
 
-Every page is rendered natively with **Qt Quick** (`Rectangle`, `Text`, `Image`, `Canvas`, `Column`, `Row`, `Flow`, `GridLayout`, `Flickable`) inside the Basecamp tab — with **no web engine**, **no JavaScript**, and **zero external network requests**. Every site file (HTML, CSS, images, fonts) is fetched from Logos Storage (or on-chain `SetPage`) and verified by its CID and SHA-256 commitment before use.
+Every page is rendered natively with **Qt Quick** (`Rectangle`, `Text`, `Image`, `Canvas`, `Column`, `Row`, `Flow`, `GridLayout`, `Flickable`) inside the Basecamp tab — with **no web engine**, **no JavaScript engine for pages**, and **no network requests from pages**. Every file from Logos Storage (HTML, CSS, images, fonts) is checked against the SHA-256 pinned in the LNS record (or its folder list) returned by your LEZ RPC before use — only the pinned SHA-256 is verified, never the CID multihash. Small on-chain pages (`SetPage`) and name icons come directly from the LNS record through the RPC.
 
-Anything outside this profile is **ignored safely**: never executed, never fetched, and never allowed to leak data outside Basecamp.
+Anything outside this profile is **dropped or ignored safely**: never executed and never fetched.
 
 ---
 
 ## 1. Security Invariants
 
-1. **No JavaScript ever.** `<script>`, `javascript:` URLs, inline event handlers (`on*=`), `expression()`, and all scripting APIs are stripped and never executed.
-2. **No external subresources.** External `http://` and `https://` URLs are forbidden in `<link>`, `<img>`, `@font-face`, and CSS `url(...)`. Only verified site-local relative paths, `cid://` references, and safe inline `data:` assets are loaded.
+1. **No page JavaScript ever.** `<script>`, `javascript:` URLs, inline event handlers (`on*=`), `expression()`, and all scripting APIs are stripped and never executed. There is no JavaScript engine for pages (Qt Quick's own runtime runs only the browser interface).
+2. **No external or unpinned subresources.** External `http://`, `https://`, and `//` URLs and `cid://` references are refused in `<link>`, `<img>`, `@font-face`, and CSS. CSS `url(...)` is accepted **only inside `@font-face`** (dropped in all other declarations, even for site-relative paths). Only verified site-relative paths that resolve to a SHA-256-pinned entry and safe inline `data:` assets are loaded.
 3. **Hyperlinks (`<a>`).**
-   - `lns://...`, `cid://...`, and site-relative paths navigate inside the browser.
+   - `lns://...` and site-relative paths navigate inside the browser.
+   - `cid://...` links are parsed in markup, but **direct `cid://` navigation is refused** because bare CIDs have no pinned SHA-256 hash and CID multihashes are never verified.
    - `https://...` (well-formed, no embedded credentials) opens a click-to-confirm bar (`Open in Browser` / `Copy Link`) and is never auto-fetched.
-   - `http://`, `javascript:`, `data:`, `file:`, `mailto:`, `basecamp:`, and credentialed URLs are stripped.
-4. **Content integrity.** Every fetched page, stylesheet, image, font, and binary download is verified against its CID and pinned SHA-256 hash when present.
+   - Same-page fragment-only anchors (`#top`), `http://`, `javascript:`, `data:`, `file:`, `mailto:`, `basecamp:`, and credentialed URLs are stripped.
+4. **Content integrity.** Every root list, folder list, page, stylesheet, image, font, and binary download fetched from Logos Storage must have a pinned SHA-256 hash in the LNS record (or its folder list) returned by your LEZ RPC and is checked against that SHA-256 before being shown, cached, or saved (entries or roots without a pinned SHA-256 are refused). **Only SHA-256 is checked — the CID multihash is never verified** (CIDs are checked only for 8–128 ASCII alphanumeric syntax). Small on-chain pages and avatars come directly from the LNS record through the RPC.
 5. **Resource caps.** Inputs exceeding profile caps are safely truncated or rejected without crashing or stalling Basecamp.
 
 ### Resource Caps
@@ -28,12 +29,18 @@ Anything outside this profile is **ignored safely**: never executed, never fetch
 | `MAX_NODES` | 6,000 | Parsed DOM nodes per page |
 | `MAX_DEPTH` | 64 | Maximum DOM nesting depth |
 | `MAX_CSS_RULES` | 4,096 | Parsed CSS style rules |
+| `MAX_CSS_DECLARATIONS` | 16,384 | Parsed CSS declarations per page |
+| `MAX_SELECTORS_PER_RULE` | 64 | Selectors per CSS rule (max 16 parts per selector) |
 | `MAX_STYLESHEETS` | 16 | Linked `<link rel="stylesheet">` files per page |
 | `MAX_FONTS` | 16 | `@font-face` declarations per page |
 | `MAX_VAR_DEPTH` | 8 | Recursive `var()` expansion limit |
-| `MAX_SVG_BYTES` | 64 KiB | Per inline `<svg>` block (max 512 draw ops) |
-| `MAX_IMAGE_BYTES` | 4 MiB | Per verified raster image (`png`, `jpeg`, `gif`, `webp`) |
-| `MAX_FONT_BYTES` | 4 MiB | Per verified site font (`ttf`, `otf`, `woff`, `woff2`) |
+| `MAX_CSS_VALUE_DEPTH` | 8 | Nesting depth for `calc()`, `repeat()`, and `color-mix()` |
+| `MAX_SVG_BYTES` | 64 KiB | Per inline `<svg>` block or SVG image file |
+| `MAX_SVG_OPS` | 256 | Drawing operations per SVG (1,024 ops and 128 KiB path data per page; 64 KiB path data, 128 `<defs>` entries, 64 `<use>` expansions, and 4,096 `polygon` tokens per SVG; 2,048 px max canvas dimension; 100:1 max `viewBox` aspect ratio) |
+| `MAX_IMAGE_BYTES` | 4 MiB | Per verified raster image (`png`, `jpeg`, `gif`, `webp`; max 4,096 px per side, 16 MP per image, 64 MP per-page budget [note: cached images can bring counted pixels to ~128 MP, still capped at 16 MP/image and 2,048 px decode]; inline `data:image/*` capped at 256 KiB) |
+| `MAX_FONT_BYTES` | 4 MiB | Per verified site font (**raw `ttf` and `otf` only**; `woff` and `woff2` are rejected by the font cache; inline `data:` font capped at 512 KiB) |
+| Download buttons | 16 | Verified download buttons per page |
+| Link / URL length | 1,024 B / 2,048 B | Max link target / address length |
 
 ---
 
@@ -46,7 +53,7 @@ Anything outside this profile is **ignored safely**: never executed, never fetch
 | `head` | — | Parsed for `title`, `meta`, `link`, `style` |
 | `title` | — | Page/tab title (capped at 200 chars) |
 | `meta` | `charset` | UTF-8 declaration (other `meta` tags ignored; `http-equiv="refresh"` stripped) |
-| `link` | `rel="stylesheet"`, `href` | Site-local relative paths or `cid://` only; external URLs ignored |
+| `link` | `rel="stylesheet"`, `href` | Verified site-relative paths only; `cid://` and external URLs are refused |
 | `style` | — | Inline CSS parsed in document order |
 
 ### Structure & Landmarks
@@ -64,17 +71,18 @@ Anything outside this profile is **ignored safely**: never executed, never fetch
 ### Media & Interactive Disclosure
 | Element | Supported Attributes | Notes |
 | --- | --- | --- |
-| `img` | `src`, `alt`, `width`, `height`, `class`, `id`, `style` | Verified site-relative path, `cid://`, or `data:image/(png\|jpeg\|gif\|webp);base64,...` |
+| `img` | `src`, `alt`, `width`, `height`, `class`, `id`, `style` | Verified site-relative path (`png`, `jpeg`, `gif`, `webp`, or `svg` ≤ 64 KiB) or inline `data:image/(png\|jpeg\|gif\|webp);base64,...` (≤ 256 KiB); `cid://` and external URLs are refused |
 | `figure`, `figcaption` | Global (`id`, `class`, `style`) | Block container + caption |
 | `details`, `summary` | `open` (on `details`), global | Native zero-JS collapsible disclosure widget |
-| `svg` | `viewBox`, `width`, `height`, `fill`, `aria-label`, `class`, `id`, `style` | Safe geometric subset only: `<defs>`, `<path>`, `<use href="#id">`, `<rect>`, `<circle>`, `<polygon>`, `translate(x,y)`, `fill`, `opacity`. Scripts, `<foreignObject>`, `<image>`, `<animate>`, `<set>`, external URLs, and `on*=` reject the SVG |
+| `svg` | `viewBox`, `width`, `height`, `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `opacity`, `transform="translate(x,y)"`, `aria-label`, `class`, `id`, `style` | Safe geometric subset only: `svg`, `defs`, `g`, `path`, `use href="#id"`, `rect` (with `rx`/`ry`), `circle`, `polygon`. Rejected wholesale if text contains `<script`, `<foreignObject`, `<iframe`, `<embed`, `<object`, `<image`, `<animate`, `<set`, `<!ENTITY`, `<!DOCTYPE`, `javascript:`, `http://`, `https://`, `data:`, `file:`, `url(http`, `url(data`, or inline `on*=` (case-insensitive); standard `xmlns` and `xmlns:xlink` are allowed |
 
 ### Global Allowed Attributes
 `id`, `class`, `style`, `aria-label` (plus `href` and `download` on `a`).
 
 ### Stripped / Ignored Elements
-- **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `audio`, `video`, `source`, `track`, `input`, `select`.
-- **Ignored safely:** Any other HTML element (e.g. `form`, `button`, unknown custom tags) is ignored safely without executing scripts or triggering network fetches.
+- **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `audio`, `video`, `source`, `track`, `input`, `select`, `button`.
+- **Ignored safely (content kept):** Any other HTML element (e.g. `form`, `label`, `u`, unknown custom tags) has its tag ignored while its inner text is drawn as ordinary text, without executing scripts or triggering network fetches.
+- **Hidden content:** Boxes hidden or moved out of sight by CSS (`display: none`, `visibility: hidden`/`collapse`, `clip`, `clip-path: inset(50%)`, 1×1 `overflow: hidden`, or offscreen `absolute`/`fixed`) are dropped.
 
 ---
 
@@ -94,7 +102,7 @@ Anything outside this profile is **ignored safely**: never executed, never fetch
 | Child | `nav > a`, `.list > li` | Sum of compounds |
 | Selector list | `h1, h2, .title` | Evaluated independently per selector |
 
-Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-child(...)`) are ignored safely without matching unintended elements.
+Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-child(...)`), attribute selectors, and sibling combinators are ignored safely without matching unintended elements.
 
 ### Cascade & Inheritance
 - Cascade order: UA defaults → author stylesheets (`<link>` and `<style>` in document order) → inline `style=""` → `!important` declarations. Ties are broken by specificity, then source order.
@@ -122,9 +130,9 @@ Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-ch
   font-style: normal;
 }
 ```
-- `src` URLs are restricted strictly to **verified site-local paths**, **`cid://`**, or **inline `data:font/(ttf|otf|woff|woff2);base64,...`**.
-- Font bytes are magic-byte validated (`ttf`, `otf`, `woff`, `woff2`), SHA-256 verified, cached locally by hash, and loaded via Qt Quick `FontLoader`.
-- External URLs (`http://`, `https://`, `//`) are rejected.
+- `src` URLs are restricted strictly to **verified site-relative paths** or **inline base64 `data:` font URLs** (≤ 512 KiB). `cid://` and external URLs (`http://`, `https://`, `//`) are rejected. `@font-face` is the only place in CSS where `url(...)` is accepted.
+- Although the CSS parser recognizes `data:font/(ttf|otf|woff|woff2)` prefixes (as well as `application/x-font-ttf` and `application/font-woff`), the core font cache/isolator (`sanitize_and_isolate_font` in `cache.rs`) **rejects WOFF and WOFF2** and loads **raw TrueType (`.ttf`) and OpenType (`.otf`) SFNT files only**.
+- Font bytes are SHA-256 verified (for Storage files), magic-byte validated as raw TTF/OTF, checked against reserved system and interface family names, isolated by rewriting the `name` table to `lns-<first 12 hex of SHA-256>`, cached locally by SHA-256, and loaded via Qt Quick `FontLoader`.
 
 ### Supported CSS Properties
 
@@ -138,9 +146,10 @@ Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-ch
 | **CSS Grid** | `grid-template-columns` | Fixed `px`, proportional `fr`, `auto`, `repeat(n, <track>)`, `repeat(auto-fit\|auto-fill, minmax(<px>, 1fr))` |
 | **Visual Effects** | `opacity`, `box-shadow` | `opacity`: `0`–`1`; `box-shadow`: `offset-x offset-y [blur] [spread] color` or `none` (rendered as native drop-shadow layer) |
 | **Images** | `object-fit` | `contain`, `cover`, `fill`, `none`, `scale-down` |
+| **Lists** | `list-style`, `list-style-type` | `none`, `disc`, `circle`, `square`, `decimal` |
 
 ### Rejected CSS Constructs
-`url(http://...)`, `url(https://...)`, `@import`, `expression()`, `javascript:`, and unsupported properties/at-rules are safely ignored.
+Any declaration containing `url(...)` outside `@font-face` (even for a site-relative path — there are no CSS background images), `http://`, `https://`, `@import`, `expression()`, or `javascript:`, as well as unsupported properties and at-rules, is dropped.
 
 ---
 
@@ -170,6 +179,8 @@ Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-ch
   }
 }
 ```
+
+(`src_cid` remains in the schema for compatibility but is never fetched; `cid://` subresources are refused.)
 
 Node kinds:
 - `"box"` — Container box (`block`, `flex`, `grid`, `inline-block`), optional `href`, optional `list_marker`, `style`, `children`.
