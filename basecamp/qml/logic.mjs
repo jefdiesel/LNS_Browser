@@ -2959,6 +2959,7 @@ export function createTab(id, opts) {
     loading: Boolean(o.loading),
     loadProgress: Number(o.loadProgress || 0),
     zoomPercent: clampZoomPercent(o.zoomPercent !== undefined ? o.zoomPercent : 100),
+    readingMode: Boolean(o.readingMode),
     history: toArray(o.history),
     historyIdx: typeof o.historyIdx === "number" ? o.historyIdx : -1,
     historyMeta: toArray(o.historyMeta),
@@ -6174,4 +6175,1143 @@ export function computeEnsureVisibleY(currentY, itemTop, itemHeight, contentHeig
  */
 export function computeEnsureVisibleX(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin) {
   return computeEnsureVisibleY(currentX, itemLeft, itemWidth, contentWidth, viewportWidth, margin);
+}
+
+// ── Reading View Helpers (Content Extraction, Blocks, Themes & Settings) ─
+
+export const READING_FONT_SIZE_MIN = 14;
+export const READING_FONT_SIZE_MAX = 40;
+export const READING_FONT_SIZE_STEP = 2;
+export const MAX_READING_BLOCKS = 2000;
+
+export const READING_FONT_PRESETS = [
+  { key: "sans", label: "Sans", description: "Sans-serif font" },
+  { key: "serif", label: "Serif", description: "Serif font" },
+  { key: "mono", label: "Mono", description: "Monospace font" },
+];
+
+export const READING_LINE_SPACING_PRESETS = [
+  { key: "compact", label: "Compact", multiplier: 1.35, percent: 135 },
+  { key: "standard", label: "Standard", multiplier: 1.6, percent: 160 },
+  { key: "wide", label: "Wide", multiplier: 1.9, percent: 190 },
+  { key: "extraWide", label: "Extra wide", multiplier: 2.2, percent: 220 },
+];
+
+export const READING_WIDTH_PRESETS = [
+  { key: "narrow", label: "Narrow", maxPx: 540 },
+  { key: "medium", label: "Medium", maxPx: 680 },
+  { key: "wide", label: "Wide", maxPx: 860 },
+  { key: "full", label: "Full", maxPx: 0 },
+];
+
+export const READING_IMAGE_MODES = ["alt", "show"];
+
+export const READING_THEMES = [
+  {
+    key: "light",
+    label: "Light",
+    shortLabel: "Light",
+    bg: "#ffffff",
+    fg: "#111827",
+    muted: "#475569",
+    link: "#0044cc",
+    surface: "#f3f4f6",
+    border: "#cbd5e1",
+    quoteBar: "#475569",
+    selectionBg: "#bfdbfe",
+    selectionFg: "#111827",
+    focusRing: "#0055ff",
+    focusRingHalo: "#ffffff",
+    isDark: false,
+  },
+  {
+    key: "sepia",
+    label: "Sepia",
+    shortLabel: "Sepia",
+    bg: "#f6eedb",
+    fg: "#2c2218",
+    muted: "#5c4a36",
+    link: "#0b4ea2",
+    surface: "#ece0c6",
+    border: "#c9b896",
+    quoteBar: "#7a6348",
+    selectionBg: "#d4be8d",
+    selectionFg: "#2c2218",
+    focusRing: "#0044cc",
+    focusRingHalo: "#f6eedb",
+    isDark: false,
+  },
+  {
+    key: "dark",
+    label: "Dark",
+    shortLabel: "Dark",
+    bg: "#111827",
+    fg: "#f1f5f9",
+    muted: "#94a3b8",
+    link: "#7dd3fc",
+    surface: "#1e293b",
+    border: "#334155",
+    quoteBar: "#64748b",
+    selectionBg: "#1d4ed8",
+    selectionFg: "#ffffff",
+    focusRing: "#ffd166",
+    focusRingHalo: "#111827",
+    isDark: true,
+  },
+  {
+    key: "hc_black_on_yellow",
+    label: "Black on Yellow",
+    shortLabel: "B/Y",
+    bg: "#fff200",
+    fg: "#000000",
+    muted: "#1f1f00",
+    link: "#0000cc",
+    surface: "#f5e400",
+    border: "#000000",
+    quoteBar: "#000000",
+    selectionBg: "#000000",
+    selectionFg: "#fff200",
+    focusRing: "#000000",
+    focusRingHalo: "#ffffff",
+    isDark: false,
+  },
+  {
+    key: "hc_yellow_on_black",
+    label: "Yellow on Black",
+    shortLabel: "Y/B",
+    bg: "#000000",
+    fg: "#ffe600",
+    muted: "#ffd000",
+    link: "#66e0ff",
+    surface: "#141414",
+    border: "#ffe600",
+    quoteBar: "#ffe600",
+    selectionBg: "#ffe600",
+    selectionFg: "#000000",
+    focusRing: "#ffffff",
+    focusRingHalo: "#000000",
+    isDark: true,
+  },
+];
+
+export const DEFAULT_READING_SETTINGS = {
+  font: "sans",
+  fontSize: 20,
+  lineSpacing: "standard",
+  columnWidth: "medium",
+  theme: "light",
+  imageMode: "alt",
+};
+
+/** Clamps reading view text size to 14–40 px (integer). */
+export function clampReadingFontSize(raw) {
+  const n = Number(raw);
+  if (!isFinite(n) || n <= 0) return DEFAULT_READING_SETTINGS.fontSize;
+  return Math.max(READING_FONT_SIZE_MIN, Math.min(READING_FONT_SIZE_MAX, Math.round(n)));
+}
+
+function findPresetKey(presets, raw, fallbackKey) {
+  const s = String(raw === undefined || raw === null ? "" : raw).trim();
+  for (let i = 0; i < presets.length; i++) {
+    if (presets[i].key === s) return presets[i].key;
+  }
+  return fallbackKey;
+}
+
+/** Validates and normalizes reading view settings (accepts camelCase or snake_case keys). */
+export function normalizeReadingSettings(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const rawSize = r.fontSize !== undefined ? r.fontSize : r.font_size;
+  const rawSpacing = r.lineSpacing !== undefined ? r.lineSpacing : r.line_spacing;
+  const rawWidth = r.columnWidth !== undefined ? r.columnWidth : r.column_width;
+  const rawImageMode = r.imageMode !== undefined ? r.imageMode : r.image_mode;
+  const imgStr = String(rawImageMode === undefined || rawImageMode === null ? "" : rawImageMode).trim();
+  return {
+    font: findPresetKey(READING_FONT_PRESETS, r.font, DEFAULT_READING_SETTINGS.font),
+    fontSize: clampReadingFontSize(rawSize),
+    lineSpacing: findPresetKey(READING_LINE_SPACING_PRESETS, rawSpacing, DEFAULT_READING_SETTINGS.lineSpacing),
+    columnWidth: findPresetKey(READING_WIDTH_PRESETS, rawWidth, DEFAULT_READING_SETTINGS.columnWidth),
+    theme: findPresetKey(READING_THEMES, r.theme, DEFAULT_READING_SETTINGS.theme),
+    imageMode: imgStr === "show" ? "show" : "alt",
+  };
+}
+
+/** Serializes reading view settings into the snake_case object stored in `~/.config/lns-browser/state.json`. */
+export function serializeReadingSettingsForCore(raw) {
+  const norm = normalizeReadingSettings(raw);
+  return {
+    font: norm.font,
+    font_size: norm.fontSize,
+    line_spacing: norm.lineSpacing,
+    column_width: norm.columnWidth,
+    theme: norm.theme,
+    image_mode: norm.imageMode,
+  };
+}
+
+/** Returns the resolved colour palette object for a reading theme key. */
+export function getReadingTheme(themeKey) {
+  const s = String(themeKey || "").trim();
+  for (let i = 0; i < READING_THEMES.length; i++) {
+    if (READING_THEMES[i].key === s) return READING_THEMES[i];
+  }
+  return READING_THEMES[0];
+}
+
+/** Resolves a reading font key ("sans" | "serif" | "mono") to a Qt font family name. */
+export function resolveReadingFontFamily(fontKey, defaultSans, defaultMono) {
+  const k = String(fontKey || "sans").trim();
+  if (k === "serif") return "Georgia";
+  if (k === "mono") return defaultMono || "Menlo";
+  return defaultSans || "Avenir Next";
+}
+
+/** Returns the line spacing preset object for a key. */
+export function getReadingLineSpacing(spacingKey) {
+  const s = String(spacingKey || "").trim();
+  for (let i = 0; i < READING_LINE_SPACING_PRESETS.length; i++) {
+    if (READING_LINE_SPACING_PRESETS[i].key === s) return READING_LINE_SPACING_PRESETS[i];
+  }
+  return READING_LINE_SPACING_PRESETS[1];
+}
+
+/** Cycles to the next preset key in an ordered preset array. */
+export function nextReadingPresetKey(presets, currentKey) {
+  const list = toArray(presets);
+  if (list.length === 0) return "";
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].key === currentKey) {
+      return list[(i + 1) % list.length].key;
+    }
+  }
+  return list[0].key;
+}
+
+/** Returns the column width preset object for a key. */
+export function getReadingWidthPreset(widthKey) {
+  const s = String(widthKey || "").trim();
+  for (let i = 0; i < READING_WIDTH_PRESETS.length; i++) {
+    if (READING_WIDTH_PRESETS[i].key === s) return READING_WIDTH_PRESETS[i];
+  }
+  return READING_WIDTH_PRESETS[1];
+}
+
+/** Computes the effective reading column pixel width inside `viewportWidth`. */
+export function getReadingColumnWidthPx(widthKey, viewportWidth) {
+  const vp = Math.max(300, Number(viewportWidth) || 800);
+  const avail = Math.max(260, Math.round(vp - 48));
+  const preset = getReadingWidthPreset(widthKey);
+  if (!preset || preset.maxPx <= 0) return avail;
+  return Math.max(260, Math.min(avail, preset.maxPx));
+}
+
+/** Computes scaled heading font size in px from the reader's base body font size. */
+export function computeReadingHeadingFontSize(baseFontSize, level) {
+  const fs = clampReadingFontSize(baseFontSize);
+  const lv = Number(level) || 1;
+  if (lv <= 1) return Math.round(fs * 1.75);
+  if (lv === 2) return Math.round(fs * 1.45);
+  if (lv === 3) return Math.round(fs * 1.25);
+  if (lv === 4) return Math.round(fs * 1.12);
+  if (lv === 5) return Math.round(fs * 1.04);
+  return fs;
+}
+
+function readingNodeTag(node) {
+  return node && node.tag ? String(node.tag).toLowerCase() : "";
+}
+
+function isReadingNavOnlyDetails(node) {
+  if (!node || typeof node !== "object" || node.kind !== "details") return false;
+  const kids = toArray(node.children);
+  if (kids.length === 0) return false;
+  for (let i = 0; i < kids.length; i++) {
+    const k = kids[i];
+    if (!k || typeof k !== "object") continue;
+    const t = readingNodeTag(k);
+    if (t !== "nav") return false;
+  }
+  return true;
+}
+
+function inspectReadingSubtreeStats(rootNode, skipChrome) {
+  const stats = { textLen: 0, nonLinkTextLen: 0, hasH1: false, hasNav: false, hasMediaOrTable: false };
+  if (!rootNode || typeof rootNode !== "object") return stats;
+  const stack = [{ node: rootNode, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+    const tag = readingNodeTag(n);
+    if (cur.depth > 0 && skipChrome && (tag === "nav" || tag === "aside" || tag === "footer")) {
+      if (tag === "nav") stats.hasNav = true;
+      continue;
+    }
+    if (tag === "nav") stats.hasNav = true;
+    if (tag === "h1") stats.hasH1 = true;
+    if (n.kind === "table" || n.kind === "image" || tag === "pre") {
+      stats.hasMediaOrTable = true;
+    }
+    if (n.kind === "text") {
+      const runs = toArray(n.runs);
+      for (let i = 0; i < runs.length; i++) {
+        const r = runs[i];
+        if (!r || r.is_br || !r.text) continue;
+        const t = String(r.text).replace(/\s+/g, " ").trim();
+        stats.textLen += t.length;
+        if (!r.href && !n.href) stats.nonLinkTextLen += t.length;
+      }
+      continue;
+    }
+    const kids = toArray(n.children);
+    for (let j = kids.length - 1; j >= 0; j--) {
+      if (kids[j] && typeof kids[j] === "object") {
+        stack.push({ node: kids[j], depth: cur.depth + 1 });
+      }
+    }
+  }
+  return stats;
+}
+
+function isReadingHeaderChrome(node) {
+  if (!node || readingNodeTag(node) !== "header") return false;
+  const stats = inspectReadingSubtreeStats(node, false);
+  if (stats.hasNav) return true;
+  if (stats.hasH1) return false;
+  return stats.nonLinkTextLen < 120;
+}
+
+/**
+ * Picks the main content subtree from a `StaticDocument` render tree:
+ * 1. Best `<main>` landmark with meaningful content.
+ * 2. Single top-level `<article>` (not inside chrome) with meaningful content.
+ * 3. Falls back to `doc.root` (`<body>`) with `stripChrome: true` so site nav/header/aside/footer are omitted.
+ */
+export function selectReadingRootNode(doc) {
+  if (!doc || typeof doc !== "object" || !doc.root || typeof doc.root !== "object") {
+    return { node: null, source: "none", stripChrome: false };
+  }
+
+  const mains = [];
+  const articles = [];
+  const stack = [{ node: doc.root, depth: 0, inChrome: false, inArticle: false }];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+    const tag = readingNodeTag(n);
+    const nextInChrome = cur.inChrome || tag === "nav" || tag === "aside" || tag === "footer";
+
+    if (tag === "main" && !cur.inChrome) {
+      const st = inspectReadingSubtreeStats(n, true);
+      if (st.textLen >= 20 || st.hasMediaOrTable) {
+        mains.push({ node: n, score: st.textLen + (st.hasMediaOrTable ? 40 : 0) });
+      }
+      continue;
+    }
+    if (tag === "article" && !cur.inChrome && !cur.inArticle) {
+      const st = inspectReadingSubtreeStats(n, true);
+      if (st.textLen >= 40 || st.hasMediaOrTable) {
+        articles.push({ node: n, score: st.textLen + (st.hasMediaOrTable ? 40 : 0) });
+      }
+      continue;
+    }
+
+    const kids = toArray(n.children);
+    for (let j = kids.length - 1; j >= 0; j--) {
+      if (kids[j] && typeof kids[j] === "object") {
+        stack.push({
+          node: kids[j],
+          depth: cur.depth + 1,
+          inChrome: nextInChrome,
+          inArticle: cur.inArticle || tag === "article",
+        });
+      }
+    }
+  }
+
+  if (mains.length > 0) {
+    let best = mains[0];
+    for (let i = 1; i < mains.length; i++) {
+      if (mains[i].score > best.score) best = mains[i];
+    }
+    return { node: best.node, source: "main", stripChrome: false };
+  }
+
+  if (articles.length === 1) {
+    return { node: articles[0].node, source: "article", stripChrome: false };
+  }
+
+  return { node: doc.root, source: "body", stripChrome: true };
+}
+
+function collectSubtreeInlineRuns(rootNode, inheritedHref, preserveWs) {
+  const out = [];
+  if (!rootNode || typeof rootNode !== "object") return out;
+  const stack = [{ node: rootNode, depth: 0, href: inheritedHref || "" }];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+    const nodeHref = n.href ? String(n.href).trim() : cur.href;
+    const nodeTag = readingNodeTag(n);
+    const nodeIsCode = nodeTag === "code";
+
+    if (n.kind === "text") {
+      const runs = toArray(n.runs);
+      if (runs.length > 0) {
+        for (let i = 0; i < runs.length; i++) {
+          const r = runs[i];
+          if (!r) continue;
+          if (r.is_br) {
+            out.push({
+              text: "\n",
+              href: (r.href ? String(r.href).trim() : nodeHref) || null,
+              aria_label: r.aria_label || null,
+              font_weight: 400,
+              font_style: "normal",
+              text_decoration: "none",
+              is_br: true,
+              is_code: false,
+            });
+            continue;
+          }
+          const txt = String(r.text || "");
+          if (!txt) continue;
+          out.push({
+            text: txt,
+            href: (r.href ? String(r.href).trim() : nodeHref) || null,
+            aria_label: r.aria_label || (n.aria_label && nodeHref ? n.aria_label : null),
+            font_weight: Number(r.font_weight || (n.style && n.style.font_weight) || 400),
+            font_style: String(r.font_style || (n.style && n.style.font_style) || "normal"),
+            text_decoration: String(r.text_decoration || (n.style && n.style.text_decoration) || "none"),
+            is_br: false,
+            is_code: Boolean(r.is_code || nodeIsCode),
+          });
+        }
+      } else if (n.rich_html) {
+        const plain = decodeHtmlEntities(String(n.rich_html).replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, ""));
+        if (plain) {
+          out.push({
+            text: preserveWs ? plain : plain.replace(/\s+/g, " "),
+            href: nodeHref || null,
+            aria_label: n.aria_label || null,
+            font_weight: Number((n.style && n.style.font_weight) || 400),
+            font_style: String((n.style && n.style.font_style) || "normal"),
+            text_decoration: String((n.style && n.style.text_decoration) || "none"),
+            is_br: false,
+            is_code: nodeIsCode,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (n.kind === "image" || n.kind === "svg") {
+      const alt = sanitizeDisplayText(n.aria_label || n.alt || "", 200);
+      if (alt) {
+        out.push({
+          text: alt,
+          href: nodeHref || null,
+          aria_label: n.aria_label || null,
+          font_weight: 400,
+          font_style: "italic",
+          text_decoration: "none",
+          is_br: false,
+          is_code: false,
+        });
+      }
+      continue;
+    }
+
+    const kids = toArray(n.children);
+    for (let j = kids.length - 1; j >= 0; j--) {
+      if (kids[j] && typeof kids[j] === "object") {
+        stack.push({ node: kids[j], depth: cur.depth + 1, href: nodeHref });
+      }
+    }
+  }
+  return out;
+}
+
+function extractReadingCodeText(node) {
+  const runs = collectSubtreeInlineRuns(node, "", true);
+  let out = "";
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (!r) continue;
+    out += r.is_br ? "\n" : String(r.text || "");
+  }
+  // Strip BiDi/control chars except newline & tab
+  return out.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "").replace(/^\n+|\n+$/g, "");
+}
+
+function readingPlainTextFromRuns(runs, maxLen) {
+  const arr = toArray(runs);
+  let raw = "";
+  for (let i = 0; i < arr.length; i++) {
+    const r = arr[i];
+    if (!r) continue;
+    raw += r.is_br ? " " : String(r.text || "");
+  }
+  return sanitizeDisplayText(raw, maxLen || A11Y_TEXT_NAME_MAX);
+}
+
+function computeUniformRunsHref(runs) {
+  const arr = toArray(runs);
+  let foundHref = "";
+  for (let i = 0; i < arr.length; i++) {
+    const r = arr[i];
+    if (!r || r.is_br) continue;
+    const t = String(r.text || "").trim();
+    if (!t) continue;
+    const h = r.href ? String(r.href).trim() : "";
+    if (!h) return "";
+    if (!foundHref) foundHref = h;
+    else if (foundHref !== h) return "";
+  }
+  return foundHref;
+}
+
+/**
+ * Extracts grouped inline links from a reading block's `runs` array (reusing `extractInlineLinks`
+ * semantics). Returns `[]` when the whole block is a single uniform link (`singleHref` non-empty).
+ */
+export function extractReadingRunsLinks(runs, singleHref) {
+  if (singleHref && String(singleHref).trim() !== "") return [];
+  return extractInlineLinks({ kind: "text", href: null, runs: toArray(runs) });
+}
+
+function isSimpleInlineContainer(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.kind === "text") return true;
+  if (node.kind !== "box") return false;
+  const kids = toArray(node.children);
+  if (kids.length === 0) return false;
+  let hasText = false;
+  for (let i = 0; i < kids.length; i++) {
+    const ch = kids[i];
+    if (!ch || typeof ch !== "object") continue;
+    const tag = readingNodeTag(ch);
+    if (ch.kind === "text") {
+      hasText = true;
+      continue;
+    }
+    if (ch.kind === "box" && (tag === "a" || tag === "span" || tag === "strong" || tag === "em" || tag === "code" || tag === "small" || tag === "p" || tag === "div")) {
+      const sub = toArray(ch.children);
+      if (sub.length === 1 && sub[0] && sub[0].kind === "text") {
+        hasText = true;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return hasText;
+}
+
+function buildTextLikeReadingBlock(type, tag, node, runs, inheritedHref, inQuote, extra) {
+  const cleanRuns = toArray(runs);
+  const plain = readingPlainTextFromRuns(cleanRuns, A11Y_TEXT_NAME_MAX);
+  if (!plain) return null;
+
+  const uniformHref = computeUniformRunsHref(cleanRuns);
+  const effectiveHref = uniformHref || "";
+  const links = extractReadingRunsLinks(cleanRuns, effectiveHref);
+  const ariaLabel = node && node.aria_label ? sanitizeDisplayText(node.aria_label, 200) : "";
+
+  const syntheticNode = {
+    kind: "text",
+    tag: tag || "p",
+    href: effectiveHref || null,
+    aria_label: ariaLabel || null,
+    runs: cleanRuns,
+  };
+  const a11y = computeNodeAccessibleInfo(syntheticNode, { parentHref: "" });
+  if (type === "listItem" && !a11y.isLink) {
+    a11y.roleKey = "listItem";
+    a11y.name = ariaLabel || plain;
+  } else if (type === "quote" && !a11y.isLink) {
+    a11y.roleKey = "paragraph";
+    a11y.name = ariaLabel || plain;
+    a11y.description = a11y.description || "Blockquote";
+  }
+
+  return Object.assign({
+    type: type,
+    tag: tag || "p",
+    text: plain,
+    runs: cleanRuns,
+    href: effectiveHref,
+    links: links,
+    ariaLabel: ariaLabel,
+    inQuote: Boolean(inQuote),
+    a11y: a11y,
+  }, extra || {});
+}
+
+function buildReadingTableRowBlocks(tableNode, inheritedHref, inQuote, budget) {
+  const out = [];
+  if (!tableNode || tableNode.kind !== "table") return out;
+  const rowNodes = toArray(tableNode.children);
+  if (rowNodes.length === 0) return out;
+
+  const headerMeta = computeTableCellHeaders(tableNode);
+  const tableA11y = computeNodeAccessibleInfo(tableNode, {});
+  const tableName = tableA11y.name || "Table";
+
+  // Identify pure column-header rows (all cells are column headers, not row headers)
+  const keptRowIndices = [];
+  let hasDataRow = false;
+  for (let r = 0; r < rowNodes.length; r++) {
+    const rMeta = headerMeta.rows[r] || [];
+    const allColHeader = rMeta.length > 0 && rMeta.every(function (c) { return c.isHeader && !c.isRowHeader; });
+    if (!allColHeader) hasDataRow = true;
+  }
+  for (let r = 0; r < rowNodes.length; r++) {
+    const rMeta = headerMeta.rows[r] || [];
+    const allColHeader = rMeta.length > 0 && rMeta.every(function (c) { return c.isHeader && !c.isRowHeader; });
+    if (hasDataRow && allColHeader) continue;
+    keptRowIndices.push(r);
+  }
+
+  const totalRows = keptRowIndices.length;
+  for (let ki = 0; ki < keptRowIndices.length && budget.count < MAX_READING_BLOCKS; ki++) {
+    const r = keptRowIndices[ki];
+    const rowNode = rowNodes[r];
+    const cellNodes = toArray(rowNode && rowNode.children);
+    const rMeta = headerMeta.rows[r] || [];
+    const cells = [];
+
+    for (let c = 0; c < cellNodes.length; c++) {
+      const cellNode = cellNodes[c];
+      if (!cellNode || typeof cellNode !== "object") continue;
+      const meta = rMeta[c] || { isHeader: false, isRowHeader: false, headerText: "" };
+      const cellRuns = collectSubtreeInlineRuns(cellNode, inheritedHref, false);
+      const cellText = readingPlainTextFromRuns(cellRuns, A11Y_TEXT_NAME_MAX);
+      if (!cellText) continue;
+      const uniformHref = computeUniformRunsHref(cellRuns);
+      const cellLinks = extractReadingRunsLinks(cellRuns, uniformHref);
+      const cellA11y = computeNodeAccessibleInfo(cellNode, {
+        parentHref: "",
+        tableHeaderText: meta.headerText,
+        isRowHeader: meta.isRowHeader,
+      });
+      // For a data cell that also has a column header, keep the concise column header label for visual display
+      const colLabel = !meta.isHeader && c < headerMeta.colHeaders.length && headerMeta.colHeaders[c]
+        ? headerMeta.colHeaders[c]
+        : "";
+      cells.push({
+        isHeader: Boolean(meta.isHeader),
+        isRowHeader: Boolean(meta.isRowHeader),
+        headerLabel: colLabel,
+        text: cellText,
+        runs: cellRuns,
+        href: uniformHref,
+        links: cellLinks,
+        a11y: cellA11y,
+      });
+    }
+
+    if (cells.length === 0) continue;
+    budget.count += 1;
+    out.push({
+      type: "tableRow",
+      tag: "tr",
+      tableName: tableName,
+      isFirstRow: ki === 0,
+      rowIndex: ki,
+      totalRows: totalRows,
+      cells: cells,
+      inQuote: Boolean(inQuote),
+      a11y: {
+        roleKey: "row",
+        name: "Row " + (ki + 1) + " of " + totalRows + (tableName && tableName !== "Table" ? (" — " + tableName) : ""),
+        description: "",
+        ignored: false,
+        headingLevel: 0,
+        isLink: false,
+        isButton: false,
+      },
+    });
+  }
+  return out;
+}
+
+function flattenSubtreeToReadingBlocks(rootNode, stripChrome, budget, detailsDepth) {
+  const blocks = [];
+  if (!rootNode || typeof rootNode !== "object") return blocks;
+  const detDepth = Number(detailsDepth || 0);
+
+  const stack = [{
+    node: rootNode,
+    depth: 0,
+    href: "",
+    inQuote: false,
+    listDepth: 0,
+    listOrdered: false,
+    listIndex: 0,
+  }];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < MAX_TREE_WALK_NODES && budget.count < MAX_READING_BLOCKS) {
+    const cur = stack.pop();
+    const n = cur.node;
+    if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
+    visited += 1;
+
+    const kind = String(n.kind || "box");
+    const tag = readingNodeTag(n);
+    const effectiveHref = (n.href && String(n.href).trim() !== "") ? String(n.href).trim() : cur.href;
+
+    // Chrome skipping (only when flattening <body> fallback)
+    if (stripChrome && cur.depth > 0) {
+      if (tag === "nav" || tag === "aside" || tag === "footer") continue;
+      if (tag === "header" && isReadingHeaderChrome(n)) continue;
+      if (kind === "details" && isReadingNavOnlyDetails(n)) continue;
+    }
+
+    // 1. Horizontal rule
+    if (kind === "hr") {
+      budget.count += 1;
+      blocks.push({
+        type: "hr",
+        tag: "hr",
+        inQuote: cur.inQuote,
+        a11y: computeNodeAccessibleInfo(n, {}),
+      });
+      continue;
+    }
+
+    // 2. Image or SVG
+    if (kind === "image" || kind === "svg") {
+      const hasAltField = n.alt !== undefined && n.alt !== null;
+      const rawAlt = hasAltField ? String(n.alt) : "";
+      const cleanAlt = sanitizeDisplayText(rawAlt, 300);
+      const ariaLabel = n.aria_label ? sanitizeDisplayText(n.aria_label, 200) : "";
+      const displayAlt = ariaLabel || cleanAlt;
+      const decorative =
+        (kind === "image" && hasAltField && rawAlt === "" && !ariaLabel && !effectiveHref) ||
+        (kind === "svg" && !cleanAlt && !ariaLabel && !effectiveHref);
+      const fileUrl = (n.file_url && String(n.file_url).indexOf("file://") === 0) ? String(n.file_url) : "";
+      const nodeForA11y = effectiveHref && !n.href ? Object.assign({}, n, { href: effectiveHref }) : n;
+      const a11y = computeNodeAccessibleInfo(nodeForA11y, { parentHref: "" });
+      budget.count += 1;
+      blocks.push({
+        type: "image",
+        tag: tag || (kind === "svg" ? "svg" : "img"),
+        mediaKind: kind,
+        alt: cleanAlt,
+        ariaLabel: ariaLabel,
+        displayAlt: displayAlt,
+        decorative: decorative,
+        fileUrl: fileUrl,
+        naturalWidth: Number(n.natural_width || 0) || 0,
+        naturalHeight: Number(n.natural_height || 0) || 0,
+        vbX: n.vb_x !== undefined && n.vb_x !== null ? Number(n.vb_x) : 0,
+        vbY: n.vb_y !== undefined && n.vb_y !== null ? Number(n.vb_y) : 0,
+        vbW: n.vb_w !== undefined && n.vb_w !== null ? Number(n.vb_w) : 100,
+        vbH: n.vb_h !== undefined && n.vb_h !== null ? Number(n.vb_h) : 100,
+        ops: kind === "svg" ? toArray(n.ops) : [],
+        href: effectiveHref,
+        inQuote: cur.inQuote,
+        a11y: a11y,
+      });
+      continue;
+    }
+
+    // 3. Table simplified to rows
+    if (kind === "table") {
+      const rowBlocks = buildReadingTableRowBlocks(n, effectiveHref, cur.inQuote, budget);
+      for (let ri = 0; ri < rowBlocks.length; ri++) {
+        blocks.push(rowBlocks[ri]);
+      }
+      continue;
+    }
+
+    // 4. Collapsible details
+    if (kind === "details") {
+      const sumNode = n.summary || null;
+      const sumRuns = sumNode ? collectSubtreeInlineRuns(sumNode, effectiveHref, false) : [];
+      const sumText = readingPlainTextFromRuns(sumRuns, 300) || "Details";
+      const sumA11y = computeNodeAccessibleInfo(n, { detailsExpanded: Boolean(n.open) });
+      const childContainer = { kind: "box", tag: "div", children: toArray(n.children) };
+      const childBlocks = detDepth < 8
+        ? flattenSubtreeToReadingBlocks(childContainer, false, budget, detDepth + 1)
+        : [];
+      budget.count += 1;
+      blocks.push({
+        type: "details",
+        tag: "details",
+        open: Boolean(n.open),
+        summaryText: sumText,
+        summaryRuns: sumRuns,
+        blocks: childBlocks,
+        inQuote: cur.inQuote,
+        a11y: sumA11y,
+      });
+      continue;
+    }
+
+    // 5. Code block (<pre>)
+    if (tag === "pre") {
+      const codeText = extractReadingCodeText(n);
+      if (codeText) {
+        budget.count += 1;
+        blocks.push({
+          type: "code",
+          tag: "pre",
+          text: codeText,
+          inQuote: cur.inQuote,
+          a11y: {
+            roleKey: "staticText",
+            name: codeText.slice(0, A11Y_TEXT_NAME_MAX),
+            description: "Code block",
+            ignored: false,
+            headingLevel: 0,
+            isLink: false,
+            isButton: false,
+          },
+        });
+      }
+      continue;
+    }
+
+    // 6. Headings (h1..h6)
+    const hLevel = headingLevelForTag(tag);
+    if (hLevel > 0) {
+      const hRuns = collectSubtreeInlineRuns(n, effectiveHref, false);
+      const hBlock = buildTextLikeReadingBlock("heading", tag, n, hRuns, effectiveHref, cur.inQuote, { level: hLevel });
+      if (hBlock) {
+        budget.count += 1;
+        blocks.push(hBlock);
+      }
+      continue;
+    }
+
+    // 7. List items (<li>)
+    if (tag === "li") {
+      const marker = (n.list_marker && String(n.list_marker).trim() !== "")
+        ? String(n.list_marker).trim()
+        : (cur.listOrdered ? (String(cur.listIndex + 1) + ".") : "•");
+      const itemDepth = Math.min(4, Math.max(0, cur.listDepth - 1));
+      if (isSimpleInlineContainer(n)) {
+        const liRuns = collectSubtreeInlineRuns(n, effectiveHref, false);
+        const liBlock = buildTextLikeReadingBlock("listItem", "li", n, liRuns, effectiveHref, cur.inQuote, {
+          marker: marker,
+          ordered: cur.listOrdered,
+          depth: itemDepth,
+        });
+        if (liBlock) {
+          budget.count += 1;
+          blocks.push(liBlock);
+        }
+        continue;
+      }
+      // Complex <li> containing nested lists or multiple blocks: emit leading text as listItem, then traverse rest
+      const kids = toArray(n.children);
+      let markerUsed = false;
+      const tailFrames = [];
+      for (let i = 0; i < kids.length; i++) {
+        const ch = kids[i];
+        if (!ch || typeof ch !== "object") continue;
+        const chTag = readingNodeTag(ch);
+        if (!markerUsed && (ch.kind === "text" || ((chTag === "p" || chTag === "div" || chTag === "a") && isSimpleInlineContainer(ch)))) {
+          const liRuns = collectSubtreeInlineRuns(ch, effectiveHref, false);
+          const liBlock = buildTextLikeReadingBlock("listItem", "li", n, liRuns, effectiveHref, cur.inQuote, {
+            marker: marker,
+            ordered: cur.listOrdered,
+            depth: itemDepth,
+          });
+          if (liBlock) {
+            budget.count += 1;
+            blocks.push(liBlock);
+            markerUsed = true;
+            continue;
+          }
+        }
+        tailFrames.push({
+          node: ch,
+          depth: cur.depth + 1,
+          href: effectiveHref,
+          inQuote: cur.inQuote,
+          listDepth: cur.listDepth,
+          listOrdered: cur.listOrdered,
+          listIndex: 0,
+        });
+      }
+      for (let j = tailFrames.length - 1; j >= 0; j--) {
+        stack.push(tailFrames[j]);
+      }
+      continue;
+    }
+
+    // 8. Definition list term/description
+    if (tag === "dt" || tag === "dd") {
+      if (isSimpleInlineContainer(n)) {
+        const dRuns = collectSubtreeInlineRuns(n, effectiveHref, false);
+        const dBlock = tag === "dd"
+          ? buildTextLikeReadingBlock("listItem", "dd", n, dRuns, effectiveHref, cur.inQuote, {
+              marker: "—",
+              ordered: false,
+              depth: Math.min(4, cur.listDepth),
+            })
+          : buildTextLikeReadingBlock(cur.inQuote ? "quote" : "paragraph", "dt", n, dRuns, effectiveHref, cur.inQuote, {
+              isTerm: true,
+              isCaption: false,
+            });
+        if (dBlock) {
+          budget.count += 1;
+          blocks.push(dBlock);
+        }
+        continue;
+      }
+    }
+
+    // 9. Standalone text node or simple paragraph/figcaption/link-box
+    if (kind === "text" || ((tag === "p" || tag === "figcaption") && isSimpleInlineContainer(n))) {
+      const pRuns = collectSubtreeInlineRuns(n, effectiveHref, false);
+      const pText = readingPlainTextFromRuns(pRuns, 200);
+      // Skip common "Skip to content" skip links when flattening body fallback
+      if (stripChrome && /^skip\s+to\s+(?:main\s+)?content$/i.test(pText) && (!effectiveHref || effectiveHref.charAt(0) === "#")) {
+        continue;
+      }
+      const bType = cur.inQuote ? "quote" : "paragraph";
+      const pBlock = buildTextLikeReadingBlock(bType, tag || "p", n, pRuns, effectiveHref, cur.inQuote, {
+        isCaption: tag === "figcaption",
+        isTerm: false,
+      });
+      if (pBlock) {
+        budget.count += 1;
+        blocks.push(pBlock);
+      }
+      continue;
+    }
+
+    // 10. Generic container box (body, main, article, section, div, blockquote, ul, ol, dl, figure, a...)
+    const nextInQuote = cur.inQuote || tag === "blockquote";
+    const isListTag = tag === "ul" || tag === "ol" || tag === "dl";
+    const nextListDepth = isListTag ? (cur.listDepth + 1) : cur.listDepth;
+    const nextListOrdered = isListTag ? (tag === "ol") : cur.listOrdered;
+    const kids = toArray(n.children);
+
+    // Track <li> indices in forward order before pushing in reverse for stack pop order
+    const childFrames = [];
+    let liCounter = 0;
+    for (let i = 0; i < kids.length; i++) {
+      const ch = kids[i];
+      if (!ch || typeof ch !== "object") continue;
+      const chTag = readingNodeTag(ch);
+      const myIdx = chTag === "li" ? liCounter++ : 0;
+      childFrames.push({
+        node: ch,
+        depth: cur.depth + 1,
+        href: effectiveHref,
+        inQuote: nextInQuote,
+        listDepth: nextListDepth,
+        listOrdered: nextListOrdered,
+        listIndex: myIdx,
+      });
+    }
+    for (let j = childFrames.length - 1; j >= 0; j--) {
+      stack.push(childFrames[j]);
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * Extracts the main content from a `StaticDocument` render tree and flattens it into a
+ * single-column array of semantic reading blocks (dropping all page CSS layout/colours/fonts).
+ */
+export function buildReadingBlocks(doc, opts) {
+  if (!doc || typeof doc !== "object" || !doc.root) return [];
+  const o = opts || {};
+  const picked = selectReadingRootNode(doc);
+  if (!picked.node) return [];
+
+  const budget = { count: 0 };
+  let blocks = flattenSubtreeToReadingBlocks(picked.node, picked.stripChrome, budget);
+
+  // If chrome stripping produced an empty reading view, fall back to flattening the whole body
+  if (blocks.length === 0 && picked.stripChrome) {
+    const fallbackBudget = { count: 0 };
+    blocks = flattenSubtreeToReadingBlocks(doc.root, false, fallbackBudget);
+  }
+
+  // Prepend document <title> as H1 if the extracted content has no level-1 heading
+  const cleanTitle = doc.title ? sanitizeDisplayText(doc.title, 200) : "";
+  if (cleanTitle && !o.omitSyntheticTitle) {
+    let hasH1 = false;
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i] && blocks[i].type === "heading" && blocks[i].level === 1) {
+        hasH1 = true;
+        break;
+      }
+    }
+    if (!hasH1) {
+      blocks.unshift({
+        type: "heading",
+        level: 1,
+        tag: "h1",
+        text: cleanTitle,
+        runs: [{
+          text: cleanTitle,
+          href: null,
+          aria_label: null,
+          font_weight: 700,
+          font_style: "normal",
+          text_decoration: "none",
+          is_br: false,
+          is_code: false,
+        }],
+        href: "",
+        links: [],
+        ariaLabel: "",
+        inQuote: false,
+        syntheticTitle: true,
+        a11y: {
+          roleKey: "heading",
+          name: cleanTitle,
+          description: "Heading level 1",
+          ignored: false,
+          headingLevel: 1,
+          isLink: false,
+          isButton: false,
+        },
+      });
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * Formats a reading block's semantic `runs` into clean Qt RichText HTML using ONLY the reader's
+ * own theme colours, font settings, line-height percentage, and high-contrast keyboard link focus.
+ */
+export function formatReadingRunsHtml(runs, opts) {
+  const o = opts || {};
+  const theme = getReadingTheme(o.themeKey || (o.theme && o.theme.key) || "light");
+  const monoFamily = String(o.monoFamily || "Menlo").replace(/["'<>;&]/g, "");
+  const lhPct = Math.max(100, Math.min(300, Math.round(Number(o.lineHeightPercent || 160))));
+  const focusIdx = (o.focusedLinkIndex !== undefined && o.focusedLinkIndex !== null) ? Number(o.focusedLinkIndex) : -1;
+  const isBoldBlock = Boolean(o.isHeading || o.isTerm);
+  const arr = toArray(runs);
+
+  let body = "";
+  let linkGroupIdx = -1;
+  let prevHref = "";
+  let prevAria = "";
+
+  for (let i = 0; i < arr.length; i++) {
+    const r = arr[i];
+    if (!r) continue;
+    if (r.is_br) {
+      body += "<br>";
+      continue;
+    }
+    const rawText = String(r.text || "");
+    if (!rawText) continue;
+
+    const href = r.href ? String(r.href).trim() : "";
+    const aria = r.aria_label ? sanitizeDisplayText(r.aria_label, 200) : "";
+    let isFocusedLink = false;
+    if (href) {
+      if (href !== prevHref || aria !== prevAria) {
+        linkGroupIdx += 1;
+        prevHref = href;
+        prevAria = aria;
+      }
+      isFocusedLink = isFinite(focusIdx) && focusIdx >= 0 && linkGroupIdx === focusIdx;
+    } else {
+      prevHref = "";
+      prevAria = "";
+    }
+
+    let inner = escapeHtml(rawText);
+    if (r.is_code) {
+      inner = '<span style="font-family:\'' + monoFamily + '\';background-color:' + theme.surface + ';">' + inner + "</span>";
+    }
+    if (!isBoldBlock && Number(r.font_weight || 400) >= 600) {
+      inner = "<b>" + inner + "</b>";
+    }
+    if (r.font_style === "italic" || r.font_style === "oblique") {
+      inner = "<i>" + inner + "</i>";
+    }
+    if (r.text_decoration === "line-through") {
+      inner = "<s>" + inner + "</s>";
+    }
+
+    if (href) {
+      const linkStyle = isFocusedLink
+        ? ("background-color:" + theme.focusRing + ";color:" + theme.focusRingHalo + ";text-decoration:underline;font-weight:700;")
+        : ("color:" + theme.link + ";text-decoration:underline;");
+      body += '<a href="' + escapeHtml(href) + '" style="' + linkStyle + '">' + inner + "</a>";
+    } else {
+      body += inner;
+    }
+  }
+
+  return '<div style="margin:0;line-height:' + lhPct + '%;color:' + theme.fg + ';">' + body + "</div>";
+}
+
+/**
+ * Extracts clean multi-line plain text from flattened reading blocks (for "Copy text" and Find).
+ */
+export function extractReadingBlocksPlainText(blocks) {
+  const list = toArray(blocks);
+  const lines = [];
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "heading" || b.type === "paragraph" || b.type === "code") {
+      if (b.text) lines.push(String(b.text));
+    } else if (b.type === "quote") {
+      if (b.text) lines.push("> " + String(b.text));
+    } else if (b.type === "listItem") {
+      if (b.text) lines.push((b.marker ? (b.marker + " ") : "• ") + String(b.text));
+    } else if (b.type === "tableRow") {
+      const cells = toArray(b.cells);
+      const cellParts = [];
+      for (let c = 0; c < cells.length; c++) {
+        const cell = cells[c];
+        if (!cell || !cell.text) continue;
+        cellParts.push(cell.headerLabel ? (cell.headerLabel + ": " + cell.text) : cell.text);
+      }
+      if (cellParts.length > 0) lines.push(cellParts.join(" · "));
+    } else if (b.type === "image") {
+      if (!b.decorative && b.displayAlt) lines.push("[Image: " + b.displayAlt + "]");
+    } else if (b.type === "details") {
+      if (b.summaryText) lines.push(String(b.summaryText));
+      const nested = extractReadingBlocksPlainText(b.blocks);
+      if (nested) lines.push(nested);
+    }
+  }
+  return lines.join("\n\n");
+}
+
+/** Counts case-insensitive substring matches across reading view blocks (for Find in Page). */
+export function countReadingBlocksMatches(blocks, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return 0;
+  const plain = extractReadingBlocksPlainText(blocks).toLowerCase();
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = plain.indexOf(q, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + q.length;
+  }
+  return count;
 }

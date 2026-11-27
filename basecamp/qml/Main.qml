@@ -62,6 +62,7 @@ Item {
     property var avatarMap: ({})
     property var lastVerifiedSites: ({})
     property var recentDownloads: []
+    property var readingSettings: Logic.DEFAULT_READING_SETTINGS
 
     // Native static renderer caches (strictly keyed by lowercased 64-hex SHA-256) & bounded parallel async asset pipeline
     property string localCacheDir: ""
@@ -151,6 +152,8 @@ Item {
     readonly property bool activeTabHasSite: activeTab !== null && activeTab.url !== "" && activeTab.kind !== "internal"
     readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError)
     readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && activeTab.siteInfo !== null && !activeTab.siteInfo.hasSite && activeTab.staticDoc === null
+    readonly property bool activeTabCanRead: activeTab !== null && !activeTabIsHistory && activeTab.staticDoc !== null && !activeTab.notFoundState && !activeTab.storageError
+    readonly property bool activeTabReadingMode: activeTabCanRead && !!activeTab.readingMode
     readonly property var activeBadge: Logic.formatBadgeState(activeTab, badgeExpanded)
     readonly property var activeBadgeA11y: Logic.formatBadgeAccessibleInfo(activeBadge, activeTab)
     readonly property bool activeTabVerified: activeBadge.verified
@@ -655,7 +658,9 @@ Item {
     }
 
     function focusActiveViewport() {
-        if (staticPageView && staticPageView.visible) {
+        if (readingPageView && readingPageView.visible) {
+            readingPageView.focusViewport()
+        } else if (staticPageView && staticPageView.visible) {
             staticPageView.focusViewport()
         } else if (favoritesScroll && favoritesScroll.visible) {
             favoritesScroll.forceActiveFocus()
@@ -699,6 +704,7 @@ Item {
     onDownloadBannerChanged: if (downloadBanner === null) Qt.callLater(rescueFocus)
     onHistoryClearConfirmChanged: if (!historyClearConfirm) Qt.callLater(rescueFocus)
     onActiveTabIndexChanged: Qt.callLater(rescueFocus)
+    onActiveTabReadingModeChanged: Qt.callLater(rescueFocus)
 
     // A keyboard action that destroys the focused control (closing a tab, removing a History
     // entry) leaves nothing focused: put focus on the page once the list has updated.
@@ -895,6 +901,7 @@ Item {
             siteInfo: null,
             notFoundState: null,
             storageError: null,
+            readingMode: false,
             rawHtml: "",
             stylesheetsMap: null,
             history: histState.history,
@@ -968,6 +975,7 @@ Item {
             siteInfo: null,
             notFoundState: null,
             storageError: null,
+            readingMode: false,
             rawHtml: "",
             stylesheetsMap: null,
             history: histState.history,
@@ -1073,13 +1081,41 @@ Item {
         patchTabById(activeTab.id, { zoomPercent: clamped })
     }
 
+    function toggleReadingMode() {
+        if (!activeTabCanRead || !activeTab) return
+        closeAllPopups()
+        var next = !activeTab.readingMode
+        patchTabById(activeTab.id, { readingMode: next })
+        Qt.callLater(focusActiveViewport)
+    }
+
+    function updateReadingSettings(nextSettings) {
+        var norm = Logic.normalizeReadingSettings(nextSettings)
+        readingSettings = norm
+        if (bridgeReady) {
+            callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ reading_view: Logic.serializeReadingSettingsForCore(norm) })], function() {}, function() {}, 5000)
+        }
+    }
+
+    function stepReadingFontSize(delta) {
+        var cur = Logic.normalizeReadingSettings(readingSettings)
+        updateReadingSettings(Object.assign({}, cur, { fontSize: Logic.clampReadingFontSize(cur.fontSize + delta) }))
+    }
+
+    function resetReadingFontSize() {
+        var cur = Logic.normalizeReadingSettings(readingSettings)
+        updateReadingSettings(Object.assign({}, cur, { fontSize: Logic.DEFAULT_READING_SETTINGS.fontSize }))
+    }
+
     function runFind() {
         var q = findQuery.trim()
         if (!q || !activeTab || !activeTab.staticDoc) {
             findStatus = ""
             return
         }
-        var count = Logic.countStaticTreeMatches(activeTab.staticDoc, q)
+        var count = activeTabReadingMode
+            ? Logic.countReadingBlocksMatches(Logic.buildReadingBlocks(activeTab.staticDoc, {}), q)
+            : Logic.countStaticTreeMatches(activeTab.staticDoc, q)
         findStatus = count + (count === 1 ? " match" : " matches")
     }
 
@@ -1373,6 +1409,9 @@ Item {
                     if (vRec) Logic.safeMapSet(vMap, vRec.name, vRec)
                 }
                 lastVerifiedSites = vMap
+            }
+            if (st && st.reading_view && typeof st.reading_view === "object") {
+                readingSettings = Logic.normalizeReadingSettings(st.reading_view)
             }
             stateLoaded = true
             maybeSeedDefaultFavorites()
@@ -4177,9 +4216,31 @@ Item {
         sequences: ["Ctrl+Y"]
         onActivated: root.openHistoryPage()
     }
-    Shortcut { sequences: ["Ctrl++", "Ctrl+="]; onActivated: if (root.activeTab) root.setZoom(root.activeTab.zoomPercent + 10) }
-    Shortcut { sequences: ["Ctrl+-"]; onActivated: if (root.activeTab) root.setZoom(root.activeTab.zoomPercent - 10) }
-    Shortcut { sequences: ["Ctrl+0"]; onActivated: if (root.activeTab) root.setZoom(100) }
+    Shortcut {
+        sequences: ["Ctrl+Shift+R"]
+        onActivated: root.toggleReadingMode()
+    }
+    Shortcut {
+        sequences: ["Ctrl++", "Ctrl+="]
+        onActivated: {
+            if (root.activeTabReadingMode) root.stepReadingFontSize(Logic.READING_FONT_SIZE_STEP)
+            else if (root.activeTab) root.setZoom(root.activeTab.zoomPercent + 10)
+        }
+    }
+    Shortcut {
+        sequences: ["Ctrl+-"]
+        onActivated: {
+            if (root.activeTabReadingMode) root.stepReadingFontSize(-Logic.READING_FONT_SIZE_STEP)
+            else if (root.activeTab) root.setZoom(root.activeTab.zoomPercent - 10)
+        }
+    }
+    Shortcut {
+        sequences: ["Ctrl+0"]
+        onActivated: {
+            if (root.activeTabReadingMode) root.resetReadingFontSize()
+            else if (root.activeTab) root.setZoom(100)
+        }
+    }
     Shortcut {
         sequences: ["Escape"]
         onActivated: {
@@ -4769,6 +4830,58 @@ Item {
                                     Accessible.ignored: true
                                 }
                             }
+                        }
+                    }
+
+                    // Reading View Toggle Button (per-tab, Ctrl+Shift+R)
+                    Rectangle {
+                        id: readerModeBtn
+                        readonly property bool canRead: root.activeTabCanRead
+                        readonly property bool isReading: root.activeTabReadingMode
+                        implicitWidth: readerBtnTxt.implicitWidth + px(16)
+                        Layout.preferredWidth: implicitWidth
+                        Layout.preferredHeight: px(32)
+                        width: implicitWidth; height: px(32); radius: px(7)
+                        color: isReading ? root.brass : root.raised
+                        border.color: isReading ? root.brass : root.line
+                        opacity: canRead ? 1.0 : 0.4
+                        activeFocusOnTab: canRead
+                        Keys.onReturnPressed: function(event) { if (canRead) { root.toggleReadingMode(); event.accepted = true } }
+                        Keys.onEnterPressed: function(event) { if (canRead) { root.toggleReadingMode(); event.accepted = true } }
+                        Keys.onSpacePressed: function(event) { if (canRead) { root.toggleReadingMode(); event.accepted = true } }
+                        Accessible.role: Accessible.Button
+                        Accessible.checkable: true
+                        Accessible.checked: isReading
+                        Accessible.name: isReading ? "Exit reading view" : "Reading view"
+                        Accessible.description: canRead ? "Toggle single-column reading view for this tab (Ctrl+Shift+R)" : "Reading view unavailable on this page"
+                        Accessible.focusable: canRead
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: if (canRead) root.toggleReadingMode()
+                        Text {
+                            id: readerBtnTxt
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "Reader"
+                            color: readerModeBtn.isReading ? root.slate : root.ink
+                            font.pixelSize: px(12)
+                            font.bold: readerModeBtn.isReading
+                            Accessible.ignored: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: readerModeBtn.canRead
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.toggleReadingMode()
+                        }
+                        Rectangle {
+                            visible: readerModeBtn.activeFocus
+                            anchors.fill: parent
+                            radius: readerModeBtn.radius
+                            color: "transparent"
+                            border.width: 2
+                            border.color: root.focusRing
+                            z: 20
+                            Accessible.ignored: true
                         }
                     }
 
@@ -5891,6 +6004,7 @@ Item {
                         anchors.fill: parent
                         visible: root.activeTab !== null
                             && !root.activeTabIsHistory
+                            && !root.activeTabReadingMode
                             && root.activeTab.staticDoc !== null
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
@@ -5914,6 +6028,25 @@ Item {
                                 root.rerenderTabStatic(root.activeTab.id, root.activeTab.navSeq, newW)
                             }
                         }
+                    }
+
+                    // A2. Native Qt Quick Reading View (per-tab single-column reader, persisted preferences)
+                    ReadingPage {
+                        id: readingPageView
+                        anchors.fill: parent
+                        visible: root.activeTabReadingMode
+                        doc: root.activeTabReadingMode ? root.activeTab.staticDoc : null
+                        pageKey: root.activeTab ? (root.activeTab.id + "|" + root.activeTab.navSeq + "|" + root.activeTab.url) : ""
+                        skippedUnverifiedCount: root.activeTab ? (root.activeTab.skippedUnverifiedCount || 0) : 0
+                        readingSettings: root.readingSettings
+                        defaultSans: root.sans
+                        defaultMono: root.mono
+                        pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
+                        uiScale: Theme.typography.scale || 1
+                        onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
+                        onSettingsChanged: function(nextSettings) { root.updateReadingSettings(nextSettings) }
+                        onCloseRequested: root.toggleReadingMode()
+                        onCopyAllRequested: function(plainText) { root.copyText(plainText) }
                     }
 
                     // B. Loading Indicator
@@ -7105,7 +7238,7 @@ Item {
                     color: (mFindArea.containsMouse || activeFocus) ? root.raised : "transparent"
                     activeFocusOnTab: true
                     KeyNavigation.up: menuDlItem
-                    KeyNavigation.down: menuFilesItem.visible ? menuFilesItem : menuPubItem
+                    KeyNavigation.down: menuReaderItem.visible ? menuReaderItem : (menuFilesItem.visible ? menuFilesItem : menuPubItem)
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
                     Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
                     Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.findOpen = true; Qt.callLater(function() { findInput.forceActiveFocus(); findInput.selectAll() }); event.accepted = true }
@@ -7135,6 +7268,38 @@ Item {
                     Rectangle { visible: menuFindItem.activeFocus; anchors.fill: parent; radius: menuFindItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                 }
 
+                // Reading View (⇧⌘R)
+                Rectangle {
+                    id: menuReaderItem
+                    visible: root.activeTabCanRead
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: (mReaderArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: true
+                    KeyNavigation.up: menuFindItem
+                    KeyNavigation.down: menuFilesItem.visible ? menuFilesItem : menuPubItem
+                    Keys.onReturnPressed: function(event) { root.toggleReadingMode(); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.toggleReadingMode(); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.toggleReadingMode(); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.checkable: true
+                    Accessible.checked: root.activeTabReadingMode
+                    Accessible.name: root.activeTabReadingMode ? "Exit Reading View" : "Reading View"
+                    Accessible.description: "Shortcut Ctrl+Shift+R"
+                    Accessible.focusable: root.menuOpen && visible
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: root.toggleReadingMode()
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: root.activeTabReadingMode ? "Exit Reading View" : "Reading View"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
+                        Text { textFormat: Text.PlainText; text: "⇧⌘R"; color: root.dim; font.family: root.mono; font.pixelSize: px(11); Accessible.ignored: true }
+                    }
+                    MouseArea {
+                        id: mReaderArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleReadingMode()
+                    }
+                    Rectangle { visible: menuReaderItem.activeFocus; anchors.fill: parent; radius: menuReaderItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                }
+
                 // Site Files (when current site has a file list)
                 Rectangle {
                     id: menuFilesItem
@@ -7142,7 +7307,7 @@ Item {
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mFilesArea.containsMouse || activeFocus) ? root.raised : "transparent"
                     activeFocusOnTab: true
-                    KeyNavigation.up: menuFindItem
+                    KeyNavigation.up: menuReaderItem.visible ? menuReaderItem : menuFindItem
                     KeyNavigation.down: menuPubItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
                     Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.filesDrawerOpen = !root.filesDrawerOpen; event.accepted = true }
@@ -7172,7 +7337,7 @@ Item {
                     Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
                     color: (mPubArea.containsMouse || activeFocus) ? root.raised : "transparent"
                     activeFocusOnTab: true
-                    KeyNavigation.up: menuFilesItem.visible ? menuFilesItem : menuFindItem
+                    KeyNavigation.up: menuFilesItem.visible ? menuFilesItem : (menuReaderItem.visible ? menuReaderItem : menuFindItem)
                     KeyNavigation.down: menuSettingsItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
                     Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.publishOpen = !root.publishOpen; root.settingsOpen = false; root.downloadsDrawerOpen = false; event.accepted = true }
