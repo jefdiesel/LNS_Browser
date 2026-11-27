@@ -240,6 +240,32 @@ import {
   highlightFocusedRichLink,
   normalizeQtLocaleName,
 } from "./qml/logic.mjs";
+import {
+  buildReadingBlocks,
+  clampReadingFontSize,
+  computeReadingHeadingFontSize,
+  countReadingBlocksMatches,
+  DEFAULT_READING_SETTINGS,
+  extractReadingBlocksPlainText,
+  extractReadingRunsLinks,
+  formatReadingRunsHtml,
+  getReadingColumnWidthPx,
+  getReadingLineSpacing,
+  getReadingTheme,
+  getReadingWidthPreset,
+  nextReadingPresetKey,
+  normalizeReadingSettings,
+  READING_FONT_PRESETS,
+  READING_FONT_SIZE_MAX,
+  READING_FONT_SIZE_MIN,
+  READING_FONT_SIZE_STEP,
+  READING_LINE_SPACING_PRESETS,
+  READING_THEMES,
+  READING_WIDTH_PRESETS,
+  resolveReadingFontFamily,
+  selectReadingRootNode,
+  serializeReadingSettingsForCore,
+} from "./qml/logic.mjs";
 
 import {
   SELECTION_END,
@@ -3432,4 +3458,410 @@ test("No site shows nothing: unregistered, registered without a site, and disabl
   assert.ok(!nav.includes("dispatchNoSite(tabId, navSeq, info)"), "no-site path must never pass record info");
   assert.ok(nav.includes("Logic.isNameNotFoundError(err)"), "resolve/page not-found errors collapse into no-site");
   assert.ok(nav.indexOf("if (info.hasSite)") < nav.indexOf("cacheRecordAvatarIfPresent"), "avatar is cached only when a site exists");
+});
+
+// ── Reading View (Settings, Themes, Main Content Selection, Flattening) ──
+
+test("Reading View: settings normalization, 14-40px clamping, themes, fonts, spacing, width, and serialization", () => {
+  assert.equal(READING_FONT_SIZE_MIN, 14);
+  assert.equal(READING_FONT_SIZE_MAX, 40);
+  assert.equal(READING_FONT_SIZE_STEP, 2);
+
+  // Font size clamping covers full 14..40 px range
+  assert.equal(clampReadingFontSize(8), 14);
+  assert.equal(clampReadingFontSize(14), 14);
+  assert.equal(clampReadingFontSize(26), 26);
+  assert.equal(clampReadingFontSize(40), 40);
+  assert.equal(clampReadingFontSize(99), 40);
+  assert.equal(clampReadingFontSize("bad"), DEFAULT_READING_SETTINGS.fontSize);
+
+  // Normalization accepts both camelCase and snake_case (from Rust state.json) and defaults bad inputs
+  const fromSnake = normalizeReadingSettings({
+    font: "serif",
+    font_size: 32,
+    line_spacing: "extraWide",
+    column_width: "wide",
+    theme: "hc_yellow_on_black",
+    image_mode: "show",
+  });
+  assert.deepEqual(fromSnake, {
+    font: "serif",
+    fontSize: 32,
+    lineSpacing: "extraWide",
+    columnWidth: "wide",
+    theme: "hc_yellow_on_black",
+    imageMode: "show",
+  });
+  assert.deepEqual(serializeReadingSettingsForCore(fromSnake), {
+    font: "serif",
+    font_size: 32,
+    line_spacing: "extraWide",
+    column_width: "wide",
+    theme: "hc_yellow_on_black",
+    image_mode: "show",
+  });
+
+  const bogus = normalizeReadingSettings({
+    font: "papyrus",
+    fontSize: -5,
+    lineSpacing: "tiny",
+    columnWidth: "infinite",
+    theme: "rainbow",
+    imageMode: "bogus",
+  });
+  assert.deepEqual(bogus, DEFAULT_READING_SETTINGS);
+
+  // All 5 required colour themes exist with distinct high-contrast palettes
+  assert.deepEqual(
+    READING_THEMES.map((t) => t.key),
+    ["light", "sepia", "dark", "hc_black_on_yellow", "hc_yellow_on_black"],
+  );
+  const by = getReadingTheme("hc_black_on_yellow");
+  assert.equal(by.fg, "#000000");
+  assert.equal(by.bg, "#fff200");
+  const yb = getReadingTheme("hc_yellow_on_black");
+  assert.equal(yb.bg, "#000000");
+  assert.equal(yb.fg, "#ffe600");
+  assert.equal(getReadingTheme("unknown").key, "light");
+
+  // Font resolution maps sans/serif/mono cleanly
+  assert.equal(resolveReadingFontFamily("sans", "Avenir Next", "Menlo"), "Avenir Next");
+  assert.equal(resolveReadingFontFamily("serif", "Avenir Next", "Menlo"), "Georgia");
+  assert.equal(resolveReadingFontFamily("mono", "Avenir Next", "Menlo"), "Menlo");
+  assert.equal(READING_FONT_PRESETS.length, 3);
+
+  // Line spacing & column width presets and cycling
+  assert.equal(getReadingLineSpacing("standard").percent, 160);
+  assert.equal(getReadingLineSpacing("extraWide").percent, 220);
+  assert.equal(nextReadingPresetKey(READING_LINE_SPACING_PRESETS, "compact"), "standard");
+  assert.equal(nextReadingPresetKey(READING_LINE_SPACING_PRESETS, "extraWide"), "compact");
+  assert.equal(getReadingWidthPreset("narrow").maxPx, 540);
+  assert.equal(getReadingColumnWidthPx("narrow", 1000), 540);
+  assert.equal(getReadingColumnWidthPx("wide", 600), 552);
+  assert.equal(getReadingColumnWidthPx("full", 1000), 952);
+  assert.equal(nextReadingPresetKey(READING_WIDTH_PRESETS, "full"), "narrow");
+
+  // Headings scale cleanly relative to reader font size
+  assert.ok(computeReadingHeadingFontSize(20, 1) > computeReadingHeadingFontSize(20, 2));
+  assert.ok(computeReadingHeadingFontSize(20, 2) > computeReadingHeadingFontSize(20, 3));
+  assert.equal(computeReadingHeadingFontSize(20, 6), 20);
+});
+
+test("Reading View: selectReadingRootNode prefers <main>, then single <article>, then <body> stripping chrome", () => {
+  // 1. Page with <header>, <nav>, <main>, <footer> (like spec-accessibility.html) picks <main>
+  const specLikeDoc = {
+    title: "3. Accessibility",
+    root: {
+      kind: "box",
+      tag: "body",
+      children: [
+        { kind: "box", tag: "header", children: [{ kind: "text", tag: "a", href: "lns://web/", runs: [{ text: "LNS web", href: "lns://web/" }] }] },
+        { kind: "box", tag: "nav", children: [{ kind: "text", tag: "a", href: "lns://web/privacy", runs: [{ text: "2. Privacy", href: "lns://web/privacy" }] }] },
+        {
+          kind: "details",
+          tag: "details",
+          summary: { kind: "text", tag: "summary", runs: [{ text: "Sections" }] },
+          children: [{ kind: "box", tag: "nav", children: [{ kind: "text", tag: "a", href: "lns://web/", runs: [{ text: "Overview", href: "lns://web/" }] }] }],
+        },
+        {
+          kind: "box",
+          tag: "main",
+          children: [
+            { kind: "text", tag: "h1", runs: [{ text: "3. Accessibility" }] },
+            { kind: "text", tag: "p", runs: [{ text: "LNS sites are for everyone, including people who use a reading mode." }] },
+          ],
+        },
+        { kind: "box", tag: "footer", children: [{ kind: "text", tag: "p", runs: [{ text: "Footer text" }] }] },
+      ],
+    },
+  };
+  const pickedMain = selectReadingRootNode(specLikeDoc);
+  assert.equal(pickedMain.source, "main");
+  assert.equal(pickedMain.node.tag, "main");
+
+  const blocks = buildReadingBlocks(specLikeDoc);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[0].level, 1);
+  assert.equal(blocks[0].text, "3. Accessibility");
+  assert.equal(blocks[1].type, "paragraph");
+  assert.match(blocks[1].text, /LNS sites are for everyone/);
+
+  // 2. Single <article> without <main> picks <article>
+  const articleDoc = {
+    title: "Essay",
+    root: {
+      kind: "box",
+      tag: "body",
+      children: [
+        { kind: "box", tag: "nav", children: [{ kind: "text", tag: "a", href: "lns://blog/", runs: [{ text: "Home", href: "lns://blog/" }] }] },
+        {
+          kind: "box",
+          tag: "article",
+          children: [
+            { kind: "text", tag: "p", runs: [{ text: "A single long article body that easily clears the content threshold for reading view." }] },
+          ],
+        },
+      ],
+    },
+  };
+  const pickedArt = selectReadingRootNode(articleDoc);
+  assert.equal(pickedArt.source, "article");
+  // No H1 inside article -> synthetic H1 prepended from doc.title
+  const artBlocks = buildReadingBlocks(articleDoc);
+  assert.equal(artBlocks[0].type, "heading");
+  assert.equal(artBlocks[0].syntheticTitle, true);
+  assert.equal(artBlocks[0].text, "Essay");
+  assert.equal(artBlocks[1].type, "paragraph");
+
+  // 3. Multiple <article>s (feed) falls back to <body> and strips <nav>/<footer>/<aside>/mobile nav details
+  const feedDoc = {
+    title: "Blog",
+    root: {
+      kind: "box",
+      tag: "body",
+      children: [
+        { kind: "box", tag: "nav", children: [{ kind: "text", tag: "a", href: "lns://b/", runs: [{ text: "Nav item", href: "lns://b/" }] }] },
+        { kind: "box", tag: "aside", children: [{ kind: "text", tag: "p", runs: [{ text: "Sidebar promo" }] }] },
+        { kind: "box", tag: "article", children: [{ kind: "text", tag: "p", runs: [{ text: "First post with plenty of words so it counts as an article." }] }] },
+        { kind: "box", tag: "article", children: [{ kind: "text", tag: "p", runs: [{ text: "Second post with plenty of words so it also counts." }] }] },
+        { kind: "box", tag: "footer", children: [{ kind: "text", tag: "p", runs: [{ text: "Copyright" }] }] },
+      ],
+    },
+  };
+  const pickedFeed = selectReadingRootNode(feedDoc);
+  assert.equal(pickedFeed.source, "body");
+  assert.equal(pickedFeed.stripChrome, true);
+  const feedText = extractReadingBlocksPlainText(buildReadingBlocks(feedDoc));
+  assert.ok(feedText.includes("First post") && feedText.includes("Second post"));
+  assert.ok(!feedText.includes("Nav item") && !feedText.includes("Sidebar promo") && !feedText.includes("Copyright"));
+
+  // 4. Chrome-only page never becomes blank (falls back to full body)
+  const navOnlyDoc = {
+    root: {
+      kind: "box",
+      tag: "body",
+      children: [
+        { kind: "box", tag: "nav", children: [{ kind: "text", tag: "a", href: "lns://dir/a", runs: [{ text: "Directory Entry A", href: "lns://dir/a" }] }] },
+      ],
+    },
+  };
+  const fallbackBlocks = buildReadingBlocks(navOnlyDoc);
+  assert.equal(fallbackBlocks.length, 1);
+  assert.equal(fallbackBlocks[0].text, "Directory Entry A");
+  assert.equal(fallbackBlocks[0].href, "lns://dir/a");
+});
+
+test("Reading View: flattens headings, paragraphs, lists, quotes, code, tables to rows, images, details, and links", () => {
+  const richDoc = {
+    title: "Full Page",
+    root: {
+      kind: "box",
+      tag: "main",
+      children: [
+        { kind: "text", tag: "h1", runs: [{ text: "Main Title" }] },
+        {
+          kind: "text",
+          tag: "p",
+          runs: [
+            { text: "Read ", href: null, color: "#ff00ff", font_family: "Comic" },
+            { text: "the ", href: "lns://site/guide", font_weight: 700 },
+            { text: "guide", href: "lns://site/guide" },
+            { text: " with ", href: null },
+            { text: "code()", href: null, is_code: true },
+            { text: ".", href: null },
+          ],
+        },
+        {
+          kind: "box",
+          tag: "blockquote",
+          children: [{ kind: "text", tag: "p", runs: [{ text: "A memorable quote." }] }],
+        },
+        {
+          kind: "box",
+          tag: "ul",
+          children: [
+            { kind: "box", tag: "li", list_marker: "•", children: [{ kind: "text", tag: "li", runs: [{ text: "First bullet" }] }] },
+            {
+              kind: "box",
+              tag: "li",
+              list_marker: "•",
+              children: [
+                { kind: "text", tag: "p", runs: [{ text: "Parent bullet" }] },
+                {
+                  kind: "box",
+                  tag: "ol",
+                  children: [
+                    { kind: "box", tag: "li", list_marker: "1.", children: [{ kind: "text", tag: "li", runs: [{ text: "Nested numbered" }] }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "box",
+          tag: "pre",
+          children: [{ kind: "text", tag: "pre", runs: [{ text: "fn main() {\n  println!(\"hi\");\n}", is_code: true }] }],
+        },
+        {
+          kind: "table",
+          tag: "table",
+          aria_label: "Browser Matrix",
+          children: [
+            {
+              kind: "box",
+              tag: "tr",
+              children: [
+                { kind: "box", tag: "th", children: [{ kind: "text", runs: [{ text: "Feature" }] }] },
+                { kind: "box", tag: "th", children: [{ kind: "text", runs: [{ text: "Link" }] }] },
+              ],
+            },
+            {
+              kind: "box",
+              tag: "tr",
+              children: [
+                { kind: "box", tag: "td", children: [{ kind: "text", runs: [{ text: "Reader" }] }] },
+                { kind: "box", tag: "td", children: [{ kind: "text", runs: [{ text: "Docs", href: "lns://site/docs" }] }] },
+              ],
+            },
+          ],
+        },
+        { kind: "image", tag: "img", alt: "Harbor at dusk", file_url: "file:///cache/harbor.png", natural_width: 640, natural_height: 400 },
+        { kind: "image", tag: "img", alt: "" }, // decorative
+        { kind: "svg", tag: "svg", alt: null, ops: [{ op: "rect", fill: "#000" }] }, // unlabeled decorative SVG
+        { kind: "hr", tag: "hr" },
+        {
+          kind: "details",
+          tag: "details",
+          open: false,
+          summary: { kind: "text", tag: "summary", runs: [{ text: "More info" }] },
+          children: [{ kind: "text", tag: "p", runs: [{ text: "Hidden detail text." }] }],
+        },
+      ],
+    },
+  };
+
+  const blocks = buildReadingBlocks(richDoc);
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ["heading", "paragraph", "quote", "listItem", "listItem", "listItem", "code", "tableRow", "image", "image", "image", "hr", "details"],
+  );
+
+  // Paragraph preserves inline links and exposes Accessible.Paragraph
+  const para = blocks[1];
+  assert.equal(para.links.length, 1);
+  assert.equal(para.links[0].href, "lns://site/guide");
+  assert.equal(para.links[0].label, "the guide");
+  assert.equal(para.a11y.roleKey, "paragraph");
+
+  // Quote block
+  assert.equal(blocks[2].type, "quote");
+  assert.equal(blocks[2].inQuote, true);
+  assert.equal(blocks[2].text, "A memorable quote.");
+
+  // Nested list depths & markers
+  assert.equal(blocks[3].marker, "•");
+  assert.equal(blocks[3].depth, 0);
+  assert.equal(blocks[3].a11y.roleKey, "listItem");
+  assert.equal(blocks[4].text, "Parent bullet");
+  assert.equal(blocks[4].depth, 0);
+  assert.equal(blocks[5].marker, "1.");
+  assert.equal(blocks[5].depth, 1);
+
+  // Code preserves newlines & indentation
+  assert.equal(blocks[6].text, 'fn main() {\n  println!("hi");\n}');
+  assert.equal(blocks[6].a11y.description, "Code block");
+
+  // Table simplified to data row with column headers and working cell link
+  const row = blocks[7];
+  assert.equal(row.tableName, "Browser Matrix");
+  assert.equal(row.cells.length, 2);
+  assert.equal(row.cells[0].headerLabel, "Feature");
+  assert.equal(row.cells[0].text, "Reader");
+  assert.equal(row.cells[0].a11y.name, "Feature: Reader");
+  assert.equal(row.cells[1].headerLabel, "Link");
+  assert.equal(row.cells[1].href, "lns://site/docs");
+
+  // Images: alt preserved, decorative alt="" and unlabeled svg marked decorative
+  assert.equal(blocks[8].displayAlt, "Harbor at dusk");
+  assert.equal(blocks[8].decorative, false);
+  assert.equal(blocks[8].fileUrl, "file:///cache/harbor.png");
+  assert.equal(blocks[8].a11y.roleKey, "graphic");
+  assert.equal(blocks[9].decorative, true);
+  assert.equal(blocks[10].decorative, true);
+
+  // Details block flattens child blocks
+  const det = blocks[12];
+  assert.equal(det.summaryText, "More info");
+  assert.equal(det.blocks.length, 1);
+  assert.equal(det.blocks[0].text, "Hidden detail text.");
+
+  // Plain text extraction & Find in Page count
+  const plain = extractReadingBlocksPlainText(blocks);
+  assert.ok(plain.includes("Main Title"));
+  assert.ok(plain.includes("> A memorable quote."));
+  assert.ok(plain.includes("Feature: Reader · Link: Docs"));
+  assert.ok(plain.includes("[Image: Harbor at dusk]"));
+  assert.equal(countReadingBlocksMatches(blocks, "harbor"), 1);
+
+  // Rich HTML formatting drops page CSS colours (#ff00ff / Comic) and uses reader theme + link highlight
+  const hcTheme = getReadingTheme("hc_black_on_yellow");
+  const htmlUnfocused = formatReadingRunsHtml(para.runs, {
+    theme: hcTheme,
+    monoFamily: "Menlo",
+    lineHeightPercent: 190,
+    focusedLinkIndex: -1,
+  });
+  assert.ok(!htmlUnfocused.includes("#ff00ff") && !htmlUnfocused.includes("Comic"), "page CSS colors/fonts must be dropped");
+  assert.ok(htmlUnfocused.includes("line-height:190%"));
+  assert.ok(htmlUnfocused.includes("color:" + hcTheme.link + ";text-decoration:underline"));
+
+  const htmlFocused = formatReadingRunsHtml(para.runs, {
+    theme: hcTheme,
+    monoFamily: "Menlo",
+    lineHeightPercent: 190,
+    focusedLinkIndex: 0,
+  });
+  assert.equal((htmlFocused.match(/background-color:#000000;color:#ffffff/g) || []).length, 2, "both fragments of grouped link highlighted");
+
+  // extractReadingRunsLinks returns [] when singleHref owns the whole block
+  assert.deepEqual(extractReadingRunsLinks([{ text: "Solo", href: "lns://a" }], "lns://a"), []);
+});
+
+test("Reading View: deep render trees flatten iteratively and per-tab readingMode persists across tab navigation", () => {
+  // 72-level nested render tree does not overflow call stack
+  let cur = { kind: "text", tag: "p", runs: [{ text: "Deep reading paragraph" }] };
+  for (let d = 0; d < 72; d++) {
+    cur = { kind: "box", tag: "div", children: [cur] };
+  }
+  const deepBlocks = buildReadingBlocks({ root: cur });
+  assert.equal(deepBlocks.length, 1);
+  assert.equal(deepBlocks[0].text, "Deep reading paragraph");
+
+  // Per-tab readingMode state
+  const tabA = createTab(1, { readingMode: true });
+  const tabB = createTab(2, {});
+  assert.equal(tabA.readingMode, true);
+  assert.equal(tabB.readingMode, false);
+
+  const navA = beginTabNavigationState(tabA, parseUrl("lns://site/next"), 2, { history: ["lns://site/next"], historyIdx: 0 });
+  assert.equal(navA.readingMode, true, "navigating to a link in a reading-view tab keeps reading view enabled");
+});
+
+test("Reading View: Main.qml and ReadingPage.qml wire shortcuts, persistence, selectable text, keyboard focus, and Accessible roles", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const readerQml = fs.readFileSync(path.join(__dirname, "qml/ReadingPage.qml"), "utf8");
+
+  assert.ok(mainQml.includes('sequences: ["Ctrl+Shift+R"]'), "Main.qml must bind Ctrl+Shift+R shortcut");
+  assert.ok(mainQml.includes("function toggleReadingMode()"), "Main.qml must define toggleReadingMode");
+  assert.ok(mainQml.includes("ReadingPage {"), "Main.qml must instantiate ReadingPage");
+  assert.ok(mainQml.includes("reading_view:"), "Main.qml must persist reading_view settings via browser_state_set");
+  assert.ok(mainQml.includes("st.reading_view"), "Main.qml must restore reading_view settings from browser_state_get");
+
+  assert.ok(readerQml.includes("TextEdit") && readerQml.includes("readOnly: true") && readerQml.includes("selectByMouse: true"), "ReadingPage.qml must use read-only selectable TextEdit items");
+  assert.ok(readerQml.includes("onLinkActivated"), "ReadingPage.qml links must be clickable");
+  assert.ok(readerQml.includes("Logic.buildReadingBlocks") && readerQml.includes("Logic.formatReadingRunsHtml"), "ReadingPage.qml must use pure reading view helpers from logic.mjs");
+  assert.ok(readerQml.includes("Accessible.Document") && readerQml.includes("Accessible.ToolBar") && readerQml.includes("Accessible.Link") && readerQml.includes("Accessible.Row"), "ReadingPage.qml must expose Accessible roles");
+  assert.ok(readerQml.includes("Qt.Key_PageDown") && readerQml.includes("Qt.Key_Home") && readerQml.includes("Qt.Key_End"), "ReadingPage.qml must support keyboard scrolling");
 });

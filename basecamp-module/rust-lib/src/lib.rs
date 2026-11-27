@@ -3261,6 +3261,11 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 "last_verified_sites".to_owned(),
                 Value::Object(clean_verified_sites),
             );
+            let reading_view = obj
+                .get("reading_view")
+                .map(sanitize_reading_view_settings)
+                .unwrap_or_else(|| sanitize_reading_view_settings(&Value::Null));
+            obj.insert("reading_view".to_owned(), reading_view);
         }
         ok(state)
     }
@@ -3303,6 +3308,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         if let Some(seeded) = parsed.get("favorites_seeded").and_then(Value::as_bool) {
             current["favorites_seeded"] = Value::Bool(seeded);
+        }
+        if let Some(rv) = parsed.get("reading_view").filter(|v| v.is_object()) {
+            current["reading_view"] = sanitize_reading_view_settings(rv);
         }
         if let Some(clear_name) = parsed.get("clear_avatar_name").and_then(Value::as_str) {
             let clean = clear_name.trim().to_ascii_lowercase();
@@ -3359,6 +3367,69 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         ok(current)
     }
+}
+
+fn sanitize_reading_view_settings(raw: &Value) -> Value {
+    let font = match raw["font"].as_str().map(str::trim) {
+        Some("serif") => "serif",
+        Some("mono") => "mono",
+        _ => "sans",
+    };
+    let font_size = raw["font_size"]
+        .as_i64()
+        .or_else(|| raw["fontSize"].as_i64())
+        .or_else(|| {
+            raw["font_size"]
+                .as_f64()
+                .or_else(|| raw["fontSize"].as_f64())
+                .filter(|n| n.is_finite())
+                .map(|n| n.round() as i64)
+        })
+        .unwrap_or(20)
+        .clamp(14, 40);
+    let line_spacing = match raw["line_spacing"]
+        .as_str()
+        .or_else(|| raw["lineSpacing"].as_str())
+        .map(str::trim)
+    {
+        Some("compact") => "compact",
+        Some("wide") => "wide",
+        Some("extraWide") => "extraWide",
+        _ => "standard",
+    };
+    let column_width = match raw["column_width"]
+        .as_str()
+        .or_else(|| raw["columnWidth"].as_str())
+        .map(str::trim)
+    {
+        Some("narrow") => "narrow",
+        Some("wide") => "wide",
+        Some("full") => "full",
+        _ => "medium",
+    };
+    let theme = match raw["theme"].as_str().map(str::trim) {
+        Some("sepia") => "sepia",
+        Some("dark") => "dark",
+        Some("hc_black_on_yellow") => "hc_black_on_yellow",
+        Some("hc_yellow_on_black") => "hc_yellow_on_black",
+        _ => "light",
+    };
+    let image_mode = match raw["image_mode"]
+        .as_str()
+        .or_else(|| raw["imageMode"].as_str())
+        .map(str::trim)
+    {
+        Some("show") => "show",
+        _ => "alt",
+    };
+    json!({
+        "font": font,
+        "font_size": font_size,
+        "line_spacing": line_spacing,
+        "column_width": column_width,
+        "theme": theme,
+        "image_mode": image_mode,
+    })
 }
 
 fn sanitize_verified_site_record(raw_name: &str, entry: &Value) -> Option<Value> {
@@ -5332,6 +5403,70 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(none["value"]["inline_image_pixels"], 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reading_view_settings_persist_and_clamp_in_browser_state() {
+        let (mut m, base) = round3_test_browser("reading-view");
+
+        // Defaults when state.json does not yet exist
+        let st0: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st0["success"], true);
+        assert_eq!(st0["value"]["reading_view"]["font"], "sans");
+        assert_eq!(st0["value"]["reading_view"]["font_size"], 20);
+        assert_eq!(st0["value"]["reading_view"]["line_spacing"], "standard");
+        assert_eq!(st0["value"]["reading_view"]["column_width"], "medium");
+        assert_eq!(st0["value"]["reading_view"]["theme"], "light");
+        assert_eq!(st0["value"]["reading_view"]["image_mode"], "alt");
+
+        // Saving valid high-contrast reading view preferences persists across reads
+        let saved: Value = serde_json::from_str(&m.browser_state_set(
+            json!({
+                "reading_view": {
+                    "font": "serif",
+                    "font_size": 34,
+                    "line_spacing": "extraWide",
+                    "column_width": "wide",
+                    "theme": "hc_yellow_on_black",
+                    "image_mode": "show"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(saved["success"], true);
+
+        let st1: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st1["value"]["reading_view"]["font"], "serif");
+        assert_eq!(st1["value"]["reading_view"]["font_size"], 34);
+        assert_eq!(st1["value"]["reading_view"]["line_spacing"], "extraWide");
+        assert_eq!(st1["value"]["reading_view"]["column_width"], "wide");
+        assert_eq!(st1["value"]["reading_view"]["theme"], "hc_yellow_on_black");
+        assert_eq!(st1["value"]["reading_view"]["image_mode"], "show");
+
+        // Out-of-range and unknown values are safely clamped/defaulted
+        let _ = m.browser_state_set(
+            json!({
+                "reading_view": {
+                    "font": "comic-sans",
+                    "font_size": 999,
+                    "line_spacing": "bogus",
+                    "column_width": "huge",
+                    "theme": "neon",
+                    "image_mode": "invalid"
+                }
+            })
+            .to_string(),
+        );
+        let st2: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st2["value"]["reading_view"]["font"], "sans");
+        assert_eq!(st2["value"]["reading_view"]["font_size"], 40);
+        assert_eq!(st2["value"]["reading_view"]["line_spacing"], "standard");
+        assert_eq!(st2["value"]["reading_view"]["column_width"], "medium");
+        assert_eq!(st2["value"]["reading_view"]["theme"], "light");
+        assert_eq!(st2["value"]["reading_view"]["image_mode"], "alt");
+
         let _ = fs::remove_dir_all(&base);
     }
 }
