@@ -251,6 +251,20 @@ import {
   visibleTextOfNode,
 } from "./qml/logic.mjs";
 
+import {
+  PAGE_TEXT_PERCENT_MAX,
+  PAGE_TEXT_PERCENT_MIN,
+  clampPageTextPercent,
+  contrastMoreFrom,
+  layoutChildNodes,
+  mediaPrefsParam,
+  pageTextScale,
+  sameFragmentId,
+  scaleRichFontSizes,
+  srOnlyAccessibleInfo,
+  srOnlyChildNodes,
+} from "./qml/logic.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test("parseUrl normalizes lns://, .lez, @name, and cid:// without ES2018 lookbehind", () => {
@@ -3191,4 +3205,109 @@ test("Selectable text: QML wiring keeps drawing on Text and never makes page tex
   assert.ok(!/\bPopup\s*\{|\bMenu\s*\{/.test(pageQml), "no Controls Popup/Menu in the page (same as the browser's own menus)");
   assert.ok(mainQml.includes("onTextCopied:"), "copy gives feedback in the browser notice");
   assert.ok(/id: urlEdit[\s\S]{0,1600}onActiveFocusChanged: if \(activeFocus\) Qt\.callLater\(function\(\) \{ if \(urlEdit\.activeFocus\) urlEdit\.selectAll\(\)/.test(mainQml), "address bar selects all on focus");
+});
+
+test("A11y gaps: refused-image alt, table caption names, plain boxes", () => {
+  const blocked = computeNodeAccessibleInfo({ kind: "image", alt: "Harbor at dawn", blocked: true }, {});
+  assert.equal(blocked.roleKey, "graphic");
+  assert.equal(blocked.name, "Harbor at dawn");
+  assert.match(blocked.description, /not shown/);
+  const blockedLink = computeNodeAccessibleInfo({ kind: "image", alt: "Map", blocked: true, href: "lns://demo/map" }, {});
+  assert.equal(blockedLink.roleKey, "link");
+  assert.match(blockedLink.description, /image not shown/);
+  assert.equal(computeNodeAccessibleInfo({ kind: "image", alt: "ok" }, {}).description, "", "loaded images unchanged");
+
+  const caption = { kind: "box", tag: "caption", children: [{ kind: "text", runs: [{ text: "Opening hours" }] }] };
+  const table = {
+    kind: "table",
+    caption: caption,
+    children: [
+      { kind: "box", tag: "tr", children: [{ kind: "text", tag: "th", runs: [{ text: "Day" }] }, { kind: "text", tag: "th", runs: [{ text: "Time" }] }] },
+      { kind: "box", tag: "tr", children: [{ kind: "text", tag: "td", runs: [{ text: "Mon" }] }, { kind: "text", tag: "td", runs: [{ text: "9-5" }] }] },
+    ],
+  };
+  assert.equal(computeNodeAccessibleInfo(table, {}).name, "Opening hours", "a table is named by its caption");
+  assert.equal(computeNodeAccessibleInfo({ ...table, aria_label: "Hours table" }, {}).name, "Hours table", "aria-label wins");
+  const meta = computeTableCellHeaders(table);
+  assert.equal(meta.rows.length, 2, "the caption is not a row");
+  assert.equal(meta.rows[1][1].headerText, "Time");
+  const cell = computeNodeAccessibleInfo(table.children[1].children[1], { tableHeaderText: meta.rows[1][1].headerText });
+  assert.equal(cell.roleKey, "cell");
+  assert.ok(cell.name.startsWith("Time") && cell.name.includes("9-5"), "cell name includes its column header: " + cell.name);
+
+  const div = computeNodeAccessibleInfo({ kind: "box", tag: "div" }, {});
+  assert.equal(div.roleKey, "none", "a plain box has no role");
+});
+
+test("A11y gaps: visually hidden nodes and skip links", () => {
+  const skip = { kind: "text", tag: "a", sr_only: true, href: "#main", runs: [{ text: "Skip to content", href: "#main", sr_only: true }] };
+  const hiddenHeading = { kind: "box", tag: "h2", sr_only: true, children: [{ kind: "text", tag: "h2", runs: [{ text: "Navigation" }] }] };
+  const shown = { kind: "text", tag: "p", runs: [{ text: "Hello" }] };
+  const body = { kind: "box", tag: "body", children: [skip, shown, hiddenHeading] };
+  assert.deepEqual(layoutChildNodes(body), [shown], "hidden nodes take no part in layout");
+  assert.deepEqual(srOnlyChildNodes(body), [skip, hiddenHeading]);
+  const plain = { kind: "box", children: [shown] };
+  assert.equal(layoutChildNodes(plain), plain.children, "no copy when nothing is hidden");
+
+  const s = srOnlyAccessibleInfo(skip, "");
+  assert.equal(s.roleKey, "link");
+  assert.equal(s.name, "Skip to content");
+  assert.ok(s.isLink && s.href === "#main");
+  const h = srOnlyAccessibleInfo(hiddenHeading, "");
+  assert.equal(h.roleKey, "heading");
+  assert.equal(h.name, "Navigation");
+  assert.ok(!h.isLink);
+  const t = srOnlyAccessibleInfo({ kind: "text", tag: "span", sr_only: true, runs: [{ text: "opens in a new tab" }] }, "");
+  assert.equal(t.roleKey, "staticText");
+  assert.equal(t.name, "opens in a new tab");
+
+  // hidden words stay in a paragraph's accessible name
+  const p = { kind: "text", tag: "p", runs: [{ text: "Price " }, { text: "in dollars", sr_only: true }, { text: " 5" }] };
+  assert.equal(computeNodeAccessibleInfo(p, {}).name, "Price in dollars 5");
+
+  assert.equal(sameFragmentId("#main"), "main");
+  assert.equal(sameFragmentId("#a.b:c-d_e"), "a.b:c-d_e");
+  assert.equal(sameFragmentId("#bad id"), "");
+  assert.equal(sameFragmentId("lns://demo/#main"), "");
+  assert.equal(sameFragmentId("#"), "");
+});
+
+test("A11y gaps: media preference parameter and page text size", () => {
+  assert.equal(mediaPrefsParam("dark", {}), "dark", "no preference keeps the old parameter");
+  assert.equal(mediaPrefsParam("light", { contrastMore: true }), "light;contrast=more");
+  assert.equal(mediaPrefsParam("dark", { contrastMore: true, forcedColors: true, reducedMotion: true }), "dark;contrast=more;forced-colors=active;reduced-motion=reduce");
+  assert.equal(mediaPrefsParam("weird", {}), "light");
+  assert.ok(contrastMoreFrom(1, ""), "Qt.HighContrast");
+  assert.ok(!contrastMoreFrom(0, "dark"));
+  assert.ok(contrastMoreFrom(undefined, "high-contrast"), "Basecamp high-contrast theme");
+  assert.ok(!contrastMoreFrom(undefined, undefined), "older Qt / Basecamp: no preference");
+
+  assert.equal(clampPageTextPercent(137), 140);
+  assert.equal(clampPageTextPercent(10), PAGE_TEXT_PERCENT_MIN);
+  assert.equal(clampPageTextPercent(999), PAGE_TEXT_PERCENT_MAX);
+  assert.equal(clampPageTextPercent("abc"), 100);
+  assert.equal(pageTextScale(100, undefined), 1, "default: unchanged");
+  assert.equal(pageTextScale(150, 1), 1.5);
+  assert.equal(pageTextScale(120, 1.25), 1.5, "times Basecamp's text size");
+  assert.equal(scaleRichFontSizes('a <span style="font-size:14px">b</span>', 1), 'a <span style="font-size:14px">b</span>');
+  assert.equal(scaleRichFontSizes('<span style="color:#111;font-size:14px">b</span> <a style="font-size:12px">c</a>', 1.5),
+    '<span style="color:#111;font-size:21px">b</span> <a style="font-size:18px">c</a>');
+});
+
+test("A11y gaps: QML wiring for skip links, captions, media preferences and text size", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const nodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  assert.ok(nodeQml.includes("readonly property var childNodes: Logic.layoutChildNodes(node)"), "hidden nodes are out of layout");
+  assert.ok(nodeQml.includes("model: nodeItem.srOnlyChildNodes"), "hidden nodes are rendered as 1x1 accessible items");
+  assert.ok(nodeQml.includes("nodeItem.node.caption") && nodeQml.includes("function focusAsFragmentTarget()"));
+  assert.ok(pageQml.includes("jumpToFragment(Logic.sameFragmentId(s))"), "#id links stay on the page");
+  assert.ok(pageQml.includes("property real textScale: 1.0"), "renders default to 100% text");
+  assert.ok(nodeQml.includes("Logic.scaleRichFontSizes(") && nodeQml.includes("readonly property real textZoom:"));
+  assert.ok(!/font\.pixelSize:[^\n]*font_size[^\n]*nodeItem\.zoom\)/.test(nodeQml), "page font sizes use textZoom");
+  assert.equal((mainQml.match(/mediaSchemeParam\]/g) || []).length, 3, "every render call sends the media preferences");
+  assert.ok(mainQml.includes("Qt.styleHints.accessibility") && mainQml.includes("onMediaSchemeParamChanged:"), "system contrast is read and re-renders");
+  assert.ok(mainQml.includes("textScale: root.pageTextScale") && mainQml.includes("function setPageTextPercent("));
+  assert.ok(mainQml.includes('Accessible.name: "Larger page text"') && mainQml.includes('Accessible.name: "Smaller page text"'));
+  assert.ok(!/Theme\.set(TextScale|Theme)\(/.test(mainQml), "never writes Basecamp's shared theme settings");
 });

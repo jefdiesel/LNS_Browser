@@ -5856,11 +5856,12 @@ export function computeNodeAccessibleInfo(node, opts) {
     };
   }
 
-  // 2. Table container
+  // 2. Table container (named by aria-label, else its <caption>)
   if (kind === "table") {
+    const captionText = node.caption ? extractNodePlainText(node.caption, 200) : "";
     return {
       roleKey: "table",
-      name: ariaLabel || "Table",
+      name: ariaLabel || captionText || "Table",
       description: "",
       ignored: false,
       headingLevel: 0,
@@ -5884,6 +5885,22 @@ export function computeNodeAccessibleInfo(node, opts) {
 
   // 4. Image and SVG nodes
   if (kind === "image" || kind === "svg") {
+    const blockedInfo = imageAccessibleInfo(node, ownsLink, ariaLabel, href);
+    if (node.blocked) {
+      blockedInfo.description = blockedInfo.description
+        ? blockedInfo.description + " · image not shown"
+        : "Image not shown (outside this site or not a supported image)";
+    }
+    return blockedInfo;
+  }
+
+  // 5. Links (box link or single-link text node whose href is not already handled by parent box)
+  return nonImageAccessibleInfo(node, o, kind, tag, href, ownsLink, ariaLabel, headingLevel);
+}
+
+function imageAccessibleInfo(node, ownsLink, ariaLabel, href) {
+  const kind = String(node.kind || "box");
+  {
     const hasAltField = node.alt !== undefined && node.alt !== null;
     const rawAlt = hasAltField ? String(node.alt) : "";
     const cleanAlt = sanitizeDisplayText(rawAlt, 300);
@@ -5944,8 +5961,19 @@ export function computeNodeAccessibleInfo(node, opts) {
       isButton: false,
     };
   }
+}
 
-  // 5. Links (box link or single-link text node whose href is not already handled by parent box)
+function nonImageAccessibleInfo(node, o, kind, tag, href, ownsLink, ariaLabel, headingLevel) {
+  const parentHref = o.parentHref ? String(o.parentHref).trim() : "";
+  const fallback = {
+    roleKey: "none",
+    name: "",
+    description: "",
+    ignored: false,
+    headingLevel: 0,
+    isLink: false,
+    isButton: false,
+  };
   if (ownsLink) {
     const runAria = kind === "text" ? firstRunAriaLabel(node.runs) : "";
     const plain = extractNodePlainText(node, 300);
@@ -6321,4 +6349,103 @@ export function isContextMenuKey(key, modifiers) {
   const k = Number(key);
   const m = Number(modifiers) || 0;
   return k === QT_KEY_MENU || (k === QT_KEY_F10 && (m & QT_SHIFT_MODIFIER) !== 0);
+}
+
+// ── Visually hidden nodes, skip links, media preferences, page text size ──────────────────
+
+/** Children that take part in layout (visually hidden `sr_only` nodes are left out). */
+export function layoutChildNodes(node) {
+  const kids = node ? toArray(node.children) : [];
+  let any = false;
+  for (let i = 0; i < kids.length; i++) if (kids[i] && kids[i].sr_only) { any = true; break; }
+  if (!any) return kids;
+  return kids.filter((c) => !(c && c.sr_only));
+}
+
+/** Visually hidden children: in the accessibility tree only, never drawn. */
+export function srOnlyChildNodes(node) {
+  const kids = node ? toArray(node.children) : [];
+  const out = [];
+  for (let i = 0; i < kids.length; i++) if (kids[i] && kids[i].sr_only) out.push(kids[i]);
+  return out;
+}
+
+/**
+ * Accessibility for a visually hidden node: a link (skip link) stays focusable; anything else
+ * is read as a heading or static text with its whole text as the name.
+ */
+export function srOnlyAccessibleInfo(node, parentHref) {
+  const info = computeNodeAccessibleInfo(node, { parentHref: parentHref || "" });
+  const href = node && node.href ? String(node.href).trim() : "";
+  const text = extractNodePlainText(node, A11Y_TEXT_NAME_MAX);
+  const isLink = info.isLink && href.length > 0;
+  let roleKey = info.roleKey;
+  if (!isLink && roleKey !== "heading") roleKey = "staticText";
+  return {
+    roleKey: roleKey,
+    name: info.name || text,
+    description: info.description || "",
+    isLink: isLink,
+    href: isLink ? href : "",
+  };
+}
+
+/** Same-page fragment link ("#main") -> "main", else "". */
+export function sameFragmentId(href) {
+  const s = String(href || "").trim();
+  if (s.length < 2 || s.charAt(0) !== "#") return "";
+  const id = s.slice(1);
+  return /^[A-Za-z0-9_.:-]{1,128}$/.test(id) ? id : "";
+}
+
+/**
+ * The `color_scheme` module parameter with the reader's media preferences appended
+ * ("dark;contrast=more;reduced-motion=reduce"); the core reads both parts.
+ */
+export function mediaPrefsParam(scheme, prefs) {
+  const base = String(scheme || "") === "dark" ? "dark" : "light";
+  const p = prefs || {};
+  let out = base;
+  if (p.contrastMore) out += ";contrast=more";
+  if (p.forcedColors) out += ";forced-colors=active";
+  if (p.reducedMotion) out += ";reduced-motion=reduce";
+  return out;
+}
+
+/**
+ * prefers-contrast: more when the system asks for more contrast (Qt 6.10+
+ * `Qt.styleHints.accessibility.contrastPreference`, 1 = Qt.HighContrast, which macOS sets from
+ * "Increase contrast") or Basecamp's theme is the high-contrast one.
+ */
+export function contrastMoreFrom(contrastPreference, themeName) {
+  return Number(contrastPreference) === 1 || String(themeName || "") === "high-contrast";
+}
+
+export const PAGE_TEXT_PERCENT_MIN = 80;
+export const PAGE_TEXT_PERCENT_MAX = 200;
+
+/** Page text size setting, in percent, clamped to 80-200 in steps of 10 (default 100). */
+export function clampPageTextPercent(p) {
+  const n = Number(p);
+  if (!isFinite(n) || n <= 0) return 100;
+  const r = Math.round(n / 10) * 10;
+  return Math.max(PAGE_TEXT_PERCENT_MIN, Math.min(PAGE_TEXT_PERCENT_MAX, r));
+}
+
+/** Text scale for page text: the browser's page text size times Basecamp's text size, if any. */
+export function pageTextScale(pageTextPercent, basecampScale) {
+  const b = Number(basecampScale);
+  const base = isFinite(b) && b > 0 ? Math.max(0.5, Math.min(3, b)) : 1;
+  return Math.round(clampPageTextPercent(pageTextPercent) * base) / 100;
+}
+
+/**
+ * Scales the `font-size:Npx` spans the core writes into rich text (code, small, big runs), so
+ * they grow with the page text instead of staying at their own pixel size. factor 1 = unchanged.
+ */
+export function scaleRichFontSizes(html, factor) {
+  const s = String(html || "");
+  const f = Number(factor);
+  if (!isFinite(f) || f <= 0 || Math.abs(f - 1) < 0.001 || s.indexOf("font-size:") < 0) return s;
+  return s.replace(/font-size:(\d+(?:\.\d+)?)px/g, (m, n) => "font-size:" + Math.max(6, Math.round(Number(n) * f)) + "px");
 }

@@ -23,6 +23,8 @@ Rectangle {
     property color chromeDim: "#8a99ad"
     property bool isDarkTheme: true
     property string pageLang: ""
+    // Page text size multiplier on top of the zoom (Settings > Page text size x Basecamp text size)
+    property real textScale: 1.0
 
     signal linkRequested(string href)
     signal viewportResized(int newWidth)
@@ -70,6 +72,11 @@ Rectangle {
     function requestLink(rawHref, fromKeyboard) {
         var s = String(rawHref || "").trim()
         if (!s) return
+        // Same-page `#id` link (skip link, table of contents): scroll there and move focus
+        if (s.charAt(0) === "#") {
+            jumpToFragment(Logic.sameFragmentId(s))
+            return
+        }
         refocusOnNextDoc = fromKeyboard
         linkRequested(s)
     }
@@ -80,6 +87,25 @@ Rectangle {
             refocusOnNextDoc = false
             Qt.callLater(focusViewport)
         }
+    }
+
+    // Elements with an id, for same-page `#id` links (first element wins, as in HTML)
+    property var _anchors: ({})
+    function registerAnchor(id, item) {
+        if (!id || !item) return
+        if (!_anchors[id]) _anchors[id] = item
+    }
+    function unregisterAnchor(id, item) {
+        if (id && _anchors[id] === item) delete _anchors[id]
+    }
+    function jumpToFragment(id) {
+        var target = id ? _anchors[id] : null
+        if (!target) return false
+        var pt = target.mapToItem(pageStack, 0, 0)
+        var maxY = Math.max(0, scrollView.contentHeight - scrollView.height)
+        scrollView.contentY = Math.max(0, Math.min(maxY, Math.round(pt.y + target.mTop - 8)))
+        target.focusAsFragmentTarget()
+        return true
     }
 
     function focusViewport() {

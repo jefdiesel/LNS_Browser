@@ -140,6 +140,20 @@ Item {
     readonly property color alarm: Theme.palette.error
     readonly property color good: Theme.palette.success
     readonly property string colorSchemeName: Theme.isDark ? "dark" : "light"
+    // `@media` preferences sent with the colour scheme. prefers-contrast: more follows the
+    // system "Increase contrast" setting (Qt 6.10+ style hints) or Basecamp's high-contrast
+    // theme. Qt exposes no reduced-motion or forced-colors setting, so those stay
+    // "no-preference" / "none" (the browser never forces colours).
+    readonly property bool prefersMoreContrast: Logic.contrastMoreFrom(
+        (Qt.styleHints && Qt.styleHints.accessibility) ? Qt.styleHints.accessibility.contrastPreference : 0,
+        Theme.currentTheme !== undefined ? Theme.currentTheme : "")
+    readonly property string mediaSchemeParam: Logic.mediaPrefsParam(colorSchemeName, { contrastMore: prefersMoreContrast })
+    // A theme or contrast change re-renders the page so its @media rules re-evaluate
+    onMediaSchemeParamChanged: if (activeTab && activeTab.rawHtml) rerenderTabStatic(activeTab.id, activeTab.navSeq, currentViewportWidth())
+    // Page text size (Settings), saved in the browser's config; times Basecamp's own text size
+    // when this Basecamp has one (Theme.typography.scale)
+    property int pageTextPercent: 100
+    readonly property real pageTextScale: Logic.pageTextScale(pageTextPercent, Theme.typography ? Theme.typography.scale : 1)
     readonly property color focusRing: Logic.focusRingColor(Theme.isDark)
     readonly property color focusRingHalo: Logic.focusRingInnerColor(Theme.isDark)
     readonly property bool hasModalDialog: addFavoriteOpen || renameFavoriteTarget !== null
@@ -1669,6 +1683,7 @@ Item {
             if (cfg && typeof cfg.storage_peers_text === "string") storagePeersInput = cfg.storage_peers_text
             useDefaultSeedPeer = Logic.seedPeerSettingFromConfig(cfg, true)
             if (cfg && typeof cfg.downloads_dir === "string") downloadsDir = cfg.downloads_dir
+            if (cfg && cfg.page_text_percent !== undefined) pageTextPercent = Logic.clampPageTextPercent(cfg.page_text_percent)
             storageConfigLoaded = true
             probeStorageBackends()
         }, function() {
@@ -2059,7 +2074,7 @@ Item {
         if (storageBackend === "http" && storageApiInput.trim() !== "") {
             var runHttpFetch = function(showingStale) {
                 var vpW = String(currentViewportWidth())
-                callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, colorSchemeName], function(data) {
+                callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, mediaSchemeParam], function(data) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     var verifiedHttp = !!(data && !data.not_found && data.verified && (data.render_tree || (data.kind === "binary" && data.can_save && Logic.isValidSha256(data.sha256))))
                     // Security (Round 3 Finding 2): a verified new version replaces the cached older one
@@ -2792,7 +2807,7 @@ Item {
             rawHtml: rawHtml,
             stylesheetsMap: sheetsMap || Logic.createSafeMap(),
         })
-        callCore("lns_browser_core", "render_static_page", [rawHtml, sheetsJson, meta.siteBase || "", meta.path || "/", vpW, colorSchemeName], function(doc) {
+        callCore("lns_browser_core", "render_static_page", [rawHtml, sheetsJson, meta.siteBase || "", meta.path || "/", vpW, mediaSchemeParam], function(doc) {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
             attachNativeStaticPage(tabId, navSeq, doc, safeMeta, siteInfoObj)
         }, function() {
@@ -2809,7 +2824,7 @@ Item {
         if (!t || t.navSeq !== navSeq || !t.rawHtml) return
         var vpW = String(Math.max(320, Math.round(newWidth || currentViewportWidth())))
         var sheetsJson = JSON.stringify(t.stylesheetsMap || {})
-        callCore("lns_browser_core", "render_static_page", [t.rawHtml, sheetsJson, t.siteBase || "", t.path || "/", vpW, colorSchemeName], function(doc) {
+        callCore("lns_browser_core", "render_static_page", [t.rawHtml, sheetsJson, t.siteBase || "", t.path || "/", vpW, mediaSchemeParam], function(doc) {
             var curIdx = findTabIndexById(tabId)
             if (curIdx === -1) return
             var cur = tabs[curIdx]
@@ -4121,6 +4136,24 @@ Item {
         }, 5000)
     }
 
+    // Page text size: saved at once (like the seed peer toggle), page re-lays out at once
+    function setPageTextPercent(p) {
+        var next = Logic.clampPageTextPercent(p)
+        if (next === pageTextPercent) {
+            notice = next >= Logic.PAGE_TEXT_PERCENT_MAX ? "Page text is at its largest size (" + next + "%)."
+                : (next <= Logic.PAGE_TEXT_PERCENT_MIN ? "Page text is at its smallest size (" + next + "%)." : "Page text size " + next + "%.")
+            return
+        }
+        pageTextPercent = next
+        notice = "Page text size " + next + "%."
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ page_text_percent: next })], function(v) {
+            if (v && v.page_text_percent !== undefined) pageTextPercent = Logic.clampPageTextPercent(v.page_text_percent)
+        }, function(err) {
+            problem = "Could not save the page text size: " + err
+        }, 5000)
+    }
+
     function saveSettings() {
         var trimmed = storageApiInput.trim()
         if (Logic.isPort8080Url(trimmed)) {
@@ -5379,6 +5412,76 @@ Item {
                         width: parent.width; spacing: px(8)
 
                         Text { textFormat: Text.PlainText; text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13); Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
+                        // Page text size: page text only (boxes keep their size), on top of zoom; saved
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: px(8)
+                            Text { textFormat: Text.PlainText; text: "Page text size"; color: root.ink; font.pixelSize: px(12); Accessible.ignored: true }
+                            Rectangle {
+                                id: textSmallerBtn
+                                implicitWidth: px(36); height: px(28); radius: px(6); color: root.raised; border.color: root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setPageTextPercent(root.pageTextPercent - 10); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setPageTextPercent(root.pageTextPercent - 10); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setPageTextPercent(root.pageTextPercent - 10); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Smaller page text"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setPageTextPercent(root.pageTextPercent - 10)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "A−"; color: root.ink; font.pixelSize: px(12); font.bold: true; Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setPageTextPercent(root.pageTextPercent - 10) }
+                                Rectangle { visible: textSmallerBtn.activeFocus; anchors.fill: parent; radius: textSmallerBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                            Text {
+                                id: pageTextValue
+                                textFormat: Text.PlainText
+                                text: root.pageTextPercent + "%"
+                                color: root.ink; font.family: root.mono; font.pixelSize: px(12)
+                                Layout.preferredWidth: px(44); horizontalAlignment: Text.AlignHCenter
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "Page text size " + text
+                            }
+                            Rectangle {
+                                id: textLargerBtn
+                                implicitWidth: px(36); height: px(28); radius: px(6); color: root.raised; border.color: root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setPageTextPercent(root.pageTextPercent + 10); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setPageTextPercent(root.pageTextPercent + 10); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setPageTextPercent(root.pageTextPercent + 10); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Larger page text"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setPageTextPercent(root.pageTextPercent + 10)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "A+"; color: root.ink; font.pixelSize: px(12); font.bold: true; Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setPageTextPercent(root.pageTextPercent + 10) }
+                                Rectangle { visible: textLargerBtn.activeFocus; anchors.fill: parent; radius: textLargerBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                            Rectangle {
+                                id: textResetBtn
+                                implicitWidth: px(56); height: px(28); radius: px(6); color: root.raised; border.color: root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setPageTextPercent(100); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setPageTextPercent(100); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setPageTextPercent(100); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Reset page text size to 100%"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setPageTextPercent(100)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Reset"; color: root.ink; font.pixelSize: px(12); font.bold: true; Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setPageTextPercent(100) }
+                                Rectangle { visible: textResetBtn.activeFocus; anchors.fill: parent; radius: textResetBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
+                            textFormat: Text.PlainText
+                            text: "Makes page text larger or smaller without zooming the whole page (zoom is ⌘+ / ⌘−). " + (Theme.typography && Theme.typography.scale && Number(Theme.typography.scale) !== 1 ? ("Basecamp's text size (" + Math.round(Number(Theme.typography.scale) * 100) + "%) is applied as well.") : "")
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
+                        }
 
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(11)
@@ -5910,6 +6013,7 @@ Item {
                         chromeBrass: root.brass
                         chromeDim: root.dim
                         isDarkTheme: Theme.isDark
+                        textScale: root.pageTextScale
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
                         onTextCopied: function(what) { root.notice = what === "link" ? "Link address copied to clipboard." : "Copied to clipboard." }

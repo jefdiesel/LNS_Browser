@@ -24,6 +24,9 @@ Item {
     readonly property var st: (node && node.style) ? node.style : ({})
     readonly property string kind: node ? String(node.kind || "box") : "box"
     readonly property real zoom: pageController ? pageController.zoomScale : 1.0
+    // Page text size (browser setting x Basecamp text size) on top of the zoom: scales text only,
+    // boxes keep their zoomed size and the text wraps more.
+    readonly property real textZoom: zoom * ((pageController && pageController.textScale > 0) ? pageController.textScale : 1.0)
     readonly property string ownHref: (node && node.href) ? String(node.href).trim() : ""
     readonly property bool handlesOwnLink: ownHref.length > 0 && ownHref !== parentHref
     readonly property string effectiveChildHref: ownHref.length > 0 ? ownHref : parentHref
@@ -64,7 +67,10 @@ Item {
         else pageController.unregisterTextNode(nodeItem)
     }
     onPageControllerChanged: selectionRegistrationChanged()
-    Component.onDestruction: if (pageController && pageController.unregisterTextNode) pageController.unregisterTextNode(nodeItem)
+    Component.onDestruction: {
+        if (pageController && pageController.unregisterTextNode) pageController.unregisterTextNode(nodeItem)
+        if (pageController && pageController.unregisterAnchor && anchorId) pageController.unregisterAnchor(anchorId, nodeItem)
+    }
     function selEdit() {
         if (kind !== "text") return null
         selOverlayOn = true
@@ -152,7 +158,7 @@ Item {
     readonly property real pLeft: Math.max(0, Number(st.padding_left || 0) * zoom)
 
     readonly property real borderW: Math.max(0, Number(st.border_width || 0))
-    readonly property real markerW: (node && node.list_marker) ? Math.round(22 * zoom) : 0
+    readonly property real markerW: (node && node.list_marker) ? Math.round(22 * textZoom) : 0
     readonly property bool isInteractive: Boolean(
         (node && node.href)
         || st.hover_color
@@ -268,7 +274,14 @@ Item {
     readonly property real rowGap: Math.max(0, Number(st.row_gap !== undefined ? st.row_gap : (st.gap || 0)) * zoom)
     readonly property real colGap: Math.max(0, Number(st.column_gap !== undefined ? st.column_gap : (st.gap || 0)) * zoom)
 
-    readonly property var childNodes: node ? Logic.toArray(node.children) : []
+    readonly property var childNodes: Logic.layoutChildNodes(node)
+    readonly property var srOnlyChildNodes: kind === "box" ? Logic.srOnlyChildNodes(node) : []
+    readonly property string anchorId: (node && node.anchor_id) ? String(node.anchor_id) : ""
+    onAnchorIdChanged: if (pageController && pageController.registerAnchor && anchorId) pageController.registerAnchor(anchorId, nodeItem)
+    // Skip-link target: focus lands here so the next Tab continues inside this element
+    function focusAsFragmentTarget() {
+        if (fragmentTargetLoader.item) fragmentTargetLoader.item.forceActiveFocus(Qt.OtherFocusReason)
+    }
     readonly property var gradMeta: Logic.computeGradientMeta(st.bg_gradient)
 
     readonly property real computedOpacity: {
@@ -305,8 +318,8 @@ Item {
     // Strictly bottom-up first-line baseline offset from outer top margin edge
     readonly property real baselineOffset: {
         if (kind === "text") {
-            var fs = Math.max(9, Math.round(Number(st.font_size || 16) * zoom))
-            var lh = Logic.computeLineHeightPx(st.font_size, st.line_height, zoom)
+            var fs = Math.max(9, Math.round(Number(st.font_size || 16) * textZoom))
+            var lh = Logic.computeLineHeightPx(st.font_size, st.line_height, textZoom)
             return mTop + (lh - fs) / 2 + fs * 0.8
         }
         if (kind === "box") {
@@ -343,17 +356,47 @@ Item {
         id: textMeasure
         visible: false
         textFormat: Text.RichText
-        text: (nodeItem.kind === "text" && nodeItem.measureIntrinsic && nodeItem.node && nodeItem.node.rich_html) ? nodeItem.node.rich_html : ""
+        text: (nodeItem.kind === "text" && nodeItem.measureIntrinsic && nodeItem.node && nodeItem.node.rich_html) ? Logic.scaleRichFontSizes(nodeItem.node.rich_html, nodeItem.textZoom) : ""
         font.family: Logic.resolveQtFontFamily(
             nodeItem.st.font_family,
             nodeItem.pageController ? nodeItem.pageController.loadedFontMap : null,
             nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
             nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
         )
-        font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+        font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.textZoom))
         font.weight: Number(nodeItem.st.font_weight || 400)
         font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
-        font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
+        font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.textZoom
+    }
+
+    // Focus target for same-page `#id` links (skip links): only for elements with an id.
+    Loader {
+        id: fragmentTargetLoader
+        active: nodeItem.anchorId.length > 0
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        sourceComponent: Item {
+            id: fragmentTarget
+            width: 1
+            height: 1
+            activeFocusOnTab: false
+            // Not a Tab stop itself, so Tab / Shift+Tab are moved on from here explicitly
+            // (Qt would otherwise restart from the page viewport)
+            Keys.onTabPressed: function(event) {
+                var n = fragmentTarget.nextItemInFocusChain(true)
+                if (n) n.forceActiveFocus(Qt.TabFocusReason)
+                event.accepted = true
+            }
+            Keys.onBacktabPressed: function(event) {
+                var n = fragmentTarget.nextItemInFocusChain(false)
+                if (n) n.forceActiveFocus(Qt.BacktabFocusReason)
+                event.accepted = true
+            }
+            Accessible.role: nodeItem.a11yInfo.roleKey === "heading" ? Accessible.Heading : Accessible.Grouping
+            Accessible.name: nodeItem.a11yInfo.name || nodeItem.anchorId
+            Accessible.focusable: true
+            Accessible.focused: activeFocus
+        }
     }
 
     // ── 1. BOX NODE (block / flex / grid / inline-block) ─────────────────
@@ -532,7 +575,7 @@ Item {
                     nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
                     nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
                 )
-                font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+                font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.textZoom))
                 Accessible.ignored: true
             }
 
@@ -543,6 +586,63 @@ Item {
                 y: nodeItem.borderW + nodeItem.pTop
                 width: nodeItem.innerW
                 height: Math.max(0, boxRect.height - nodeItem.borderW * 2 - nodeItem.pTop - nodeItem.pBottom)
+
+                // Visually hidden children (sr-only text, skip links): 1x1 px, nothing drawn, not
+                // in layout; in the accessibility tree, links in the Tab order. A focused hidden
+                // link shows itself (as sites do with :focus on a skip link).
+                Repeater {
+                    model: nodeItem.srOnlyChildNodes
+                    delegate: Item {
+                        id: srItem
+                        required property var modelData
+                        readonly property var info: Logic.srOnlyAccessibleInfo(modelData, nodeItem.effectiveChildHref)
+                        x: 0
+                        y: 0
+                        width: 1
+                        height: 1
+                        activeFocusOnTab: info.isLink
+                        onActiveFocusChanged: if (activeFocus && nodeItem.pageController) nodeItem.pageController.ensureItemVisible(srChip)
+                        Keys.onPressed: function(event) {
+                            if (info.isLink && nodeItem.pageController && Logic.isContextMenuKey(event.key, event.modifiers)) {
+                                nodeItem.pageController.openLinkMenuFor(srChip, info.href)
+                                event.accepted = true
+                            }
+                        }
+                        Keys.onReturnPressed: function(event) { if (info.isLink && nodeItem.pageController) { nodeItem.pageController.activateLinkFromKeyboard(info.href); event.accepted = true } }
+                        Keys.onEnterPressed: function(event) { if (info.isLink && nodeItem.pageController) { nodeItem.pageController.activateLinkFromKeyboard(info.href); event.accepted = true } }
+                        Keys.onSpacePressed: function(event) { if (info.isLink && nodeItem.pageController) { nodeItem.pageController.activateLinkFromKeyboard(info.href); event.accepted = true } }
+                        Accessible.role: nodeItem.qtAccessibleRole(info.roleKey)
+                        Accessible.name: info.name
+                        Accessible.description: info.description
+                        Accessible.focusable: info.isLink
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: if (info.isLink && nodeItem.pageController) nodeItem.pageController.activateLinkFromKeyboard(info.href)
+
+                        Rectangle {
+                            id: srChip
+                            visible: srItem.activeFocus
+                            z: 300
+                            width: srChipText.implicitWidth + 24
+                            height: srChipText.implicitHeight + 14
+                            radius: 6
+                            color: nodeItem.focusRingHaloColor
+                            border.width: 2
+                            border.color: nodeItem.focusRingColor
+                            Accessible.ignored: true
+                            Text {
+                                id: srChipText
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: srItem.info.name
+                                color: nodeItem.isDarkPageTheme ? "#e6edf7" : "#18202c"
+                                font.family: nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next"
+                                font.pixelSize: Math.max(12, Math.round(15 * nodeItem.textZoom))
+                                font.underline: true
+                                Accessible.ignored: true
+                            }
+                        }
+                    }
+                }
 
                 // A. Block Layout
                 Column {
@@ -1013,9 +1113,9 @@ Item {
             textFormat: Text.RichText
             wrapMode: Text.WordWrap
             text: (nodeItem.kind === "text" && nodeItem.node && nodeItem.node.rich_html)
-                ? (nodeItem.focusedInlineLinkIndex >= 0
+                ? Logic.scaleRichFontSizes(nodeItem.focusedInlineLinkIndex >= 0
                     ? Logic.highlightFocusedRichLink(nodeItem.node, nodeItem.focusedInlineLinkIndex, nodeItem.isDarkPageTheme)
-                    : nodeItem.node.rich_html)
+                    : nodeItem.node.rich_html, nodeItem.textZoom)
                 : ""
             Accessible.ignored: true
 
@@ -1038,7 +1138,7 @@ Item {
                 nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next",
                 nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo"
             )
-            font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.zoom))
+            font.pixelSize: Math.max(9, Math.round(Number(nodeItem.st.font_size || 16) * nodeItem.textZoom))
             font.weight: Number(nodeItem.st.font_weight || 400)
             font.italic: nodeItem.st.font_style === "italic" || nodeItem.st.font_style === "oblique"
             font.underline: {
@@ -1048,9 +1148,9 @@ Item {
                 return dec === "underline"
             }
             font.strikeout: String(nodeItem.st.text_decoration || "none") === "line-through"
-            font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.zoom
+            font.letterSpacing: Number(nodeItem.st.letter_spacing || 0) * nodeItem.textZoom
             lineHeightMode: Text.FixedHeight
-            lineHeight: Logic.computeLineHeightPx(nodeItem.st.font_size, nodeItem.st.line_height, nodeItem.zoom)
+            lineHeight: Logic.computeLineHeightPx(nodeItem.st.font_size, nodeItem.st.line_height, nodeItem.textZoom)
 
             horizontalAlignment: {
                 var a = String(nodeItem.st.text_align || "left")
@@ -1365,12 +1465,12 @@ Item {
             textFormat: Text.PlainText
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
-            maximumLineCount: Math.max(1, Math.floor((parent.height - 8) / Math.max(12, Math.round(14 * nodeItem.zoom))))
+            maximumLineCount: Math.max(1, Math.floor((parent.height - 8) / Math.max(12, Math.round(14 * nodeItem.textZoom))))
             elide: Text.ElideRight
             clip: true
             text: altStr
             color: "#94a3b8"
-            font.pixelSize: Math.max(10, Math.round(12 * nodeItem.zoom))
+            font.pixelSize: Math.max(10, Math.round(12 * nodeItem.textZoom))
             Accessible.ignored: true
         }
 
@@ -1558,17 +1658,17 @@ Item {
                     textFormat: Text.PlainText
                     text: detailsCol.expanded ? "▾" : "▸"
                     color: Logic.qtColor(nodeItem.st.color, nodeItem.pageController ? nodeItem.pageController.defaultFg : "#18202c")
-                    font.pixelSize: Math.max(11, Math.round(Number(nodeItem.st.font_size || 15) * nodeItem.zoom))
+                    font.pixelSize: Math.max(11, Math.round(Number(nodeItem.st.font_size || 15) * nodeItem.textZoom))
                     Accessible.ignored: true
                 }
                 Loader {
-                    width: Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom))
+                    width: Math.max(0, sumRow.width - Math.round(18 * nodeItem.textZoom))
                     source: (nodeItem.kind === "details" && nodeItem.node && nodeItem.node.summary) ? "StaticNode.qml" : ""
                     onLoaded: {
                         item.pageController = nodeItem.pageController
                         item.parentMeasureIntrinsic = false
                         item.inFlexRow = false
-                        item.availableWidth = Qt.binding(function() { return Math.max(0, sumRow.width - Math.round(18 * nodeItem.zoom)) })
+                        item.availableWidth = Qt.binding(function() { return Math.max(0, sumRow.width - Math.round(18 * nodeItem.textZoom)) })
                         item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                         item.orderKey = Logic.childOrderKey(nodeItem.orderKey, "00000")
                         item.node = nodeItem.node.summary
@@ -1646,6 +1746,21 @@ Item {
             : ({ colHeaders: [], rows: [] })
         Accessible.role: Accessible.Table
         Accessible.name: nodeItem.a11yInfo.name
+
+        // <caption>, drawn above the rows (no caption: nothing is created)
+        Loader {
+            width: tableCol.width
+            source: (nodeItem.kind === "table" && nodeItem.node && nodeItem.node.caption) ? "StaticNode.qml" : ""
+            onLoaded: {
+                item.pageController = nodeItem.pageController
+                item.parentMeasureIntrinsic = false
+                item.inFlexRow = false
+                item.availableWidth = Qt.binding(function() { return tableCol.width })
+                item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
+                item.orderKey = Logic.childOrderKey(nodeItem.orderKey, "00000")
+                item.node = nodeItem.node.caption
+            }
+        }
 
         Repeater {
             model: nodeItem.kind === "table" ? nodeItem.childNodes : []
