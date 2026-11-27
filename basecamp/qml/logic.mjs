@@ -6898,6 +6898,8 @@ function collectSubtreeInlineRuns(rootNode, inheritedHref, preserveWs) {
     const n = cur.node;
     if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
     visited += 1;
+    // Visually hidden (sr_only) nodes are not drawn in the main view, so the reader leaves them out too.
+    if (n.sr_only) continue;
     const nodeHref = n.href ? String(n.href).trim() : cur.href;
     const nodeTag = readingNodeTag(n);
     const nodeIsCode = nodeTag === "code";
@@ -6907,7 +6909,7 @@ function collectSubtreeInlineRuns(rootNode, inheritedHref, preserveWs) {
       if (runs.length > 0) {
         for (let i = 0; i < runs.length; i++) {
           const r = runs[i];
-          if (!r) continue;
+          if (!r || r.sr_only) continue;
           if (r.is_br) {
             out.push({
               text: "\n",
@@ -7204,6 +7206,7 @@ function flattenSubtreeToReadingBlocks(rootNode, stripChrome, budget, detailsDep
     const n = cur.node;
     if (!n || typeof n !== "object" || cur.depth > MAX_TREE_WALK_DEPTH) continue;
     visited += 1;
+    if (n.sr_only) continue;
 
     const kind = String(n.kind || "box");
     const tag = readingNodeTag(n);
@@ -7552,7 +7555,7 @@ export function formatReadingRunsHtml(runs, opts) {
 
   for (let i = 0; i < arr.length; i++) {
     const r = arr[i];
-    if (!r) continue;
+    if (!r || r.sr_only) continue;
     if (r.is_br) {
       body += "<br>";
       continue;

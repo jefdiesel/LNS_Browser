@@ -3865,3 +3865,24 @@ test("Reading View: Main.qml and ReadingPage.qml wire shortcuts, persistence, se
   assert.ok(readerQml.includes("Accessible.Document") && readerQml.includes("Accessible.ToolBar") && readerQml.includes("Accessible.Link") && readerQml.includes("Accessible.Row"), "ReadingPage.qml must expose Accessible roles");
   assert.ok(readerQml.includes("Qt.Key_PageDown") && readerQml.includes("Qt.Key_Home") && readerQml.includes("Qt.Key_End"), "ReadingPage.qml must support keyboard scrolling");
 });
+
+test("Reading view leaves visually hidden (sr_only) nodes and runs out, like the main view", () => {
+  const doc = {
+    title: "T",
+    root: {
+      kind: "box", tag: "body", children: [
+        { kind: "box", tag: "main", children: [
+          { kind: "text", tag: "p", sr_only: true, runs: [{ text: "Skip me entirely" }] },
+          { kind: "text", tag: "p", runs: [{ text: "Visible " }, { text: "(hidden note)", sr_only: true }, { text: "text" }] },
+        ] },
+      ],
+    },
+  };
+  const blocks = buildReadingBlocks(doc, {});
+  const plain = extractReadingBlocksPlainText(blocks);
+  assert.ok(!plain.includes("Skip me entirely"));
+  assert.ok(!plain.includes("hidden note"));
+  assert.ok(plain.includes("Visible text"));
+  const html = formatReadingRunsHtml([{ text: "a" }, { text: "zzhidden", sr_only: true }], {});
+  assert.ok(!html.includes("zzhidden"));
+});
