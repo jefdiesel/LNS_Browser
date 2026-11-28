@@ -4059,6 +4059,10 @@ test("media: placeholder metadata, accessibility labels, and caption track selec
   const defTrack = L.selectDefaultCaptionTrack(videoNode.media_tracks);
   assert.equal(defTrack.src_path, "/media/en.vtt");
   assert.equal(L.selectDefaultCaptionTrack(videoNode).src_path, "/media/en.vtt");
+  // Qt hands arrays from a node over as array-like sequences, not real arrays
+  const seq = { length: 1, 0: { src_path: "/captions.vtt", kind: "captions", label: "English" } };
+  assert.equal(L.selectDefaultCaptionTrack({ media_tracks: seq }).src_path, "/captions.vtt");
+  assert.equal(L.selectDefaultCaptionTrack(seq).src_path, "/captions.vtt");
 
   const idleMeta = L.formatMediaPlaceholderA11y(videoNode, null, 50);
   assert.equal(idleMeta.label, "Demo Video");

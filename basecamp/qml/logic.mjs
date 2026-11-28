@@ -7929,9 +7929,10 @@ export function mediaDisplayLabel(node) {
 }
 
 export function selectDefaultCaptionTrack(nodeOrTracks) {
-  const tracks = Array.isArray(nodeOrTracks)
-    ? nodeOrTracks
-    : (nodeOrTracks && Array.isArray(nodeOrTracks.media_tracks) ? nodeOrTracks.media_tracks : []);
+  // QML hands node arrays over as sequences (not Array.isArray), so go through toArray.
+  const tracks = (nodeOrTracks && typeof nodeOrTracks === "object" && nodeOrTracks.media_tracks !== undefined && !Array.isArray(nodeOrTracks) && typeof nodeOrTracks.length !== "number")
+    ? toArray(nodeOrTracks.media_tracks)
+    : toArray(nodeOrTracks);
   if (tracks.length === 0) return null;
   let firstCaptions = null;
   for (let i = 0; i < tracks.length; i++) {

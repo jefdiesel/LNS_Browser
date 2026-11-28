@@ -184,6 +184,7 @@ Rectangle {
                 // Duration (once known), file size (or the limit when the site does not say)
                 Text {
                     id: factsTxt
+                    visible: text !== ""
                     width: parent.width
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
