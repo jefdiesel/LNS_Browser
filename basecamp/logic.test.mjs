@@ -15,6 +15,7 @@ import {
   MIX_PROBE_TIMEOUT_MS,
   MIX_DOWN_REMEMBER_MS,
   MIX_REPROBE_MS,
+  MIX_BG_PROBE_MAX_MS,
   isMixRouteDetail,
   createManifestLedger,
   noteManifestRequest,
@@ -4453,6 +4454,9 @@ test("0.4.13 manifest answers are matched to their request (replay of Jef's 0.4.
   const down = nextMixState({ downUntil: 0, lastOkAt: 0 }, false, now);
   assert.equal(decideFetchRoute(down, now + 60 * 60 * 1000, false, "basecamp"), "direct", "still direct an hour later");
   assert.ok(MIX_REPROBE_MS >= 60000 && MIX_REPROBE_MS <= 15 * 60000);
+  assert.ok(MIX_BG_PROBE_MAX_MS >= 90 * 60000, "a check stays open until Storage answers (~1 h when the relays time out)");
+  const mq = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mq.includes("if (bgMixProbe && Date.now() - bgMixProbe.startedAt < Logic.MIX_BG_PROBE_MAX_MS) return"));
 });
 
 test("0.4.13 background Mix check uses a made-up manifest CID (base58 without BigInt)", () => {

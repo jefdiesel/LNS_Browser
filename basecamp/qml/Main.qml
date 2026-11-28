@@ -3374,7 +3374,7 @@ Item {
     // A background Mix check: a private manifest fetch of a made-up CID. While Mix is down,
     // Storage answers with a Mix error; once Mix works it answers "not found" instead.
     function startBackgroundMixProbe() {
-        if (bgMixProbe && Date.now() - bgMixProbe.startedAt < 180000) return
+        if (bgMixProbe && Date.now() - bgMixProbe.startedAt < Logic.MIX_BG_PROBE_MAX_MS) return
         if (!bridgeReady || storageBackend !== "basecamp" || !basecampStorageReady) return
         var rnd = []
         for (var i = 0; i < 32; i++) rnd.push(Math.floor(Math.random() * 256))

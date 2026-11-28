@@ -144,6 +144,15 @@ Item {
             verify(p2 !== pcid)
             top.ev("storageDownloadManifestDone", { success: false, cid: p2, error: "Failed to fetch manifest " + p2 + " after 10 attempts: Block not found" })
             tryVerify(function() { return main.mixRouteState.downUntil === 0 }, 3000, "Mix answered 'not found': it works again")
+            // One check at a time: a check still open after 3 min (relays timing out) is not stacked.
+            main.startBackgroundMixProbe()
+            var p3 = main.bgMixProbe.cid
+            main.bgMixProbe = ({ cid: p3, startedAt: Date.now() - 3 * 60 * 1000 })
+            top.calls = []
+            main.startBackgroundMixProbe()
+            wait(300)
+            compare(top.called("lns_browser_core.storage_download_manifest").length, 0, "no second Mix request while one is open")
+            compare(main.bgMixProbe.cid, p3)
         }
 
         function test_5_media_stages_progress_and_cancel() {

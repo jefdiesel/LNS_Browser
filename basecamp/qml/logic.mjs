@@ -267,6 +267,9 @@ export const MIX_PROBE_TIMEOUT_MS = 8000;
 // probe); a background probe re-checks it every MIX_REPROBE_MS without touching any real file.
 export const MIX_DOWN_REMEMBER_MS = 12 * 60 * 60 * 1000;
 export const MIX_REPROBE_MS = 5 * 60 * 1000;
+// One background check at a time: when the Mix relays time out (90 s per relay, 10 attempts),
+// Storage takes about an hour to answer, so a new check waits for the old one's answer.
+export const MIX_BG_PROBE_MAX_MS = 2 * 60 * 60 * 1000;
 // A direct fetch first asks Storage for the file's manifest asynchronously and waits for it. With
 // Basecamp's stock Storage library a direct lookup takes about 3 minutes (Storage issue #1556:
 // the provider lookup waits for 20 providers and drops the ones it found), far longer than the
