@@ -153,6 +153,8 @@ Item {
     // so prefers-reduced-motion follows Settings > Reduce motion (off = "no-preference"), which
     // also stops the browser's own animations. forced-colors stays "none" (never forced).
     property bool reduceMotion: false
+    // The browser chrome's only animations (badge width, loading bar); Reduce motion turns them off
+    readonly property var chromeAnimations: [badgeWidthBehavior, loadBarBehavior]
     property bool moreContrastSetting: false
     readonly property bool prefersMoreContrast: moreContrastSetting || Logic.contrastMoreFrom(
         (Qt.styleHints && Qt.styleHints.accessibility) ? Qt.styleHints.accessibility.contrastPreference : 0,
@@ -4838,7 +4840,7 @@ Item {
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
-                                Behavior on implicitWidth { enabled: !root.reduceMotion; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
+                                Behavior on implicitWidth { id: badgeWidthBehavior; enabled: !root.reduceMotion; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                                 color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.raised)
                                 border.width: activeFocus ? 2 : 1
                                 border.color: activeFocus ? root.focusRing : (root.verifiedDrawerOpen ? root.brass : "transparent")
@@ -5071,7 +5073,7 @@ Item {
                         ? parent.width * Math.max(0.1, Math.min(1.0, (root.activeTab.loadProgress || 20) / 100.0))
                         : 0
                     color: root.brass
-                    Behavior on width { enabled: !root.reduceMotion; NumberAnimation { duration: 120 } }
+                    Behavior on width { id: loadBarBehavior; enabled: !root.reduceMotion; NumberAnimation { duration: 120 } }
                     Accessible.ignored: true
                 }
             }

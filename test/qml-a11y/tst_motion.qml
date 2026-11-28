@@ -47,17 +47,6 @@ Item {
         return null
     }
 
-    function findBehaviors(it, out) {
-        if (!it) return
-        var res = it.resources || []
-        for (var i = 0; i < res.length; i++) {
-            var r = res[i]
-            if (r && r.toString().indexOf("Behavior") >= 0) out.push(r)
-        }
-        var k = it.children || []
-        for (var j = 0; j < k.length; j++) findBehaviors(k[j], out)
-    }
-
     TestCase {
         name: "MotionContrast"
         when: windowShown
@@ -72,8 +61,7 @@ Item {
             compare(main.moreContrastSetting, false, "off by default")
             var base = main.mediaSchemeParam
             verify(base.indexOf("reduced-motion") < 0, "no-preference by default: " + base)
-            var behaviors = []
-            findBehaviors(main, behaviors)
+            var behaviors = main.chromeAnimations
             console.log("BEHAVIORS " + behaviors.length)
             verify(behaviors.length >= 2, "chrome animations found")
             for (var i = 0; i < behaviors.length; i++) verify(behaviors[i].enabled, "animation on by default")
