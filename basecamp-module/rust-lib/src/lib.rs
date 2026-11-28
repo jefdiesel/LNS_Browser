@@ -310,6 +310,8 @@ struct PendingMedia {
     media_kind: String, // "video" | "audio" | "captions"
     max_bytes: u64,
     staging_path: PathBuf,
+    /// storage_module's download session, so a cancelled fetch also stops in Storage.
+    session_id: String,
 }
 
 struct LnsBrowser {
@@ -4198,6 +4200,7 @@ impl LnsBrowser {
                         media_kind: kind_norm.clone(),
                         max_bytes: cap,
                         staging_path,
+                        session_id: session_id.clone(),
                     },
                 );
                 Ok(json!({
@@ -4289,8 +4292,14 @@ impl LnsBrowser {
     fn abort_staged_media_inner(&mut self, media_id: &str) -> Result<Value, String> {
         let key = media_id.trim();
         if let Some(pm) = self.pending_media.remove(key) {
+            // 0.3.13: Cancel also stops the download in Storage (best effort), so it doesn't keep
+            // fetching and writing into the staging file after the browser gave up on it.
+            let cancelled = !pm.session_id.is_empty()
+                && invoke_storage_module("downloadCancel", &json!([pm.session_id]))
+                    .map(|r| r["success"].as_bool() != Some(false))
+                    .unwrap_or(false);
             let _ = fs::remove_file(&pm.staging_path);
-            return Ok(json!({ "aborted": true, "media_id": key }));
+            return Ok(json!({ "aborted": true, "media_id": key, "storage_cancelled": cancelled }));
         }
         Ok(json!({ "aborted": false, "media_id": key }))
     }
@@ -6684,6 +6693,36 @@ mod tests {
         assert!(!stage_path_6.exists(), "Drop must delete in-flight media staging file");
         assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancelled_media_fetch_also_cancels_the_storage_download_0313() {
+        let (mut m, base) = round3_test_browser("media-cancel");
+        let cid = "z4W2jMediaCancel000000000000000000000000000000000";
+        let sha = "c".repeat(64);
+        let st: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(), sha.clone(), "video".to_owned(), "1000".to_owned(), "false".to_owned())).unwrap();
+        assert_eq!(st["success"], true, "{st}");
+        assert_eq!(st["value"]["session_id"], "mock-downloadToUrl");
+        let call = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        assert_eq!(call.0, "downloadToUrl");
+        assert_eq!(call.1[4], false, "the direct route passes isPrivate=false");
+        let stage = PathBuf::from(call.1[1].as_str().unwrap());
+        fs::write(&stage, b"partial").unwrap();
+        let media_id = st["value"]["media_id"].as_str().unwrap().to_owned();
+        let ab: Value = serde_json::from_str(&m.abort_staged_media(media_id.clone())).unwrap();
+        assert_eq!(ab["value"]["aborted"], true);
+        assert_eq!(ab["value"]["storage_cancelled"], true);
+        let call = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        assert_eq!(call.0, "downloadCancel", "Cancel stops the download in Storage too");
+        assert_eq!(call.1, json!(["mock-downloadToUrl"]));
+        assert!(!stage.exists(), "the staging file is deleted");
+        // A second abort of the same id does nothing (no second cancel).
+        TEST_LAST_STORAGE_CALL.with(|c| *c.borrow_mut() = None);
+        let ab2: Value = serde_json::from_str(&m.abort_staged_media(media_id)).unwrap();
+        assert_eq!(ab2["value"]["aborted"], false);
+        assert!(TEST_LAST_STORAGE_CALL.with(|c| c.borrow().is_none()));
         let _ = fs::remove_dir_all(&base);
     }
 }

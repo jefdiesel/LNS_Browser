@@ -133,7 +133,16 @@ Item {
     property var mixProbes: ({})
     property var ignoredDoneFailures: ({})
     property var directManifestWaits: ({})
-    property var abandonedProbeFailures: ({})
+    // 0.4.13: Storage's manifest event names only the CID; the ledger matches it to the private or
+    // direct request that caused it. Mix found down stays down for the session (background re-probe).
+    property var manifestLedger: Logic.createManifestLedger()
+    property var bgMixProbe: null
+    property var manifestSizes: ({})
+    property var prewarmState: ({ navKey: "", files: 0, dirs: 0, dirSeen: ({}), inFlight: 0, queue: [], seen: ({}) })
+    property var mediaAttempts: ({})
+    property var pendingPrewarm: null
+    // Ticks once a second while something is loading, so status lines can show elapsed time.
+    property double fetchClock: Date.now()
     readonly property var activeFetchRoute: Logic.formatFetchRouteDetails(activeTab)
 
     // Active storage_module async upload / navigation / retry / background-update state
@@ -422,6 +431,26 @@ Item {
     }
 
     Timer {
+        id: fetchClockTimer
+        interval: 1000
+        repeat: true
+        running: (root.activeTab !== null && !!root.activeTab.loading) || Logic.hasActiveMediaFetches(root.activeMediaFetches) || root.anyMediaLoading
+        onTriggered: root.fetchClock = Date.now()
+        onRunningChanged: if (running) root.fetchClock = Date.now()
+    }
+    readonly property bool anyMediaLoading: Logic.anyMediaStateLoading(mediaStateMap)
+
+    // While Mix is known down, check it again in the background every few minutes (a made-up
+    // CID over Mix only, so no real file is asked for and no page waits for it).
+    Timer {
+        id: mixReprobeTimer
+        interval: Logic.MIX_REPROBE_MS
+        repeat: true
+        running: root.basecampStorageReady && root.storageBackend === "basecamp" && root.mixRouteState.downUntil > 0
+        onTriggered: root.startBackgroundMixProbe()
+    }
+
+    Timer {
         id: downloadSweepTimer
         interval: 2000
         repeat: true
@@ -565,6 +594,8 @@ Item {
 
             if (eventName === "storageDownloadProgress") {
                 var progSid = String(payload.sessionId || "")
+                // 0.4.13: real byte progress for a media file (downloadToUrl reports bytes/total).
+                if (progSid && payload.bytes !== undefined && root.noteMediaProgress(progSid, Number(payload.bytes || 0), Number(payload.total || 0))) return
                 var progDl = progSid ? Logic.findActiveDownloadBySession(root.activeDownloads, progSid) : null
                 if (!progDl) return
                 if (progDl.navSeq !== root.activeNavSeq || progDl.tabId !== root.activeNavTabId) {
@@ -612,13 +643,14 @@ Item {
                         return
                     }
                     progDl.chunks.push(chunkStr)
+                    if (progDl.stageFile) root.setLoadStage(progDl.tabId, progDl.navSeq, { step: "download", file: progDl.stageFile, bytes: progDl.receivedBytes, total: Number(root.manifestSizes[progDl.cid] || 0) })
                 }
                 return
             }
 
             if (eventName === "storageDownloadManifestDone") {
                 var probeCid = String(payload.cid || "")
-                if (probeCid) root.onPrivateProbeAnswer(probeCid, payload.success === true, String(payload.error || ""))
+                if (probeCid) root.onManifestEvent(probeCid, payload.success === true, String(payload.error || ""), payload.manifest || null)
                 return
             }
 
@@ -686,8 +718,10 @@ Item {
                     if (payload.success) {
                         root.noteFetchRoute(mf.tabId, mf.navSeq, mf.route)
                         if (Logic.isValidSha256(mf.sha256) && mf.mediaId) {
+                            if (mf.kind !== "captions") root.setMediaState(mf.srcPath, { stage: "check", stageStartedAt: Date.now() })
                             root.callCore("lns_browser_core", "finalize_staged_media", [mf.mediaId, mf.sha256], function(fin) {
                                 if (mf.tabId !== root.activeNavTabId || mf.navSeq !== root.activeNavSeq) return
+                                if (mf.kind !== "captions" && mf.attempt !== undefined && !root.mediaAttemptIsCurrent(mf.srcPath, mf.attempt)) return
                                 if (mf.kind === "captions") {
                                     root.showVerifiedCaptions(mf.srcPath, fin && fin.vtt_text ? String(fin.vtt_text) : "")
                                     return
@@ -1984,6 +2018,7 @@ Item {
                     basecampNetwork = String(net || "")
                 }, function() {}, 5000)
                 connectStoragePeers(null)
+                startBackgroundMixProbe()
                 runPendingBgStart()
                 retryActiveTabAfterStorageReady()
             } else {
@@ -2203,6 +2238,7 @@ Item {
             return
         }
 
+        setLoadStage(tabId, navSeq, { step: "resolve", name: "lns://" + parsed.name })
         resolveNameWithRetry(parsed.name, function(record) {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
             if (!record) {
@@ -3219,11 +3255,15 @@ Item {
             }
             startBasecampDownload(walk.tabId, walk.navSeq, step.cid, step.sha256, walk.siteBase, walk.requestedPath, null, walk.rootVerified, {
                 purpose: "links_dir",
-                requestedPath: walk.requestedPath
+                requestedPath: walk.requestedPath,
+                stagePath: "/" + walk.segments.slice(0, walk.stepIndex).join("/")
             })
             return
         }
         activeWalk = null
+        // 0.4.13: warm the rest of this folder (and the site's root folder) for the next click.
+        pendingPrewarm = { tabId: walk.tabId, navSeq: walk.navSeq, lists: [list, activeRootList] }
+        runPendingPrewarm()
         if (!Logic.isValidSha256(step.entry.sha256)) {
             dispatchStorageError(walk.tabId, walk.navSeq, step.entry.cid, step.resolvedPath, "Unverified file skipped — entry has no pinned SHA-256 hash.")
             return
@@ -3256,11 +3296,11 @@ Item {
         })
     }
 
-    // ── Fetch route (0.4.11) ────────────────────────────────────────────────────────────────
+    // ── Fetch route (0.4.11, reworked in 0.4.13) ───────────────────────────────────────────
     // Private probe: an asynchronous private (Mix-only) manifest fetch. It never asks directly
     // connected peers, so a failed probe reveals nothing to them. Coalesced per CID; times out
-    // after Logic.MIX_PROBE_TIMEOUT_MS; one failure settles every pending probe and is
-    // remembered for Logic.MIX_DOWN_REMEMBER_MS so the files of a page don't each wait.
+    // after Logic.MIX_PROBE_TIMEOUT_MS. Mix found down is remembered for the session
+    // (Logic.MIX_DOWN_REMEMBER_MS) and re-checked in the background (startBackgroundMixProbe).
     function runPrivateProbe(cid, onDone) {
         var key = String(cid || "")
         var existing = mixProbes[key]
@@ -3270,49 +3310,83 @@ Item {
         }
         mixProbes[key] = { cid: key, startedAt: Date.now(), waiters: [onDone] }
         if (!mixProbeSweepTimer.running) mixProbeSweepTimer.start()
+        Logic.noteManifestRequest(manifestLedger, key, true)
         callCore("lns_browser_core", "storage_download_manifest", [key, "true", "false"], function() {}, function(err) {
-            settlePrivateProbe(key, false, String(err || "the private manifest fetch was refused"))
+            Logic.dropManifestRequest(manifestLedger, key, true)
+            var why = String(err || "the private manifest fetch was refused")
+            settlePrivateProbe(key, false, why, Logic.isMixRouteDetail(why) ? "down" : "file")
         }, Logic.MIX_PROBE_TIMEOUT_MS + 2000)
     }
 
-    function settlePrivateProbe(cid, ok, detail) {
+    // mode: "answer" (Mix answered), "down" (Mix is down: remember it, settle every probe),
+    // "file" (this file could not come privately; Mix state unchanged), "inconclusive".
+    function settlePrivateProbe(cid, ok, detail, mode) {
         var probe = mixProbes[cid]
         if (!probe) return
         delete mixProbes[cid]
-        mixRouteState = Logic.nextMixState(mixRouteState, ok, Date.now())
-        console.log("lns_browser: private route (Mix) " + (ok ? "answered" : ("unavailable: " + detail)) + " for " + Logic.shortHash(cid))
+        var m = String(mode || (ok ? "answer" : "down"))
+        if (m === "answer" && ok) mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
+        if (m === "down") markMixDown(detail)
+        console.log("lns_browser: private route (Mix) " + (ok ? "answered" : ("unavailable (" + m + "): " + detail)) + " for " + Logic.shortHash(cid))
         for (var i = 0; i < probe.waiters.length; i++) probe.waiters[i](ok, detail)
-        if (!ok) {
+        if (!ok && m === "down") {
             var others = Object.keys(mixProbes)
-            for (var j = 0; j < others.length; j++) settlePrivateProbe(others[j], false, "the private route (Mix) is unavailable")
+            for (var j = 0; j < others.length; j++) settlePrivateProbe(others[j], false, "the private route (Mix) is unavailable", "down")
         }
-        if (Object.keys(mixProbes).length === 0) mixProbeSweepTimer.stop()
+        if (Object.keys(mixProbes).length === 0 && Object.keys(directManifestWaits).length === 0) mixProbeSweepTimer.stop()
     }
 
-    function onPrivateProbeAnswer(cid, ok, detail) {
-        if (mixProbes[cid]) {
-            settlePrivateProbe(cid, ok, detail)
+    // storageDownloadManifestDone: matched to the request that caused it (see Logic.attributeManifestEvent).
+    function onManifestEvent(cid, ok, detail, manifest) {
+        if (ok && manifest && Number(manifest.datasetSize) > 0) {
+            var sizes = manifestSizes
+            sizes[cid] = Number(manifest.datasetSize)
+        }
+        var a = Logic.attributeManifestEvent(manifestLedger, cid, ok, detail)
+        if (bgMixProbe && bgMixProbe.cid === cid) {
+            var verdict = Logic.backgroundProbeVerdict(ok, detail)
+            console.log("lns_browser: background Mix check: " + verdict + (ok ? "" : (" (" + detail + ")")) + " after " + Math.round((Date.now() - bgMixProbe.startedAt) / 1000) + " s")
+            bgMixProbe = null
+            if (verdict === "up") mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
+            else markMixDown(detail)
             return
         }
-        if (directManifestWaits[cid]) {
-            // A late failure of a private probe we stopped waiting for is not the direct answer.
-            if (!ok && Number(abandonedProbeFailures[cid] || 0) > 0) {
-                var n = Number(abandonedProbeFailures[cid]) - 1
-                if (n <= 0) delete abandonedProbeFailures[cid]
-                else abandonedProbeFailures[cid] = n
+        if (a.mixDown) markMixDown(detail)
+        if (a.target === "direct") {
+            settleDirectManifest(cid, ok, detail)
+            if (a.settleProbeInconclusive) settlePrivateProbe(cid, false, "the file arrived through the direct lookup", "inconclusive")
+            return
+        }
+        if (a.target === "private") {
+            if (mixProbes[cid]) {
+                if (ok && a.settleProbeInconclusive) settlePrivateProbe(cid, false, "this file was also asked for directly", "inconclusive")
+                else if (ok) settlePrivateProbe(cid, true, "", "answer")
+                else settlePrivateProbe(cid, false, detail, a.mixDown ? "down" : "file")
                 return
             }
-            settleDirectManifest(cid, ok, detail)
+            // A late answer to a probe the browser stopped waiting for.
+            if (a.mixUp) mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
             return
         }
-        if (!ok && Number(abandonedProbeFailures[cid] || 0) > 0) {
-            var m = Number(abandonedProbeFailures[cid]) - 1
-            if (m <= 0) delete abandonedProbeFailures[cid]
-            else abandonedProbeFailures[cid] = m
-            return
-        }
-        // A late success after a timeout: Mix works again, so stop skipping it.
-        if (ok) mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
+        console.log("lns_browser: manifest event with no open request for " + Logic.shortHash(cid) + " (" + (ok ? "ok" : detail) + ")")
+    }
+
+    // A background Mix check: a private manifest fetch of a made-up CID. While Mix is down,
+    // Storage answers with a Mix error; once Mix works it answers "not found" instead.
+    function startBackgroundMixProbe() {
+        if (bgMixProbe && Date.now() - bgMixProbe.startedAt < 180000) return
+        if (!bridgeReady || storageBackend !== "basecamp" || !basecampStorageReady) return
+        var rnd = []
+        for (var i = 0; i < 32; i++) rnd.push(Math.floor(Math.random() * 256))
+        var cid = Logic.makeProbeCid(rnd)
+        if (!cid) return
+        bgMixProbe = { cid: cid, startedAt: Date.now() }
+        Logic.noteManifestRequest(manifestLedger, cid, true)
+        callCore("lns_browser_core", "storage_download_manifest", [cid, "true", "false"], function() {}, function(err) {
+            Logic.dropManifestRequest(manifestLedger, cid, true)
+            if (bgMixProbe && bgMixProbe.cid === cid) bgMixProbe = null
+            console.log("lns_browser: background Mix check could not start: " + err)
+        }, 10000)
     }
 
     function sweepPrivateProbes() {
@@ -3321,16 +3395,16 @@ Item {
         for (var i = 0; i < keys.length; i++) {
             var p = mixProbes[keys[i]]
             if (p && now - p.startedAt >= Logic.MIX_PROBE_TIMEOUT_MS) {
-                // Its own failure event still comes later (Storage keeps trying Mix for ~30 s).
-                abandonedProbeFailures[keys[i]] = Number(abandonedProbeFailures[keys[i]] || 0) + 1
-                settlePrivateProbe(keys[i], false, "no answer within " + Math.round(Logic.MIX_PROBE_TIMEOUT_MS / 1000) + " s")
+                // Storage keeps trying Mix for ~30 s; the ledger keeps that request open, so its
+                // late answer can't be taken for a direct one.
+                settlePrivateProbe(keys[i], false, "no answer within " + Math.round(Logic.MIX_PROBE_TIMEOUT_MS / 1000) + " s", "down")
             }
         }
         var dkeys = Object.keys(directManifestWaits)
         for (var j = 0; j < dkeys.length; j++) {
             var w = directManifestWaits[dkeys[j]]
             if (w && now - w.startedAt >= Logic.DIRECT_MANIFEST_TIMEOUT_MS) {
-                settleDirectManifest(dkeys[j], false, "Storage found no peer with this file within " + Math.round(Logic.DIRECT_MANIFEST_TIMEOUT_MS / 1000) + " s")
+                settleDirectManifest(dkeys[j], false, Logic.formatNotFoundOnNetwork(now - w.startedAt))
             }
         }
         if (Object.keys(mixProbes).length === 0 && Object.keys(directManifestWaits).length === 0) mixProbeSweepTimer.stop()
@@ -3338,16 +3412,19 @@ Item {
 
     // Direct route: an asynchronous direct manifest lookup first (coalesced per CID), so a slow
     // Storage lookup is not cut off by the 30 s download start or the 20 s bridge limit.
+    // onDone may be null (a prewarm: the manifest just lands in the local Storage node).
     function fetchDirectManifest(cid, onDone) {
         var key = String(cid || "")
         var existing = directManifestWaits[key]
         if (existing) {
-            existing.waiters.push(onDone)
+            if (onDone) existing.waiters.push(onDone)
             return
         }
-        directManifestWaits[key] = { cid: key, startedAt: Date.now(), waiters: [onDone] }
+        directManifestWaits[key] = { cid: key, startedAt: Date.now(), waiters: onDone ? [onDone] : [] }
         if (!mixProbeSweepTimer.running) mixProbeSweepTimer.start()
+        Logic.noteManifestRequest(manifestLedger, key, false)
         callCore("lns_browser_core", "storage_download_manifest", [key, "false", "false"], function() {}, function(err) {
+            Logic.dropManifestRequest(manifestLedger, key, false)
             settleDirectManifest(key, false, String(err || "the direct manifest fetch was refused"))
         }, 15000)
     }
@@ -3358,18 +3435,23 @@ Item {
         delete directManifestWaits[cid]
         console.log("lns_browser: direct manifest " + (ok ? "found" : ("not found: " + detail)) + " for " + Logic.shortHash(cid) + " after " + Math.round((Date.now() - w.startedAt) / 1000) + " s")
         for (var i = 0; i < w.waiters.length; i++) w.waiters[i](ok, detail)
+        if (w.prewarm) prewarmDone()
     }
 
     function markMixDown(why) {
+        var wasDown = mixRouteState.downUntil > Date.now()
         mixRouteState = Logic.nextMixState(mixRouteState, false, Date.now())
-        console.log("lns_browser: private route (Mix) failed (" + String(why || "") + "); falling back to a direct fetch")
+        if (!wasDown) console.log("lns_browser: private route (Mix) is down (" + String(why || "") + "); fetching directly for this session, re-checking in the background")
+        runPendingPrewarm()
     }
 
     // Calls onRoute("private" | "direct") or onRefuse(message). Never fetches directly while
-    // privateOnlyFetch is on (the core refuses that too).
-    function withStorageRoute(cid, onRoute, onRefuse) {
+    // privateOnlyFetch is on (the core refuses that too). onStage("mix" | "find"), if given,
+    // hears which step is running, for the status lines.
+    function withStorageRoute(cid, onRoute, onRefuse, onStage) {
         var backend = storageBackend === "http" ? "http" : "basecamp"
         var decision = Logic.decideFetchRoute(mixRouteState, Date.now(), privateOnlyFetch, backend)
+        var stage = function(step) { if (typeof onStage === "function") onStage(step) }
         if (decision === "refuse") {
             onRefuse(Logic.formatPrivateRouteUnavailable())
             return
@@ -3379,6 +3461,7 @@ Item {
                 onRoute("direct")
                 return
             }
+            stage("find")
             fetchDirectManifest(cid, function(ok, detail) {
                 if (ok) onRoute("direct")
                 else onRefuse(String(detail || "Storage found no peer with this file"))
@@ -3388,6 +3471,7 @@ Item {
             goDirect()
             return
         }
+        stage("mix")
         runPrivateProbe(cid, function(ok) {
             var route = Logic.routeAfterProbe(ok, privateOnlyFetch)
             if (route === "refuse") {
@@ -3400,6 +3484,110 @@ Item {
             }
             onRoute(route)
         })
+    }
+
+    // ── Prewarm (0.4.13): while pages are fetched directly, ask Storage for the manifests of the
+    // current folder's pages, stylesheets and media and of its subfolder lists, a few at a time, so the
+    // next click doesn't wait for Storage's ~30 s provider lookup. Same site, same direct route as
+    // the page itself (already labelled DIRECT); never while Mix works or Only fetch privately is on.
+    function runPendingPrewarm() {
+        var pw = pendingPrewarm
+        if (!pw || pw.tabId !== root.activeNavTabId || pw.navSeq !== root.activeNavSeq) return
+        if (!Logic.shouldPrewarm(mixRouteState, Date.now(), privateOnlyFetch, storageBackend)) return
+        pendingPrewarm = null
+        for (var i = 0; i < pw.lists.length; i++) {
+            if (pw.lists[i]) prewarmFolder(pw.tabId, pw.navSeq, pw.lists[i], 0)
+        }
+    }
+
+    // The loading screen's live status line (which step, which file, how long, how many bytes).
+    function setLoadStage(tabId, navSeq, stage) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        var prev = t.loadStage || null
+        var next = Object.assign({}, stage || {})
+        // Keep the step's start time while the same step continues for the same file.
+        if (prev && prev.step === next.step && prev.file === next.file && prev.startedAt) next.startedAt = prev.startedAt
+        if (!next.startedAt) next.startedAt = Date.now()
+        patchTabById(tabId, { loadStage: next })
+    }
+
+    function prewarmFolder(tabId, navSeq, list, depth) {
+        if (!Logic.shouldPrewarm(mixRouteState, Date.now(), privateOnlyFetch, storageBackend)) return
+        if (!bridgeReady || !basecampStorageReady) return
+        var sel = Logic.selectPrewarmEntries(list)
+        var st = prewarmState
+        var navKey = tabId + ":" + navSeq
+        if (st.navKey !== navKey) {
+            // Per navigation: the caps and the folder lists; per session: files already asked for.
+            st.navKey = navKey
+            st.files = 0
+            st.dirs = 0
+            st.dirSeen = ({})
+        }
+        for (var i = 0; i < sel.files.length; i++) {
+            var f = sel.files[i]
+            if (st.seen[f.cid] || st.files >= Logic.PREWARM_MAX_FILES) continue
+            st.seen[f.cid] = true
+            st.files += 1
+            st.queue.push(f.cid)
+        }
+        for (var j = 0; j < sel.dirs.length && depth < 2; j++) {
+            var d = sel.dirs[j]
+            var dk = d.cid + "|" + String(d.sha256).toLowerCase()
+            if (st.dirSeen[dk] || st.dirs >= Logic.PREWARM_MAX_DIRS) continue
+            st.dirSeen[dk] = true
+            st.dirs += 1
+            var cached = Logic.getCachedLinksEntry(linksCache, d.cid, d.sha256)
+            if (cached.hit) {
+                prewarmFolder(tabId, navSeq, cached.list, depth + 1)
+                continue
+            }
+            prewarmDir(tabId, navSeq, d, depth + 1)
+        }
+        pumpPrewarm()
+    }
+
+    // Folder lists are tiny: fetch and verify them now (same path as a page's folder lookups),
+    // so the walk later finds them in the verified cache, then warm their files.
+    function prewarmDir(tabId, navSeq, entry, depth) {
+        var waitKey = entry.cid + "|" + String(entry.sha256).toLowerCase()
+        var waiter = {
+            onDir: function(parsed) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                prewarmFolder(tabId, navSeq, parsed, depth)
+            },
+            onError: function() {}
+        }
+        var waiting = Logic.safeMapGet(pendingDirResolves, waitKey)
+        if (waiting) {
+            waiting.push(waiter)
+            return
+        }
+        Logic.safeMapSet(pendingDirResolves, waitKey, [waiter])
+        startBasecampDownload(tabId, navSeq, entry.cid, entry.sha256, readerSiteBase, "/" + String(entry.name || ""), null, false, {
+            purpose: "asset_dir",
+            dirWaitKey: waitKey,
+        })
+    }
+
+    function pumpPrewarm() {
+        var st = prewarmState
+        while (st.inFlight < Logic.PREWARM_CONCURRENCY && st.queue.length > 0) {
+            var cid = st.queue.shift()
+            if (directManifestWaits[cid] || Logic.openManifestRequests(manifestLedger, cid, false) > 0) continue
+            st.inFlight += 1
+            fetchDirectManifest(cid, null)
+            if (directManifestWaits[cid]) directManifestWaits[cid].prewarm = true
+            else st.inFlight -= 1
+        }
+    }
+
+    function prewarmDone() {
+        prewarmState.inFlight = Math.max(0, prewarmState.inFlight - 1)
+        pumpPrewarm()
     }
 
     // The page's route is "direct" as soon as one of its files came directly (sticky per navigation).
@@ -3423,6 +3611,7 @@ Item {
 
     function issueStorageDownload(dl) {
         dl.startedAt = Date.now()
+        if (dl.stageFile) setLoadStage(dl.tabId, dl.navSeq, { step: "download", file: dl.stageFile, bytes: 0, total: Number(manifestSizes[dl.cid] || 0) })
         var dlId = Logic.registerActiveDownload(activeDownloads, dl)
         if (!downloadSweepTimer.running) downloadSweepTimer.start()
         // Security (Finding 11): never advertised; private (Mix) unless the route fell back to direct.
@@ -3506,6 +3695,8 @@ Item {
             maxBytes = 64 * 1024
         }
         var dlAttempt = Number(extra.attempt || 0)
+        var mainDoc = (purpose === "page" || purpose === "links_dir") && !extra.bgUpdate
+        var stageFile = Logic.loadStageFileLabel(extra.stagePath !== undefined ? extra.stagePath : (purpose === "page" ? path : "/"), purpose)
         var dl = {
             tabId: tabId,
             navSeq: navSeq,
@@ -3535,6 +3726,7 @@ Item {
             timeoutMs: Logic.getStorageDownloadTimeoutMs(purpose, dlAttempt),
             bgUpdate: extra.bgUpdate || null,
             startedAt: Date.now(),
+            stageFile: mainDoc ? stageFile : "",
         }
 
         // Security (Finding 6 & Round 2 New 8): Only coalesce concurrent fetches when tab,
@@ -3614,6 +3806,8 @@ Item {
                         return
                     }
                     handleStorageFetchFailure(dl, refusal)
+                }, function(step) {
+                    if (dl.stageFile) setLoadStage(tabId, navSeq, { step: step, file: dl.stageFile })
                 })
             })
         }
@@ -4485,6 +4679,22 @@ Item {
         }, 30000)
     }
 
+    // 0.4.13: bytes/total of a media download (downloadToUrl progress events).
+    function noteMediaProgress(sessionId, bytes, total) {
+        var mf = Logic.findActiveMediaFetchBySession(root.activeMediaFetches, sessionId)
+        if (!mf) return false
+        mf.lastProgressAt = Date.now()
+        if (mf.kind !== "captions") {
+            var t = total > 0 ? total : Number(mf.size || 0)
+            setMediaState(mf.srcPath, { stage: "download", bytes: bytes, total: t })
+        }
+        return true
+    }
+
+    function mediaAttemptIsCurrent(srcPath, attempt) {
+        return Number(mediaAttempts[srcPath] || 0) === attempt
+    }
+
     function requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) {
         if (!Logic.isSameSiteMediaPath(srcPath)) {
             setMediaState(srcPath, { status: "error", error: "Only verified same-site media files can be played." })
@@ -4510,13 +4720,22 @@ Item {
         var tabId = root.activeNavTabId
         var navSeq = root.activeNavSeq
         var kind = mediaKind === "audio" ? "audio" : "video"
+        // Each press is an attempt; Cancel ends it, and every late answer for it is dropped.
+        var attempt = Number(mediaAttempts[srcPath] || 0) + 1
+        mediaAttempts[srcPath] = attempt
+        var firstStep = Logic.decideFetchRoute(mixRouteState, Date.now(), privateOnlyFetch, storageBackend === "http" ? "http" : "basecamp") === "probe" ? "mix" : "find"
+        var current = function() { return tabId === root.activeNavTabId && navSeq === root.activeNavSeq && mediaAttemptIsCurrent(srcPath, attempt) }
         setMediaState(srcPath, {
             status: "loading",
+            stage: firstStep,
+            stageStartedAt: Date.now(),
+            bytes: 0,
+            total: Number(declaredSize || 0),
             size: Number(declaredSize || 0),
             error: ""
         })
         resolveSameSiteMediaEntry(srcPath, tabId, navSeq, function(entry) {
-            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            if (!current()) return
             var knownSize = Number(entry.size || declaredSize || 0)
             var capCheck = Logic.checkMediaSizeCap(knownSize, root.maxMediaMb)
             if (!capCheck.allowed) {
@@ -4524,9 +4743,14 @@ Item {
                 return
             }
             var fetchWithRoute = function(route) {
-                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                if (!current()) return
+                var total = Number(manifestSizes[entry.cid] || knownSize || 0)
+                setMediaState(srcPath, { stage: "download", stageStartedAt: Date.now(), bytes: 0, total: total })
                 callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize), route === "private" ? "true" : "false"], function(info) {
-                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (!current()) {
+                        if (info && info.media_id) callCore("lns_browser_core", "abort_staged_media", [String(info.media_id)], function() {}, function() {}, 5000)
+                        return
+                    }
                     if (info && info.done) {
                         if (info.mode !== "reused") noteFetchRoute(tabId, navSeq, route)
                         openVerifiedMedia(srcPath, info, tabId, navSeq)
@@ -4546,14 +4770,15 @@ Item {
                             navSeq: navSeq,
                             route: route,
                             retryDirect: route === "private" ? function() { fetchWithRoute("direct") } : null,
-                            startedAt: Date.now()
+                            startedAt: Date.now(),
+                            attempt: attempt
                         })
                         if (!mediaSweepTimer.running) mediaSweepTimer.start()
                         return
                     }
                     setMediaState(srcPath, { status: "error", error: "Unexpected media fetch reply from core." })
                 }, function(errMsg) {
-                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (!current()) return
                     if (route === "private" && !privateOnlyFetch && Logic.isRouteFailureDetail(errMsg)) {
                         markMixDown("media: " + String(errMsg || ""))
                         fetchWithRoute("direct")
@@ -4563,9 +4788,13 @@ Item {
                 }, 120000)
             }
             var startCoreFetch = function() {
+                if (!current()) return
                 withStorageRoute(entry.cid, fetchWithRoute, function(refusal) {
-                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (!current()) return
                     setMediaState(srcPath, { status: "error", error: refusal })
+                }, function(step) {
+                    if (!current()) return
+                    setMediaState(srcPath, { stage: step, stageStartedAt: Date.now() })
                 })
             }
             if (storageBackend === "basecamp") {
@@ -4574,13 +4803,15 @@ Item {
                 startCoreFetch()
             }
         }, function(resolveErr) {
-            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            if (!current()) return
             setMediaState(srcPath, { status: "error", error: String(resolveErr || "Could not locate media file.") })
         })
     }
 
     function cancelVerifiedMediaPlayback(srcPath) {
         if (!srcPath) return
+        // Ends the attempt even before a download exists (while Mix is tried or the file is found).
+        mediaAttempts[srcPath] = Number(mediaAttempts[srcPath] || 0) + 1
         var active = Logic.listActiveMediaFetches(root.activeMediaFetches)
         for (var i = 0; i < active.length; i++) {
             var mf = active[i]
@@ -7282,6 +7513,7 @@ Item {
                         reduceMotion: root.reduceMotion
                         maxMediaMb: root.maxMediaMb
                         mediaStateMap: root.mediaStateMap
+                        fetchClock: root.fetchClock
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
                         onMediaPlayRequested: function(srcPath, mediaKind, trackPath, declaredSize) { root.requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) }
@@ -7338,10 +7570,25 @@ Item {
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: text
                             }
+                            // 0.4.13: the step that is running now, for which file, for how long.
+                            Text {
+                                id: loadStageTxt
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.maximumWidth: Math.max(px(200), viewportFrame.width - px(48))
+                                wrapMode: Text.WordWrap
+                                horizontalAlignment: Text.AlignHCenter
+                                textFormat: Text.PlainText
+                                text: Logic.formatLoadStage(root.activeTab ? root.activeTab.loadStage : null, root.fetchClock)
+                                    || "Resolving LNS record · Checking CID & SHA-256 · Rendering LNS Static Profile v1"
+                                color: root.ink; font.pixelSize: px(12)
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
+                            }
                             Text {
                                 Layout.alignment: Qt.AlignHCenter
+                                visible: !!(root.activeTab && root.activeTab.loadStage && root.activeTab.loadStage.step === "find")
                                 textFormat: Text.PlainText
-                                text: "Resolving LNS record · Checking CID & SHA-256 · Rendering LNS Static Profile v1"
+                                text: "The private route (Mix) is unavailable, so this is fetched directly."
                                 color: root.dim; font.pixelSize: px(11)
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: text

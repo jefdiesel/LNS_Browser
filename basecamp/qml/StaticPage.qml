@@ -28,6 +28,8 @@ Rectangle {
     property bool reduceMotion: false
     property int maxMediaMb: Logic.DEFAULT_MAX_MEDIA_MB
     property var mediaStateMap: ({})
+    // Once-a-second clock while something loads (elapsed time in the media card's status line).
+    property double fetchClock: 0
 
     signal linkRequested(string href)
     signal viewportResized(int newWidth)

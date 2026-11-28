@@ -14,6 +14,26 @@ import {
   privateOnlyFromConfig,
   MIX_PROBE_TIMEOUT_MS,
   MIX_DOWN_REMEMBER_MS,
+  MIX_REPROBE_MS,
+  isMixRouteDetail,
+  createManifestLedger,
+  noteManifestRequest,
+  dropManifestRequest,
+  attributeManifestEvent,
+  backgroundProbeVerdict,
+  base58Decode,
+  base58Encode,
+  makeProbeCid,
+  PROBE_CID_TEMPLATE,
+  formatLoadStage,
+  loadStageFileLabel,
+  formatNotFoundOnNetwork,
+  formatByteProgress,
+  shouldPrewarm,
+  selectPrewarmEntries,
+  mediaProgressFraction,
+  anyMediaStateLoading,
+  findActiveMediaFetchBySession,
   DIRECT_MANIFEST_TIMEOUT_MS,
   FETCHED_DIRECTLY_TEXT,
   addOrUpdateBookmark,
@@ -4365,8 +4385,172 @@ test("0.4.11 fetch route wiring in Main.qml", () => {
   // Direct: an asynchronous direct manifest lookup first (stock Storage takes ~3 min), coalesced per CID,
   // and a late failure of an abandoned private probe is not taken for the direct answer.
   assert.ok(mainQml.includes('"storage_download_manifest", [key, "false", "false"]'));
-  assert.ok(mainQml.includes("abandonedProbeFailures[keys[i]] = Number(abandonedProbeFailures[keys[i]] || 0) + 1"));
+  assert.ok(mainQml.includes("var a = Logic.attributeManifestEvent(manifestLedger, cid, ok, detail)"));
   assert.ok(mainQml.includes("fetchDirectManifest(cid, function(ok, detail) {"));
   // A background update carries its route into the fresh navigation.
   assert.ok(mainQml.includes('fetchRoute: String(bg.fetchRoute || "")'));
+});
+
+
+test("0.4.13 manifest answers are matched to their request (replay of Jef's 0.4.12 log)", () => {
+  const MIXFAIL = "Failed to fetch manifest: Failed to fetch manifest zDvZRwzm1g8Zx5mUnQXiE7qqtDceEbJBdw4ECXwZNNS4B6gFX6eK after 10 attempts: All Mix lookup proxies failed (candidates=4)";
+  assert.equal(isMixRouteDetail(MIXFAIL), true);
+  assert.equal(isMixRouteDetail("MixProtocol is not ready, multiAddr=/ip4/0.0.0.0/tcp/0"), true);
+  assert.equal(isMixRouteDetail("Mix transport is not enabled"), true);
+  assert.equal(isMixRouteDetail("Error finding providers for block zDvMixab: Timeout exceeded!"), false, "'Mix' inside a CID is not the Mix route");
+  assert.equal(isMixRouteDetail("Failed to fetch manifest zDv after 10 attempts: Block not found"), false);
+
+  // Lines 305-422: probe for B (gFX6eK) cascaded down at 8 s; direct lookup of B started; then
+  // Storage's own Mix request for B failed (16:37:00), then the direct one succeeded.
+  const L = createManifestLedger();
+  const B = "zDvZRwzm1g8Zx5mUnQXiE7qqtDceEbJBdw4ECXwZNNS4B6gFX6eK";
+  noteManifestRequest(L, B, true);   // private probe
+  noteManifestRequest(L, B, false);  // direct lookup after the probe gave up
+  const late = attributeManifestEvent(L, B, false, MIXFAIL);
+  assert.equal(late.target, "private", "0.4.12 took this for the direct answer ('direct manifest not found ... All Mix lookup proxies failed')");
+  assert.equal(late.mixDown, true);
+  const found = attributeManifestEvent(L, B, true, "");
+  assert.equal(found.target, "direct");
+  assert.equal(found.mixUp, false, "0.4.12 took this for 'private route (Mix) answered' and paid the 8 s probe again");
+  assert.equal(attributeManifestEvent(L, B, true, "").target, "none", "nothing left open");
+
+  // A success while both are open is the direct answer; the probe is then inconclusive.
+  const L2 = createManifestLedger();
+  noteManifestRequest(L2, "zC", true);
+  noteManifestRequest(L2, "zC", false);
+  const both = attributeManifestEvent(L2, "zC", true, "");
+  assert.equal(both.target, "direct");
+  assert.equal(both.settleProbeInconclusive, true);
+  // The probe's own later answer: never "Mix answered" for a CID that was asked for directly.
+  const after = attributeManifestEvent(L2, "zC", true, "");
+  assert.equal(after.target, "private");
+  assert.equal(after.mixUp, false);
+  assert.equal(after.settleProbeInconclusive, true);
+
+  // A clean private answer (nothing asked directly) does count as Mix working.
+  const L3 = createManifestLedger();
+  noteManifestRequest(L3, "zD", true);
+  const ans = attributeManifestEvent(L3, "zD", true, "");
+  assert.equal(ans.target, "private");
+  assert.equal(ans.mixUp, true);
+  // A direct failure that is not about Mix ends the direct lookup.
+  noteManifestRequest(L3, "zE", false);
+  const dfail = attributeManifestEvent(L3, "zE", false, "Error finding providers for block zE: Timeout exceeded!");
+  assert.equal(dfail.target, "direct");
+  assert.equal(dfail.mixDown, false);
+  // A request Storage refused to start is taken back.
+  noteManifestRequest(L3, "zF", true);
+  dropManifestRequest(L3, "zF", true);
+  assert.equal(attributeManifestEvent(L3, "zF", false, MIXFAIL).target, "none");
+
+  // Background check verdicts.
+  assert.equal(backgroundProbeVerdict(false, MIXFAIL), "down");
+  assert.equal(backgroundProbeVerdict(false, "Failed to fetch manifest zX after 10 attempts: Block not found"), "up");
+  assert.equal(backgroundProbeVerdict(true, ""), "up");
+
+  // Mix down is remembered for the session and re-checked in the background.
+  const now = 5_000_000;
+  const down = nextMixState({ downUntil: 0, lastOkAt: 0 }, false, now);
+  assert.equal(decideFetchRoute(down, now + 60 * 60 * 1000, false, "basecamp"), "direct", "still direct an hour later");
+  assert.ok(MIX_REPROBE_MS >= 60000 && MIX_REPROBE_MS <= 15 * 60000);
+});
+
+test("0.4.13 background Mix check uses a made-up manifest CID (base58 without BigInt)", () => {
+  const raw = base58Decode(PROBE_CID_TEMPLATE.slice(1));
+  assert.ok(raw && raw.length === 38);
+  assert.equal("z" + base58Encode(raw), PROBE_CID_TEMPLATE, "round trip");
+  assert.equal(base58Encode([0, 0, 1]), "112");
+  assert.deepEqual(base58Decode("112"), [0, 0, 1]);
+  assert.equal(base58Decode("0OIl"), null, "not base58");
+  const rnd = Array.from({ length: 32 }, (_, i) => (i * 97 + 13) & 255);
+  const cid = makeProbeCid(rnd);
+  assert.ok(/^zDv[1-9A-HJ-NP-Za-km-z]+$/.test(cid), cid);
+  assert.notEqual(cid, PROBE_CID_TEMPLATE);
+  const dec = base58Decode(cid.slice(1));
+  assert.deepEqual(dec.slice(0, 6), raw.slice(0, 6), "same CID header (version, manifest codec, hash type)");
+  assert.deepEqual(dec.slice(6), rnd, "random digest");
+  assert.equal(makeProbeCid([1, 2, 3]), "", "needs 32 random bytes");
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("var cid = Logic.makeProbeCid(rnd)"));
+  assert.ok(mainQml.includes("running: root.basecampStorageReady && root.storageBackend === \"basecamp\" && root.mixRouteState.downUntil > 0"));
+});
+
+test("0.4.13 live loading stages: which step, which file, how long, how many bytes", () => {
+  assert.equal(formatLoadStage({ step: "resolve", name: "lns://web", startedAt: 1000 }, 3400), "Looking up lns://web on the chain… (2 s)");
+  assert.equal(formatLoadStage({ step: "mix", file: "privacy/index.html", startedAt: 1000 }, 9000), "Trying the private route (Mix) for privacy/index.html… (8 s)");
+  assert.equal(formatLoadStage({ step: "find", file: "privacy/index.html", startedAt: 1000 }, 13000), "Finding privacy/index.html directly… (12 s)");
+  assert.equal(formatLoadStage({ step: "find", file: "x", startedAt: 1000 }, 1000 + 125000), "Finding x directly… (2 min 5 s)");
+  assert.equal(formatLoadStage({ step: "download", file: "the video", bytes: 400 * 1024, total: 1200 * 1024 }), "Downloading the video: 0.4 of 1.2 MB");
+  assert.equal(formatLoadStage({ step: "download", file: "index.html", bytes: 12 * 1024, total: 40 * 1024 }), "Downloading index.html: 12 of 40 KB");
+  assert.equal(formatLoadStage({ step: "download", file: "index.html", startedAt: 1000 }, 2000), "Downloading index.html… (1 s)");
+  assert.equal(formatLoadStage({ step: "check", file: "the video" }), "Checking the video (SHA-256)…");
+  assert.equal(formatLoadStage(null), "");
+  assert.equal(formatByteProgress(0, 0), "0 B");
+  assert.equal(formatByteProgress(50, 50), "50 of 50 B");
+  assert.equal(loadStageFileLabel("/privacy/index.html", "page"), "privacy/index.html");
+  assert.equal(loadStageFileLabel("/privacy", "links_dir"), "the privacy/ folder list");
+  assert.equal(loadStageFileLabel("/", "links_dir"), "the site's folder list");
+  assert.equal(loadStageFileLabel("/", "page"), "index.html");
+  assert.equal(loadStageFileLabel("/a‮.html", "page"), "a.html", "BiDi stripped");
+  assert.equal(formatNotFoundOnNetwork(180000), "Couldn't find this file on the network after 3 min.");
+  assert.equal(formatNotFoundOnNetwork(45000), "Couldn't find this file on the network after 45 s.");
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes("text: Logic.formatLoadStage(root.activeTab ? root.activeTab.loadStage : null, root.fetchClock)"));
+  assert.ok(mainQml.includes('setLoadStage(tabId, navSeq, { step: "resolve", name: "lns://" + parsed.name })'));
+  assert.ok(mainQml.includes('if (dl.stageFile) setLoadStage(tabId, navSeq, { step: step, file: dl.stageFile })'));
+  assert.ok(mainQml.includes("Logic.formatNotFoundOnNetwork(now - w.startedAt)"));
+});
+
+test("0.4.13 media card: stages, real byte progress, Cancel stops the attempt", async () => {
+  const L = await import("./qml/logic.mjs");
+  const node = { kind: "media", tag: "video", src_path: "/app.mp4", file_size: 1195446 };
+  const mix = L.formatMediaPlaceholderA11y(node, { status: "loading", stage: "mix", stageStartedAt: 1000 }, 50, 4000);
+  assert.equal(mix.playButtonText, "Trying Mix…");
+  assert.equal(mix.statusDescription, "Trying the private route (Mix) for the video… (3 s)");
+  const find = L.formatMediaPlaceholderA11y(node, { status: "loading", stage: "find", stageStartedAt: 1000 }, 50, 9000);
+  assert.equal(find.playButtonText, "Finding…");
+  assert.equal(find.statusDescription, "Finding the video directly… (8 s)");
+  const dl = L.formatMediaPlaceholderA11y(node, { status: "loading", stage: "download", bytes: 400 * 1024, total: 1200 * 1024 }, 50, 0);
+  assert.equal(dl.playButtonText, "Downloading 33%");
+  assert.equal(dl.statusDescription, "Downloading the video: 0.4 of 1.2 MB");
+  assert.ok(Math.abs(dl.progress - 1 / 3) < 1e-9);
+  const chk = L.formatMediaPlaceholderA11y(node, { status: "loading", stage: "check" }, 50, 0);
+  assert.equal(chk.playButtonText, "Checking…");
+  assert.equal(chk.statusDescription, "Checking the video (SHA-256)…");
+  assert.equal(chk.progress, -1);
+  assert.equal(mediaProgressFraction({ bytes: 5, total: 0 }), -1);
+  assert.equal(mediaProgressFraction({ bytes: 50, total: 10 }), 1);
+  assert.equal(anyMediaStateLoading({ "/a": { status: "opened" } }), false);
+  assert.equal(anyMediaStateLoading({ "/a": { status: "loading" } }), true);
+  const reg = { byId: Object.create(null) };
+  reg.byId.m1 = { mediaId: "m1", sessionId: "s1" };
+  assert.equal(findActiveMediaFetchBySession(reg, "s1").mediaId, "m1");
+  assert.equal(findActiveMediaFetchBySession(reg, "s2"), null);
+
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(mainQml.includes('if (progSid && payload.bytes !== undefined && root.noteMediaProgress(progSid, Number(payload.bytes || 0), Number(payload.total || 0))) return'));
+  assert.ok(mainQml.includes("mediaAttempts[srcPath] = Number(mediaAttempts[srcPath] || 0) + 1"));
+  const block = fs.readFileSync(path.join(__dirname, "qml/MediaBlock.qml"), "utf8");
+  assert.ok(block.includes("Accessible.role: Accessible.ProgressBar"));
+  assert.ok(!/NumberAnimation|Behavior on|SequentialAnimation/.test(block), "no animation in the media card");
+});
+
+test("0.4.13 prewarm: only while fetching directly, pages + stylesheets + media manifests + folder lists", () => {
+  const now = 1000;
+  const down = { downUntil: now + 10, lastOkAt: 0 };
+  assert.equal(shouldPrewarm(down, now, false, "basecamp"), true);
+  assert.equal(shouldPrewarm(down, now, true, "basecamp"), false, "never with Only fetch privately");
+  assert.equal(shouldPrewarm({ downUntil: 0 }, now, false, "basecamp"), false, "never while Mix may work");
+  assert.equal(shouldPrewarm(down, now, false, "http"), false);
+  const sha = "a".repeat(64);
+  const sel = selectPrewarmEntries({ entries: [
+    { name: "index.html", kind: "file", cid: "z1", sha256: sha },
+    { name: "style.css", kind: "file", cid: "z2", sha256: sha },
+    { name: "clip.mp4", kind: "file", cid: "z3", sha256: sha },
+    { name: "privacy", kind: "dir", cid: "z4", sha256: sha },
+    { name: "nosha.html", kind: "file", cid: "z5", sha256: "" },
+  ] });
+  assert.deepEqual(sel.files.map(e => e.cid), ["z1", "z2", "z3"], "pages, stylesheets, media manifests");
+  assert.deepEqual(sel.dirs.map(e => e.cid), ["z4"]);
 });

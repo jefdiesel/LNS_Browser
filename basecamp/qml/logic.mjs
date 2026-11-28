@@ -263,7 +263,10 @@ export function resolveEffectiveStoragePeers(rawText, useDefaultSeed) {
 // privately; if not, the browser fetches directly and labels the page, unless Settings >
 // Only fetch privately (Mix) is on, in which case it shows "Private route unavailable".
 export const MIX_PROBE_TIMEOUT_MS = 8000;
-export const MIX_DOWN_REMEMBER_MS = 120000;
+// 0.4.13: once Mix is found down it stays "down" for the session (pages don't each pay the 8 s
+// probe); a background probe re-checks it every MIX_REPROBE_MS without touching any real file.
+export const MIX_DOWN_REMEMBER_MS = 12 * 60 * 60 * 1000;
+export const MIX_REPROBE_MS = 5 * 60 * 1000;
 // A direct fetch first asks Storage for the file's manifest asynchronously and waits for it. With
 // Basecamp's stock Storage library a direct lookup takes about 3 minutes (Storage issue #1556:
 // the provider lookup waits for 20 providers and drops the ones it found), far longer than the
@@ -318,7 +321,8 @@ export function formatFetchRouteDetails(tab) {
       direct: true,
       text: FETCHED_DIRECTLY_TEXT,
       detail: "The private route (Mix) was not available, so the browser asked the Storage network directly. "
-        + "To never do this, turn on Settings > " + PRIVATE_ONLY_SETTING_LABEL + ".",
+        + "While it does, it also asks for this site's other pages, stylesheets and media (their small manifests only), "
+        + "so the next click is fast. To never do this, turn on Settings > " + PRIVATE_ONLY_SETTING_LABEL + ".",
     };
   }
   if (route === "private") {
@@ -340,6 +344,233 @@ export function isRouteFailureDetail(detail) {
     if (lower.indexOf(notRoute[i]) !== -1) return false;
   }
   return true;
+}
+
+// ── 0.4.13: manifest answers matched to the request that caused them ──────────────────────
+// storage_module's storageDownloadManifestDone event carries only the CID, so a private (Mix)
+// probe and a direct lookup of the same CID can't be told apart by the event alone. Storage's
+// own Mix failures name Mix ("All Mix lookup proxies failed", "MixProtocol is not ready", ...).
+// The ledger counts the requests Storage still has open per CID and per route.
+
+/** True when a Storage error comes from the Mix route itself (so never from a direct lookup). */
+export function isMixRouteDetail(detail) {
+  return /\bmix(?:protocol)?\b/i.test(String(detail || ""));
+}
+
+export function createManifestLedger() {
+  return { priv: createSafeMap(), direct: createSafeMap(), directEver: createSafeMap() };
+}
+
+export function noteManifestRequest(ledger, cid, isPrivate) {
+  if (!ledger) return;
+  const key = String(cid || "");
+  const m = isPrivate ? ledger.priv : ledger.direct;
+  m[key] = Number(m[key] || 0) + 1;
+  if (!isPrivate) ledger.directEver[key] = true;
+}
+
+/** Takes back a request Storage refused to start. */
+export function dropManifestRequest(ledger, cid, isPrivate) {
+  if (!ledger) return;
+  takeLedger(isPrivate ? ledger.priv : ledger.direct, String(cid || ""));
+}
+
+export function openManifestRequests(ledger, cid, isPrivate) {
+  if (!ledger) return 0;
+  const m = isPrivate ? ledger.priv : ledger.direct;
+  return Number(m[String(cid || "")] || 0);
+}
+
+function takeLedger(map, key) {
+  const n = Number(map[key] || 0);
+  if (n <= 1) delete map[key];
+  else map[key] = n - 1;
+}
+
+/**
+ * Which request a storageDownloadManifestDone event answers.
+ * Returns { target: "private" | "direct" | "none", ok, mixDown, mixUp, settleProbeInconclusive }.
+ * - A failure that names Mix belongs to a private request, never to a direct one.
+ * - A success while a direct lookup of that CID is open is the direct answer; a waiting private
+ *   probe is then inconclusive (the file is local now, but Mix did not prove anything).
+ * - A success counts as "Mix answered" only if this CID was never asked for directly.
+ */
+export function attributeManifestEvent(ledger, cid, ok, detail) {
+  const key = String(cid || "");
+  const out = { target: "none", ok: Boolean(ok), mixDown: false, mixUp: false, settleProbeInconclusive: false };
+  if (!ledger) return out;
+  const p = Number(ledger.priv[key] || 0);
+  const d = Number(ledger.direct[key] || 0);
+  if (!ok) {
+    if (isMixRouteDetail(detail)) {
+      out.mixDown = true;
+      if (p > 0) { takeLedger(ledger.priv, key); out.target = "private"; }
+      return out;
+    }
+    if (d > 0) { takeLedger(ledger.direct, key); out.target = "direct"; return out; }
+    if (p > 0) { takeLedger(ledger.priv, key); out.target = "private"; }
+    return out;
+  }
+  if (d > 0) {
+    takeLedger(ledger.direct, key);
+    out.target = "direct";
+    out.settleProbeInconclusive = p > 0;
+    return out;
+  }
+  if (p > 0) {
+    takeLedger(ledger.priv, key);
+    out.target = "private";
+    if (ledger.directEver[key]) out.settleProbeInconclusive = true;
+    else out.mixUp = true;
+  }
+  return out;
+}
+
+/** Outcome of the background Mix check (a made-up CID, so no real file is ever asked for). */
+export function backgroundProbeVerdict(ok, detail) {
+  if (ok) return "up";
+  return isMixRouteDetail(detail) ? "down" : "up";
+}
+
+// Base58 (Bitcoin alphabet) without BigInt: QML's JavaScript has no BigInt.
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+export function base58Decode(str) {
+  const s = String(str || "");
+  if (!s) return null;
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    const v = B58.indexOf(s[i]);
+    if (v < 0) return null;
+    let carry = v;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+  }
+  for (let k = 0; k < s.length && s[k] === "1"; k++) bytes.push(0);
+  return bytes.reverse();
+}
+
+export function base58Encode(bytes) {
+  const src = toArray(bytes);
+  const digits = [];
+  for (let i = 0; i < src.length; i++) {
+    let carry = Number(src[i]) & 0xff;
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] * 256;
+      digits[j] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) { digits.push(carry % 58); carry = Math.floor(carry / 58); }
+  }
+  let out = "";
+  for (let k = 0; k < src.length && Number(src[k]) === 0; k++) out += "1";
+  for (let q = digits.length - 1; q >= 0; q--) out += B58[digits[q]];
+  return out;
+}
+
+// A real (public) lns://web manifest CID, used only for its CID header (version, codec, hash type).
+export const PROBE_CID_TEMPLATE = "zDvZRwzkwy8U9G8BuXwVDnG1vaJ364vacKKWR1BScb6EYBs1gc3K";
+
+/** A made-up manifest CID: the template's header with a random 32-byte digest. */
+export function makeProbeCid(randomBytes, template) {
+  const t = String(template || PROBE_CID_TEMPLATE);
+  if (t[0] !== "z") return "";
+  const raw = base58Decode(t.slice(1));
+  const rnd = toArray(randomBytes);
+  if (!raw || raw.length < 34 || rnd.length < 32) return "";
+  const out = raw.slice(0, raw.length - 32);
+  for (let i = 0; i < 32; i++) out.push(Number(rnd[i]) & 0xff);
+  return "z" + base58Encode(out);
+}
+
+// ── 0.4.13: live loading stages (page loads and the media card) ───────────────────────────
+// Steps: "resolve" (name lookup), "mix" (private route probe), "find" (direct manifest lookup),
+// "download" (bytes arriving), "check" (SHA-256), "open" (handing the file to the player).
+
+export function formatElapsed(startedAt, nowMs) {
+  const s = Math.max(0, Math.floor((Number(nowMs || 0) - Number(startedAt || 0)) / 1000));
+  if (!Number(startedAt)) return "";
+  if (s < 60) return s + " s";
+  return Math.floor(s / 60) + " min " + (s % 60) + " s";
+}
+
+export function formatByteProgress(bytes, total) {
+  const b = Math.max(0, Number(bytes || 0));
+  const t = Math.max(0, Number(total || 0));
+  if (t > 0) {
+    if (t >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " of " + (t / (1024 * 1024)).toFixed(1) + " MB";
+    if (t < 1024) return Math.round(b) + " of " + Math.round(t) + " B";
+    return Math.round(b / 1024) + " of " + Math.max(1, Math.round(t / 1024)) + " KB";
+  }
+  return formatMediaSize(b);
+}
+
+/** Short file label for status lines: "privacy/index.html", "the privacy/ folder list". */
+export function loadStageFileLabel(path, purpose) {
+  let p = sanitizeDisplayText(String(path || "/"), 120).replace(/^\/+/, "");
+  if (purpose === "links_dir" || purpose === "asset_dir") {
+    p = p.replace(/\/+$/, "");
+    return p ? ("the " + p + "/ folder list") : "the site's folder list";
+  }
+  return p || "index.html";
+}
+
+/** One status line for a loading stage, e.g. "Finding privacy/index.html directly… 12 s". */
+export function formatLoadStage(stage, nowMs) {
+  if (!stage || !stage.step) return "";
+  const file = String(stage.file || "the page");
+  const el = formatElapsed(stage.startedAt, nowMs);
+  const tail = el ? (" (" + el + ")") : "";
+  switch (String(stage.step)) {
+    case "resolve": return "Looking up " + String(stage.name || "the name") + " on the chain…" + tail;
+    case "mix": return "Trying the private route (Mix) for " + file + "…" + tail;
+    case "find": return "Finding " + file + " directly…" + tail;
+    case "download":
+      if (Number(stage.bytes || 0) > 0 || Number(stage.total || 0) > 0) return "Downloading " + file + ": " + formatByteProgress(stage.bytes, stage.total);
+      return "Downloading " + file + "…" + tail;
+    case "check": return "Checking " + file + " (SHA-256)…";
+    case "open": return "Opening " + file + " in your player…";
+    case "cache": return "Opening " + file + " from this computer's cache…";
+    default: return "";
+  }
+}
+
+/** A plain failure line for a file Storage could not find. */
+export function formatNotFoundOnNetwork(waitedMs) {
+  const s = Math.max(0, Math.round(Number(waitedMs || 0) / 1000));
+  const when = s >= 120 ? (Math.round(s / 60) + " min") : (s + " s");
+  return "Couldn't find this file on the network after " + when + ".";
+}
+
+/** Whether to warm up a folder's files while pages are fetched directly (never when private). */
+export function shouldPrewarm(mixState, nowMs, privateOnly, backend) {
+  if (backend !== "basecamp" || privateOnly) return false;
+  return decideFetchRoute(mixState, nowMs, privateOnly, backend) === "direct";
+}
+
+export const PREWARM_MAX_FILES = 48;
+export const PREWARM_MAX_DIRS = 12;
+export const PREWARM_CONCURRENCY = 8;
+
+/**
+ * Entries of a verified folder list worth warming: pages, stylesheets, media and captions (only
+ * their manifests, a few hundred bytes each; Play then starts downloading at once) and subfolder lists.
+ */
+export function selectPrewarmEntries(list) {
+  const entries = toArray(list && list.entries);
+  const files = [];
+  const dirs = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || !e.cid || !isValidSha256(e.sha256)) continue;
+    if (e.kind === "dir") { dirs.push(e); continue; }
+    if (/\.(html?|css|mp4|m4v|mov|webm|mp3|m4a|ogg|oga|wav|flac|vtt)$/i.test(String(e.name || ""))) files.push(e);
+  }
+  return { files: files, dirs: dirs };
 }
 
 export function privateOnlyFromConfig(cfg) {
@@ -8114,7 +8345,7 @@ export function selectDefaultCaptionTrack(nodeOrTracks) {
  * opening (handing the checked copy to the system player), opened, error. Play opens the
  * verified file in the computer's own player; the browser has no player of its own.
  */
-export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb) {
+export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb, nowMs) {
   const isAudio = Boolean(node && String(node.tag || "").toLowerCase() === "audio");
   const kindWord = isAudio ? "audio" : "video";
   const label = mediaDisplayLabel(node);
@@ -8139,6 +8370,15 @@ export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb) {
     statusDescription = refusal || "Not shown: only files from this site can be played.";
   } else if (overCap) {
     statusDescription = cap.message;
+  } else if (status === "loading" && mediaState && mediaState.stage) {
+    // 0.4.13: say which step is running, for how long, and real byte progress.
+    statusDescription = formatLoadStage({
+      step: mediaState.stage,
+      file: "the " + kindWord,
+      startedAt: mediaState.stageStartedAt,
+      bytes: mediaState.bytes,
+      total: mediaState.total
+    }, nowMs === undefined ? Date.now() : nowMs);
   } else if (status === "loading") {
     statusDescription = "Downloading the whole file and checking its SHA-256 hash…";
   } else if (status === "opening") {
@@ -8152,7 +8392,14 @@ export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb) {
   }
 
   let playButtonText = "▶ Play " + kindWord;
-  if (status === "loading") playButtonText = "Checking…";
+  const stage = (status === "loading" && mediaState && mediaState.stage) ? String(mediaState.stage) : "";
+  const progress = mediaProgressFraction(mediaState);
+  if (status === "loading") {
+    if (stage === "mix") playButtonText = "Trying Mix…";
+    else if (stage === "find") playButtonText = "Finding…";
+    else if (stage === "download") playButtonText = progress >= 0 ? ("Downloading " + Math.floor(progress * 100) + "%") : "Downloading…";
+    else playButtonText = "Checking…";
+  }
   else if (status === "opening") playButtonText = "Opening…";
   else if (status === "opened") playButtonText = "▶ Play again";
   else if (status === "error") playButtonText = "Try again";
@@ -8168,10 +8415,20 @@ export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb) {
     playButtonName: playButtonName,
     playButtonText: playButtonText,
     status: status,
+    stage: stage,
+    progress: stage === "download" ? progress : -1,
     blocked: blocked,
     overCap: overCap,
     canPlay: canPlay
   };
+}
+
+/** Download progress 0..1 from a media state's bytes/total, or -1 when the total is unknown. */
+export function mediaProgressFraction(mediaState) {
+  const t = Number((mediaState && mediaState.total) || 0);
+  if (!(t > 0)) return -1;
+  const b = Math.max(0, Number((mediaState && mediaState.bytes) || 0));
+  return Math.min(1, b / t);
 }
 
 /** Parses a WebVTT timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`) into milliseconds, or -1 if invalid. */
@@ -8365,6 +8622,28 @@ export function takeMatchingActiveMediaFetch(registry, sessionId) {
   return null;
 }
 
+/** The in-flight media fetch for a Storage session id (without removing it). */
+export function findActiveMediaFetchBySession(registry, sessionId) {
+  if (!registry || !registry.byId || !sessionId) return null;
+  const sid = String(sessionId);
+  const all = listActiveMediaFetches(registry);
+  for (let i = 0; i < all.length; i++) {
+    if (String(all[i].sessionId || "") === sid) return all[i];
+  }
+  return null;
+}
+
+/** True when any media card is in its loading state (drives the once-a-second status clock). */
+export function anyMediaStateLoading(map) {
+  if (!map || typeof map !== "object") return false;
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length; i++) {
+    const v = map[keys[i]];
+    if (v && v.status === "loading") return true;
+  }
+  return false;
+}
+
 export function removeActiveMediaFetch(registry, mediaId) {
   if (!registry || !registry.byId || !mediaId) return null;
   const k = String(mediaId);
@@ -8394,7 +8673,8 @@ export function sweepExpiredMediaFetches(registry, nowMs, timeoutMs) {
   const expired = [];
   for (let i = 0; i < all.length; i++) {
     const e = all[i];
-    if (e && nowMs - (e.startedAt || 0) >= limit) {
+    // A download that is still receiving bytes is not stuck: time it from its last progress.
+    if (e && nowMs - Math.max(Number(e.startedAt || 0), Number(e.lastProgressAt || 0)) >= limit) {
       delete registry.byId[String(e.mediaId)];
       expired.push(e);
     }

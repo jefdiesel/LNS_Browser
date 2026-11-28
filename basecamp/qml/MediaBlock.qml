@@ -32,7 +32,8 @@ Rectangle {
     readonly property var mediaState: (pageController && pageController.mediaStateMap && srcPath && Object.prototype.hasOwnProperty.call(pageController.mediaStateMap, srcPath))
         ? pageController.mediaStateMap[srcPath]
         : null
-    readonly property var meta: Logic.formatMediaPlaceholderA11y(node, mediaState, maxMediaMb)
+    readonly property double nowMs: (pageController && pageController.fetchClock > 0) ? pageController.fetchClock : Date.now()
+    readonly property var meta: Logic.formatMediaPlaceholderA11y(node, mediaState, maxMediaMb, nowMs)
     readonly property bool busy: meta.status === "loading" || meta.status === "opening"
     readonly property bool alertState: meta.blocked || meta.overCap || meta.status === "error"
 
@@ -207,6 +208,30 @@ Rectangle {
                     font.pixelSize: Math.max(11, Math.round(13 * mediaCard.textZoom))
                     Accessible.role: mediaCard.alertState ? Accessible.AlertMessage : Accessible.StaticText
                     Accessible.name: text
+                }
+
+                // 0.4.13: real download progress (bytes from Storage). No animation: it just moves
+                // as bytes arrive. Ink on the card line color, so it keeps 3:1 against the card.
+                Rectangle {
+                    id: progressTrack
+                    visible: mediaCard.meta.progress >= 0
+                    width: parent.width
+                    height: visible ? Math.round(6 * mediaCard.zoom) : 0
+                    radius: height / 2
+                    color: mediaCard.cardLine
+                    Accessible.role: Accessible.ProgressBar
+                    Accessible.name: "Download progress for " + mediaCard.meta.label
+                    Accessible.description: mediaCard.meta.statusDescription
+                    property real value: Math.max(0, mediaCard.meta.progress) * 100
+                    property real minimumValue: 0
+                    property real maximumValue: 100
+                    Rectangle {
+                        width: Math.round(parent.width * Math.max(0, Math.min(1, mediaCard.meta.progress)))
+                        height: parent.height
+                        radius: parent.radius
+                        color: mediaCard.cardInk
+                        Accessible.ignored: true
+                    }
                 }
 
                 RowLayout {
