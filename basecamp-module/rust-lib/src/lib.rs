@@ -254,6 +254,12 @@ struct LnsBrowser {
     use_default_seed_peer: bool,
     /// Page text size in percent (80-200, default 100), from Settings > Page text size.
     page_text_percent: u32,
+    /// Settings > Reduce motion: pages get `prefers-reduced-motion: reduce` and the browser's own
+    /// animations stop (Basecamp's Qt cannot read the system setting). Off by default.
+    reduce_motion: bool,
+    /// Settings > More contrast: pages get `prefers-contrast: more` even when the system setting
+    /// cannot be read (Basecamp's Qt 6.9). Off by default.
+    more_contrast: bool,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
@@ -322,6 +328,8 @@ impl Default for LnsBrowser {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path,
             folder_cache: HashMap::new(),
             disk_cache,
@@ -1039,6 +1047,12 @@ impl LnsBrowser {
         if let Some(p) = val["page_text_percent"].as_u64() {
             self.page_text_percent = clamp_page_text_percent(p);
         }
+        if let Some(b) = val["reduce_motion"].as_bool() {
+            self.reduce_motion = b;
+        }
+        if let Some(b) = val["more_contrast"].as_bool() {
+            self.more_contrast = b;
+        }
     }
 
     fn save_config_to_disk(&self) -> Result<(), String> {
@@ -1050,6 +1064,8 @@ impl LnsBrowser {
             "storage_peers": self.storage_peers,
             "use_default_seed_peer": self.use_default_seed_peer,
             "page_text_percent": self.page_text_percent,
+            "reduce_motion": self.reduce_motion,
+            "more_contrast": self.more_contrast,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
         let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
@@ -3023,6 +3039,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "using_default_storage_peers": using_default,
             "use_default_seed_peer": self.use_default_seed_peer,
             "page_text_percent": self.page_text_percent,
+            "reduce_motion": self.reduce_motion,
+            "more_contrast": self.more_contrast,
             "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
         }))
@@ -3075,6 +3093,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         if let Some(p) = parsed["page_text_percent"].as_u64() {
             self.page_text_percent = clamp_page_text_percent(p);
+        }
+        if let Some(b) = parsed["reduce_motion"].as_bool() {
+            self.reduce_motion = b;
+        }
+        if let Some(b) = parsed["more_contrast"].as_bool() {
+            self.more_contrast = b;
         }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
@@ -4077,6 +4101,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4152,6 +4178,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4227,6 +4255,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(plugin_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4379,6 +4409,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4493,6 +4525,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4543,6 +4577,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4593,6 +4629,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4694,6 +4732,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4775,6 +4815,8 @@ mod tests {
                     storage_peers: Vec::new(),
             use_default_seed_peer: true,
                     page_text_percent: 100,
+                    reduce_motion: false,
+                    more_contrast: false,
                     config_path: Some(base2.join("config.json")),
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
@@ -4841,6 +4883,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -4947,6 +4991,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5050,6 +5096,8 @@ mod tests {
             storage_peers: Vec::new(),
             use_default_seed_peer: true,
             page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5264,6 +5312,31 @@ mod tests {
         // A setting change that does not mention it keeps it
         let _ = m.config_set(json!({ "use_default_seed_peer": false }).to_string());
         assert_eq!(m.page_text_percent, 150);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn a11y_reduce_motion_and_more_contrast_settings_persist() {
+        let (mut m, base) = round3_test_browser("rmc");
+        let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg0["value"]["reduce_motion"], false, "off by default");
+        assert_eq!(cfg0["value"]["more_contrast"], false, "off by default");
+        let v: Value = serde_json::from_str(&m.config_set(json!({ "reduce_motion": true }).to_string())).unwrap();
+        assert_eq!(v["value"]["reduce_motion"], true);
+        assert_eq!(v["value"]["more_contrast"], false, "other settings untouched");
+        let v: Value = serde_json::from_str(&m.config_set(json!({ "more_contrast": true }).to_string())).unwrap();
+        assert_eq!(v["value"]["more_contrast"], true);
+        assert_eq!(v["value"]["reduce_motion"], true);
+        // Not a bool: ignored
+        let v: Value = serde_json::from_str(&m.config_set(json!({ "reduce_motion": "yes" }).to_string())).unwrap();
+        assert_eq!(v["value"]["reduce_motion"], true);
+        let (mut fresh, other_base) = round3_test_browser("rmcb");
+        fresh.config_path = m.config_path.clone();
+        fresh.load_config_from_disk();
+        assert!(fresh.reduce_motion && fresh.more_contrast, "saved in the config file");
+        let _ = m.config_set(json!({ "page_text_percent": 120 }).to_string());
+        assert!(m.reduce_motion && m.more_contrast, "a change that does not mention them keeps them");
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&other_base);
     }

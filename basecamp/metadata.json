@@ -1,7 +1,7 @@
 {
   "name": "lns_browser",
   "display_name": "LNS Browser",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "type": "ui_qml",
   "category": "web",
   "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser only makes LNS lookups through your LEZ RPC and Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer unless turned off or replaced in Settings.",

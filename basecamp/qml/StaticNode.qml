@@ -1744,6 +1744,13 @@ Item {
         readonly property var headerMeta: nodeItem.kind === "table"
             ? Logic.computeTableCellHeaders(nodeItem.node)
             : ({ colHeaders: [], rows: [] })
+        // Column widths from the cells' content (longest word / longest line), shared by every row
+        readonly property var colWidths: nodeItem.kind === "table"
+            ? Logic.computeTableColumnWidths(nodeItem.node, tableCol.width, {
+                charPx: Math.max(9, Number(nodeItem.st.font_size || 16) * nodeItem.textZoom) * 0.55,
+                zoom: nodeItem.zoom
+            })
+            : []
         Accessible.role: Accessible.Table
         Accessible.name: nodeItem.a11yInfo.name
 
@@ -1794,13 +1801,15 @@ Item {
                                 }
                                 return { isHeader: false, isRowHeader: false, headerText: "" }
                             }
-                            width: tableRow.cellW
+                            readonly property real colW: (index < tableCol.colWidths.length && tableCol.colWidths[index] > 0)
+                                ? tableCol.colWidths[index] : tableRow.cellW
+                            width: colW
                             source: "StaticNode.qml"
                             onLoaded: {
                                 item.pageController = nodeItem.pageController
                                 item.parentMeasureIntrinsic = false
                                 item.inFlexRow = false
-                                item.availableWidth = Qt.binding(function() { return tableRow.cellW })
+                                item.availableWidth = Qt.binding(function() { return colW })
                                 item.parentHref = Qt.binding(function() { return nodeItem.effectiveChildHref })
                                 item.tableHeaderText = Qt.binding(function() { return cellMeta.headerText })
                                 item.isRowHeaderCell = Qt.binding(function() { return cellMeta.isRowHeader })

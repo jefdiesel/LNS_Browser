@@ -148,13 +148,16 @@ Item {
     readonly property color good: Theme.palette.success
     readonly property string colorSchemeName: Theme.isDark ? "dark" : "light"
     // `@media` preferences sent with the colour scheme. prefers-contrast: more follows the
-    // system "Increase contrast" setting (Qt 6.10+ style hints) or Basecamp's high-contrast
-    // theme. Qt exposes no reduced-motion or forced-colors setting, so those stay
-    // "no-preference" / "none" (the browser never forces colours).
-    readonly property bool prefersMoreContrast: Logic.contrastMoreFrom(
+    // system "Increase contrast" setting (Qt 6.10+ style hints), Basecamp's high-contrast
+    // theme, or Settings > More contrast. Basecamp's Qt (6.9) exposes no reduced-motion setting,
+    // so prefers-reduced-motion follows Settings > Reduce motion (off = "no-preference"), which
+    // also stops the browser's own animations. forced-colors stays "none" (never forced).
+    property bool reduceMotion: false
+    property bool moreContrastSetting: false
+    readonly property bool prefersMoreContrast: moreContrastSetting || Logic.contrastMoreFrom(
         (Qt.styleHints && Qt.styleHints.accessibility) ? Qt.styleHints.accessibility.contrastPreference : 0,
         Theme.currentTheme !== undefined ? Theme.currentTheme : "")
-    readonly property string mediaSchemeParam: Logic.mediaPrefsParam(colorSchemeName, { contrastMore: prefersMoreContrast })
+    readonly property string mediaSchemeParam: Logic.mediaPrefsParam(colorSchemeName, { contrastMore: prefersMoreContrast, reducedMotion: reduceMotion })
     // A theme or contrast change re-renders the page so its @media rules re-evaluate
     onMediaSchemeParamChanged: if (activeTab && activeTab.rawHtml) rerenderTabStatic(activeTab.id, activeTab.navSeq, currentViewportWidth())
     // Page text size (Settings), saved in the browser's config; times Basecamp's own text size
@@ -1742,6 +1745,9 @@ Item {
             useDefaultSeedPeer = Logic.seedPeerSettingFromConfig(cfg, true)
             if (cfg && typeof cfg.downloads_dir === "string") downloadsDir = cfg.downloads_dir
             if (cfg && cfg.page_text_percent !== undefined) pageTextPercent = Logic.clampPageTextPercent(cfg.page_text_percent)
+            var a11yPrefs = Logic.a11yPrefsFromConfig(cfg)
+            reduceMotion = a11yPrefs.reduceMotion
+            moreContrastSetting = a11yPrefs.moreContrast
             storageConfigLoaded = true
             probeStorageBackends()
         }, function() {
@@ -4237,6 +4243,28 @@ Item {
         }, 5000)
     }
 
+    // Reduce motion / More contrast: saved at once; the page re-renders through mediaSchemeParam
+    function setReduceMotion(on) {
+        reduceMotion = !!on
+        notice = reduceMotion ? "Reduce motion turned on." : "Reduce motion turned off."
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ reduce_motion: reduceMotion })], function(v) {
+            if (v && typeof v.reduce_motion === "boolean") reduceMotion = v.reduce_motion
+        }, function(err) {
+            problem = "Could not save the reduce motion setting: " + err
+        }, 5000)
+    }
+    function setMoreContrast(on) {
+        moreContrastSetting = !!on
+        notice = moreContrastSetting ? "More contrast turned on." : "More contrast turned off."
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ more_contrast: moreContrastSetting })], function(v) {
+            if (v && typeof v.more_contrast === "boolean") moreContrastSetting = v.more_contrast
+        }, function(err) {
+            problem = "Could not save the more contrast setting: " + err
+        }, 5000)
+    }
+
     // Page text size: saved at once (like the seed peer toggle), page re-lays out at once
     function setPageTextPercent(p) {
         var next = Logic.clampPageTextPercent(p)
@@ -4810,7 +4838,7 @@ Item {
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
-                                Behavior on implicitWidth { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
+                                Behavior on implicitWidth { enabled: !root.reduceMotion; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                                 color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.raised)
                                 border.width: activeFocus ? 2 : 1
                                 border.color: activeFocus ? root.focusRing : (root.verifiedDrawerOpen ? root.brass : "transparent")
@@ -5043,7 +5071,7 @@ Item {
                         ? parent.width * Math.max(0.1, Math.min(1.0, (root.activeTab.loadProgress || 20) / 100.0))
                         : 0
                     color: root.brass
-                    Behavior on width { NumberAnimation { duration: 120 } }
+                    Behavior on width { enabled: !root.reduceMotion; NumberAnimation { duration: 120 } }
                     Accessible.ignored: true
                 }
             }
@@ -5656,6 +5684,69 @@ Item {
                             text: "Makes page text larger or smaller without zooming the whole page (zoom is ⌘+ / ⌘−). " + (Theme.typography && Theme.typography.scale && Number(Theme.typography.scale) !== 1 ? ("Basecamp's text size (" + Math.round(Number(Theme.typography.scale) * 100) + "%) is applied as well.") : "")
                             Accessible.role: Accessible.StaticText
                             Accessible.name: text
+                        }
+                        // Reduce motion / More contrast (Basecamp's Qt cannot read the system settings)
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: root.px(8)
+                            Rectangle {
+                                id: reduceMotionToggle
+                                width: root.px(16); height: root.px(16); radius: root.px(3)
+                                color: root.reduceMotion ? root.brass : root.slate
+                                border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setReduceMotion(!root.reduceMotion); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setReduceMotion(!root.reduceMotion); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setReduceMotion(!root.reduceMotion); event.accepted = true }
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.checkable: true
+                                Accessible.checked: root.reduceMotion
+                                Accessible.name: "Reduce motion"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setReduceMotion(!root.reduceMotion)
+                                Accessible.onToggleAction: root.setReduceMotion(!root.reduceMotion)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.reduceMotion ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setReduceMotion(!root.reduceMotion) }
+                            }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: root.px(11)
+                                textFormat: Text.PlainText
+                                text: "Reduce motion: pages get prefers-reduced-motion: reduce, and the browser's own animations stop"
+                                Accessible.ignored: true
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setReduceMotion(!root.reduceMotion) }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: root.px(8)
+                            Rectangle {
+                                id: moreContrastToggle
+                                width: root.px(16); height: root.px(16); radius: root.px(3)
+                                color: root.moreContrastSetting ? root.brass : root.slate
+                                border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setMoreContrast(!root.moreContrastSetting); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setMoreContrast(!root.moreContrastSetting); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setMoreContrast(!root.moreContrastSetting); event.accepted = true }
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.checkable: true
+                                Accessible.checked: root.moreContrastSetting
+                                Accessible.name: "More contrast"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setMoreContrast(!root.moreContrastSetting)
+                                Accessible.onToggleAction: root.setMoreContrast(!root.moreContrastSetting)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.moreContrastSetting ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMoreContrast(!root.moreContrastSetting) }
+                            }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: root.px(11)
+                                textFormat: Text.PlainText
+                                text: "More contrast: pages get prefers-contrast: more"
+                                Accessible.ignored: true
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMoreContrast(!root.moreContrastSetting) }
+                            }
                         }
 
                         Text {

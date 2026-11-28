@@ -5866,6 +5866,81 @@ export function computeTableCellHeaders(tableNode) {
   return { colHeaders: colHeaders, rows: rows };
 }
 
+/**
+ * Column widths for a `table` render node, from its content, like CSS's automatic table layout:
+ * each column's narrowest width is its longest word, its widest is its longest cell on one line.
+ * If every cell fits on one line the spare width is shared by those widths; if not, each column
+ * gets its narrowest width plus a share of the rest in proportion to how much more it wants.
+ * opts: { charPx: average character width in px (default 8.8), zoom: box zoom (default 1) }.
+ * Returns one integer width per column summing to totalWidth (or [] for no cells).
+ */
+export function computeTableColumnWidths(tableNode, totalWidth, opts) {
+  const W = Math.max(0, Math.floor(Number(totalWidth) || 0));
+  if (!tableNode || typeof tableNode !== "object" || W <= 0) return [];
+  const o = opts || {};
+  const charPx = Number(o.charPx) > 0 ? Number(o.charPx) : 8.8;
+  const zoom = Number(o.zoom) > 0 ? Number(o.zoom) : 1;
+  const rows = toArray(tableNode.children);
+  let ncols = 0;
+  for (let r = 0; r < rows.length; r++) ncols = Math.max(ncols, toArray(rows[r] && rows[r].children).length);
+  if (ncols === 0) return [];
+  ncols = Math.min(ncols, 64);
+  const colMin = new Array(ncols).fill(0);
+  const colMax = new Array(ncols).fill(0);
+  for (let r = 0; r < rows.length && r < 2000; r++) {
+    const cells = toArray(rows[r] && rows[r].children);
+    for (let c = 0; c < cells.length && c < ncols; c++) {
+      const cell = cells[c];
+      if (!cell || typeof cell !== "object") continue;
+      const st = cell.style || {};
+      const pad = (Math.max(0, Number(st.padding_left) || 0) + Math.max(0, Number(st.padding_right) || 0)) * zoom;
+      const bold = String(cell.tag || "").toLowerCase() === "th" ? 1.08 : 1;
+      const text = extractNodePlainText(cell, 2000);
+      let longest = 0;
+      const words = text.split(/\s+/);
+      for (let i = 0; i < words.length; i++) longest = Math.max(longest, words[i].length);
+      let imgW = 0;
+      const stack = [cell];
+      let seen = 0;
+      while (stack.length > 0 && seen < 200) {
+        const n = stack.pop();
+        seen += 1;
+        if (!n || typeof n !== "object") continue;
+        if ((n.kind === "image" || n.kind === "svg") && Number(n.natural_width) > 0) {
+          imgW = Math.max(imgW, Math.min(Number(n.natural_width), 640) * zoom);
+        }
+        const kids = toArray(n.children);
+        for (let k = 0; k < kids.length; k++) stack.push(kids[k]);
+      }
+      const minW = Math.max(longest * charPx * bold, imgW) + pad;
+      const maxW = Math.max(text.length * charPx * bold, imgW) + pad;
+      colMin[c] = Math.max(colMin[c], minW);
+      colMax[c] = Math.max(colMax[c], maxW, minW);
+    }
+  }
+  // A very long word (a URL) must not squeeze every other column to nothing
+  const floor = Math.min(3 * charPx, W / ncols);
+  for (let c = 0; c < ncols; c++) {
+    colMin[c] = Math.min(Math.max(colMin[c], floor), W * 0.6);
+    colMax[c] = Math.max(colMax[c], colMin[c]);
+  }
+  const sumMin = colMin.reduce((a, b) => a + b, 0);
+  const sumMax = colMax.reduce((a, b) => a + b, 0);
+  let widths;
+  if (sumMax <= W) {
+    widths = colMax.map((m) => m + (W - sumMax) * (m / sumMax));
+  } else if (sumMin >= W) {
+    widths = colMin.map((m) => (m / sumMin) * W);
+  } else {
+    const want = sumMax - sumMin;
+    widths = colMin.map((m, c) => m + (W - sumMin) * ((colMax[c] - m) / want));
+  }
+  const out = widths.map((w) => Math.max(1, Math.floor(w)));
+  const used = out.reduce((a, b) => a + b, 0);
+  out[ncols - 1] = Math.max(1, out[ncols - 1] + (W - used));
+  return out;
+}
+
 function firstRunAriaLabel(runs) {
   const arr = toArray(runs);
   for (let i = 0; i < arr.length; i++) {
@@ -5878,10 +5953,31 @@ function firstRunAriaLabel(runs) {
 }
 
 /**
+ * The language of a render-tree node, when the core marked it as different from the page's
+ * (`lang` on the node, a BCP 47 tag). "" when it is in the page's language or the tag is unsafe.
+ */
+export function nodeLangTag(node) {
+  const l = node && typeof node === "object" && node.lang ? String(node.lang).trim() : "";
+  return /^[A-Za-z0-9_-]{1,35}$/.test(l) ? l : "";
+}
+
+/**
  * Computes semantic accessibility metadata (`roleKey`, `name`, `description`, `ignored`,
- * `headingLevel`, `isLink`, `isButton`) for a `StaticNode` render-tree node.
+ * `headingLevel`, `isLink`, `isButton`, `lang`) for a `StaticNode` render-tree node. Qt 6.9 has no
+ * per-item language for the accessibility API, so text in another language than the page also
+ * says so in its description ("Language: fr").
  */
 export function computeNodeAccessibleInfo(node, opts) {
+  const info = computeNodeAccessibleInfoBase(node, opts);
+  const lang = nodeLangTag(node);
+  info.lang = lang;
+  if (lang && !info.ignored && info.roleKey !== "none") {
+    info.description = info.description ? info.description + " · Language: " + lang : "Language: " + lang;
+  }
+  return info;
+}
+
+function computeNodeAccessibleInfoBase(node, opts) {
   const o = opts || {};
   const fallback = {
     roleKey: "none",
@@ -6483,6 +6579,16 @@ export function mediaPrefsParam(scheme, prefs) {
  */
 export function contrastMoreFrom(contrastPreference, themeName) {
   return Number(contrastPreference) === 1 || String(themeName || "") === "high-contrast";
+}
+
+/**
+ * Settings > Reduce motion and Settings > More contrast, from the core's config (both off by
+ * default and when the config cannot be read). Basecamp's Qt 6.9 cannot read the system's
+ * reduced-motion or contrast setting, so the browser has its own.
+ */
+export function a11yPrefsFromConfig(cfg) {
+  const c = cfg && typeof cfg === "object" ? cfg : {};
+  return { reduceMotion: c.reduce_motion === true, moreContrast: c.more_contrast === true };
 }
 
 export const PAGE_TEXT_PERCENT_MIN = 80;

@@ -577,6 +577,9 @@ pub struct RenderNode {
     pub anchor_id: Option<String>,
     /// An image the core refused (outside URL, bad data:): only its alt text is kept.
     pub blocked: bool,
+    /// The language of this part of the page (BCP 47 tag from the nearest `lang` attribute), only
+    /// where it differs from the page's own `<html lang>` (see `apply_effective_lang`).
+    pub lang: Option<String>,
 }
 
 impl Drop for RenderNode {
@@ -623,6 +626,7 @@ impl RenderNode {
             sr_only: false,
             anchor_id: None,
             blocked: false,
+            lang: None,
         }
     }
 
@@ -691,6 +695,9 @@ impl RenderNode {
         }
         if self.blocked {
             v["blocked"] = Value::Bool(true);
+        }
+        if let Some(ref l) = self.lang {
+            v["lang"] = Value::String(l.clone());
         }
         v
     }
@@ -1018,7 +1025,8 @@ fn render_static_html_inner(
         svg_path_bytes_used: 0,
     };
 
-    let root = build_box_node(parsed.body_idx, None, false, &mut build_ctx);
+    let mut root = build_box_node(parsed.body_idx, None, false, &mut build_ctx);
+    apply_effective_lang(&mut root, parsed.lang.as_deref());
 
     StaticDocument {
         version: 1,
@@ -1125,6 +1133,30 @@ struct ParsedDom {
     css_chunks: Vec<(String, String)>,
     has_svg: bool,
     truncated: bool,
+}
+
+/// The element's own `lang` attribute, cleaned (None when absent, empty or not a plain tag).
+fn element_lang(node: &DomNode) -> Option<String> {
+    extract_attr(&node.raw_attrs, "lang").and_then(|l| sanitize_lang_tag(&decode_entities(&l)))
+}
+
+/// Gives every render node inside an element with its own `lang` that language (inherited down the
+/// tree, captions and summaries included), then drops it wherever it equals the page's `<html lang>`,
+/// so the JSON carries `lang` only on the parts of the page written in another language.
+fn apply_effective_lang(root: &mut RenderNode, doc_lang: Option<&str>) {
+    let same_as_doc = |l: &str| doc_lang.is_some_and(|d| d.eq_ignore_ascii_case(l));
+    let mut stack: Vec<(&mut RenderNode, Option<String>)> = vec![(root, None)];
+    while let Some((node, inherited)) = stack.pop() {
+        let eff = node.lang.take().or(inherited);
+        node.lang = eff.as_deref().filter(|l| !same_as_doc(l)).map(ToOwned::to_owned);
+        let RenderNode { children, summary, .. } = node;
+        for c in children.iter_mut() {
+            stack.push((c, eff.clone()));
+        }
+        if let Some(s) = summary.as_deref_mut() {
+            stack.push((s, eff.clone()));
+        }
+    }
 }
 
 fn sanitize_lang_tag(raw: &str) -> Option<String> {
@@ -4640,6 +4672,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
         rn.kind = "image".to_owned();
         rn.href = inherited_href.map(ToOwned::to_owned);
         rn.aria_label = node.aria_label.clone();
+        rn.lang = element_lang(node);
         rn.alt = Some(alt.to_owned());
         rn.natural_width = node.width_attr;
         rn.natural_height = node.height_attr;
@@ -4700,6 +4733,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     rn.kind = "image".to_owned();
     rn.href = inherited_href.map(ToOwned::to_owned);
     rn.aria_label = node.aria_label.clone();
+    rn.lang = element_lang(node);
     rn.data_uri = data_uri;
     rn.src_cid = src_cid;
     rn.src_path = src_path;
@@ -4744,6 +4778,7 @@ fn resolve_svg_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     rn.kind = "svg".to_owned();
     rn.href = inherited_href.map(ToOwned::to_owned);
     rn.aria_label = node.aria_label.clone().or_else(|| block.alt.clone());
+    rn.lang = element_lang(node);
     rn.alt = block.alt;
     rn.natural_width = block.width;
     rn.natural_height = block.height;
@@ -5303,6 +5338,7 @@ fn build_box_node(
             only.aria_label = node_aria_label;
         }
         only.anchor_id = clean_anchor_id(node.id_attr.as_ref());
+        only.lang = element_lang(node);
         return only;
     }
 
@@ -5311,6 +5347,7 @@ fn build_box_node(
     box_rn.aria_label = node_aria_label;
     box_rn.children = out_children;
     box_rn.anchor_id = clean_anchor_id(node.id_attr.as_ref());
+    box_rn.lang = element_lang(node);
     box_rn
 }
 
@@ -5318,6 +5355,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
     let node = &ctx.nodes[node_idx];
     let style = ctx.styles[node_idx].clone();
     let details_aria_label = node.aria_label.clone();
+    let details_lang = element_lang(node);
     let text_child_style = ResolvedStyle::text_child_of(&style);
     let open = node.open_attr;
     let mut summary_node: Option<RenderNode> = None;
@@ -5378,6 +5416,7 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
     let mut rn = RenderNode::empty_box("details", style);
     rn.kind = "details".to_owned();
     rn.aria_label = details_aria_label;
+    rn.lang = details_lang;
     rn.open = open;
     rn.summary = Some(Box::new(fallback_summary));
     rn.children = body_children;
@@ -5400,6 +5439,7 @@ fn build_table_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     rn.children = rows;
     rn.summary = caption.map(Box::new);
     rn.anchor_id = clean_anchor_id(ctx.nodes[node_idx].id_attr.as_ref());
+    rn.lang = element_lang(&ctx.nodes[node_idx]);
     rn
 }
 
@@ -6443,6 +6483,55 @@ mod tests {
         assert_ne!(color_of(&more, "h3"), "#444444");
         assert_eq!(color_of(&more, "h4"), "#555555");
         assert_ne!(color_of(&more, "h1"), "#222222", "forced colours never set by the browser");
+    }
+
+    #[test]
+    fn element_lang_is_kept_where_it_differs_from_the_page() {
+        let html = r##"<!doctype html>
+        <html lang="en">
+        <body>
+          <p>Hello</p>
+          <p lang="fr">Bonjour</p>
+          <div lang="de" style="border:1px solid #000"><h2>Hallo</h2><p lang="EN">Back in English</p><p>Noch Deutsch</p></div>
+          <table lang="es"><caption>Horario</caption><tr><th>Día</th></tr><tr><td>Lunes</td></tr></table>
+          <details lang="it"><summary>Apri</summary><p>Testo</p></details>
+          <img src="https://outside.test/x.png" alt="Porte rouge" lang="fr">
+          <p lang="bad tag!">Ignored tag</p>
+        </body>
+        </html>"##;
+        let doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(doc.lang.as_deref(), Some("en"));
+        let kids = &doc.root.children;
+        assert_eq!(doc.root.lang, None, "body is in the page language");
+        assert_eq!(kids[0].lang, None, "plain paragraph: page language, no lang emitted");
+        assert_eq!(kids[1].lang.as_deref(), Some("fr"));
+        let div = &kids[2];
+        assert_eq!(div.lang.as_deref(), Some("de"));
+        assert_eq!(div.children[0].tag, "h2");
+        assert_eq!(div.children[0].lang.as_deref(), Some("de"), "inherited from the div");
+        assert_eq!(div.children[1].lang, None, "lang=EN matches the page (case-insensitive)");
+        assert_eq!(div.children[2].lang.as_deref(), Some("de"));
+        let table = &kids[3];
+        assert_eq!(table.kind, "table");
+        assert_eq!(table.lang.as_deref(), Some("es"));
+        assert_eq!(table.summary.as_ref().unwrap().lang.as_deref(), Some("es"), "caption inherits");
+        assert_eq!(table.children[1].children[0].lang.as_deref(), Some("es"), "cells inherit");
+        let details = &kids[4];
+        assert_eq!(details.kind, "details");
+        assert_eq!(details.lang.as_deref(), Some("it"));
+        assert_eq!(details.summary.as_ref().unwrap().lang.as_deref(), Some("it"));
+        let img = kids.iter().find(|n| n.kind == "image").expect("refused image keeps its alt");
+        assert_eq!(img.lang.as_deref(), Some("fr"));
+        let bad = kids.iter().find(|n| n.runs.iter().any(|r| r.text.contains("Ignored tag"))).unwrap();
+        assert_eq!(bad.lang, None, "an unsafe tag is dropped, not passed on");
+        let j = doc.to_json();
+        assert_eq!(j["root"]["children"][1]["lang"], "fr");
+        assert!(j["root"]["children"][0].get("lang").is_none(), "no lang key where it equals the page");
+
+        // A page with no <html lang>: every element lang is kept as written
+        let doc2 = render_static_html(r##"<p lang="ja">こんにちは</p><p>x</p>"##, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(doc2.root.children[0].lang.as_deref(), Some("ja"));
+        assert_eq!(doc2.root.children[1].lang, None);
     }
 
     #[test]

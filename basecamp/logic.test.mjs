@@ -3897,3 +3897,104 @@ test("Storage: a refused start (node busy) does not leave the browser waiting fo
   assert.ok(src.includes('callCore("storage_module", "start", [], onStartReply, onStartError, 15000)'), "both start paths use the reply handler");
   assert.ok(src.includes("retryActiveTabAfterStorageReady()"), "the still-starting tab reloads once storage is ready");
 });
+
+// ── 0.4.9 accessibility: element lang, table column widths, Reduce motion / More contrast ──
+test("a11y 0.4.9: text in another language says so in its accessible description", async () => {
+  const L = await import("./qml/logic.mjs");
+  const fr = L.computeNodeAccessibleInfo({ kind: "text", tag: "p", lang: "fr-CA", runs: [{ text: "Bonjour" }] }, {});
+  assert.equal(fr.roleKey, "paragraph");
+  assert.equal(fr.name, "Bonjour");
+  assert.equal(fr.lang, "fr-CA");
+  assert.equal(fr.description, "Language: fr-CA");
+  const h = L.computeNodeAccessibleInfo({ kind: "text", tag: "h2", lang: "de", runs: [{ text: "Hallo" }] }, {});
+  assert.equal(h.description, "Heading level 2 · Language: de");
+  const link = L.computeNodeAccessibleInfo({ kind: "box", tag: "a", href: "lns://x/", lang: "es", aria_label: "Inicio", children: [] }, {});
+  assert.equal(link.name, "Inicio", "aria-label names the link");
+  assert.ok(link.description.endsWith("Language: es"));
+  // Page language (no lang on the node): unchanged description
+  const en = L.computeNodeAccessibleInfo({ kind: "text", tag: "p", runs: [{ text: "Hello" }] }, {});
+  assert.equal(en.description, "");
+  assert.equal(en.lang, "");
+  // Unsafe tag or an ignored / role-less node: no language text
+  assert.equal(L.nodeLangTag({ lang: "fr\"><img>" }), "");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "box", tag: "div", lang: "fr", children: [] }, {}).description, "");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "image", alt: "", lang: "fr" }, {}).description, "", "decorative image stays silent");
+});
+
+test("a11y 0.4.9: aria-label names links, images, disclosures, tables and regions", async () => {
+  const L = await import("./qml/logic.mjs");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "text", tag: "a", href: "lns://a/", aria_label: "Home", runs: [{ text: "⌂", href: "lns://a/" }] }, {}).name, "Home");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "image", alt: "x", aria_label: "Logo" }, {}).name, "Logo");
+  const det = L.computeNodeAccessibleInfo({ kind: "details", aria_label: "More", summary: { kind: "text", runs: [{ text: "Open" }] } }, {});
+  assert.equal(det.roleKey, "button");
+  assert.equal(det.name, "More");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "table", aria_label: "Prices", children: [] }, {}).name, "Prices");
+  const region = L.computeNodeAccessibleInfo({ kind: "box", tag: "section", aria_label: "Contact", children: [] }, {});
+  assert.equal(region.roleKey, "grouping");
+  assert.equal(region.name, "Contact");
+  assert.equal(L.computeNodeAccessibleInfo({ kind: "box", tag: "nav", aria_label: "Sections", children: [] }, {}).name, "Sections");
+});
+
+function tableOf(rows) {
+  return {
+    kind: "table",
+    children: rows.map((r) => ({ kind: "box", tag: "tr", children: r.map(([tag, text]) => ({ kind: "text", tag, runs: [{ text }] })) })),
+  };
+}
+
+test("a11y 0.4.9: table column widths follow the content, not equal shares", async () => {
+  const L = await import("./qml/logic.mjs");
+  const t = tableOf([
+    [["th", "Day"], ["th", "Notes"]],
+    [["td", "Mon"], ["td", "Open from nine to five, closed for lunch between twelve and one, ring the bell"]],
+  ]);
+  const w = L.computeTableColumnWidths(t, 600, { charPx: 8.8 });
+  assert.equal(w.length, 2);
+  assert.equal(w[0] + w[1], 600, "fills the table width exactly");
+  assert.ok(w[0] >= 3 * 8.8 && w[0] < 100, `short column stays narrow (${w[0]})`);
+  assert.ok(w[1] > 450, `long column gets the rest (${w[1]})`);
+  // Everything fits on one line: spare width shared in proportion to each column's width
+  const wide = L.computeTableColumnWidths(tableOf([[["td", "abcd"], ["td", "abcdefghijklmnop"]]]), 1000, { charPx: 10 });
+  assert.equal(wide[0] + wide[1], 1000);
+  assert.ok(Math.abs(wide[1] / wide[0] - 4) < 0.1, `ratio follows content (${wide})`);
+  // Narrow table: each column keeps at least its longest word when possible
+  const narrow = L.computeTableColumnWidths(tableOf([[["td", "Supercalifragilistic"], ["td", "a b c d e f g h i j k l m n o p"]]]), 300, { charPx: 8 });
+  assert.ok(narrow[0] >= Math.min(20 * 8, 300 * 0.6) - 1, `longest word kept (${narrow})`);
+  assert.equal(narrow[0] + narrow[1], 300);
+  // Rows with fewer cells, images, empty tables
+  const ragged = L.computeTableColumnWidths({ kind: "table", children: [
+    { children: [{ kind: "text", tag: "td", runs: [{ text: "x" }] }] },
+    { children: [{ kind: "text", tag: "td", runs: [{ text: "y" }] }, { kind: "box", tag: "td", children: [{ kind: "image", natural_width: 200 }] }] },
+  ] }, 500, { charPx: 8 });
+  assert.equal(ragged.length, 2);
+  assert.ok(ragged[1] >= 200, `image column at least the image width (${ragged})`);
+  assert.deepEqual(L.computeTableColumnWidths({ kind: "table", children: [] }, 500, {}), []);
+  assert.deepEqual(L.computeTableColumnWidths(null, 500, {}), []);
+  assert.deepEqual(L.computeTableColumnWidths(t, 0, {}), []);
+  for (const v of L.computeTableColumnWidths(t, 37, { charPx: 9 })) assert.ok(v >= 1 && Number.isInteger(v));
+  // The QML table uses the shared widths for every row
+  const node = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  assert.ok(node.includes("Logic.computeTableColumnWidths(nodeItem.node, tableCol.width"), "StaticNode computes one width set per table");
+  assert.ok(/width: colW\b/.test(node) && node.includes("item.availableWidth = Qt.binding(function() { return colW })"));
+});
+
+test("a11y 0.4.9: Reduce motion and More contrast settings reach the page and stop chrome animations", async () => {
+  const L = await import("./qml/logic.mjs");
+  assert.deepEqual(L.a11yPrefsFromConfig(null), { reduceMotion: false, moreContrast: false }, "off by default");
+  assert.deepEqual(L.a11yPrefsFromConfig({ reduce_motion: true, more_contrast: "yes" }), { reduceMotion: true, moreContrast: false });
+  assert.equal(L.mediaPrefsParam("light", { reducedMotion: true }), "light;reduced-motion=reduce");
+  assert.equal(L.mediaPrefsParam("dark", { contrastMore: true, reducedMotion: true }), "dark;contrast=more;reduced-motion=reduce");
+  assert.equal(L.mediaPrefsParam("dark", {}), "dark", "default: no-preference");
+  const src = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(src.includes("Logic.mediaPrefsParam(colorSchemeName, { contrastMore: prefersMoreContrast, reducedMotion: reduceMotion })"));
+  assert.ok(src.includes("readonly property bool prefersMoreContrast: moreContrastSetting ||"));
+  const behaviors = src.match(/Behavior on [A-Za-z]+ \{[^\n]*/g) || [];
+  assert.ok(behaviors.length >= 2, "the chrome's animations were found");
+  for (const b of behaviors) assert.ok(b.includes("enabled: !root.reduceMotion"), `animation stops with Reduce motion: ${b}`);
+  for (const f of ["StaticPage.qml", "StaticNode.qml", "ReadingPage.qml"]) {
+    assert.ok(!/Behavior on|Animation \{/.test(fs.readFileSync(path.join(__dirname, "qml", f), "utf8")), `${f} has no animations`);
+  }
+  assert.ok(src.includes('config_set", [JSON.stringify({ reduce_motion: reduceMotion })]'));
+  assert.ok(src.includes('config_set", [JSON.stringify({ more_contrast: moreContrastSetting })]'));
+  assert.ok(src.includes("Accessible.name: \"Reduce motion\"") && src.includes("Accessible.name: \"More contrast\""));
+});
