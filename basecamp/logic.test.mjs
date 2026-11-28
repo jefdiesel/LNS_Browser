@@ -4,6 +4,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  decideFetchRoute,
+  routeAfterProbe,
+  nextMixState,
+  mergeFetchRoute,
+  formatFetchRouteDetails,
+  formatPrivateRouteUnavailable,
+  isRouteFailureDetail,
+  privateOnlyFromConfig,
+  MIX_PROBE_TIMEOUT_MS,
+  MIX_DOWN_REMEMBER_MS,
+  FETCHED_DIRECTLY_TEXT,
   addOrUpdateBookmark,
   answer,
   assetRefKey,
@@ -1809,10 +1820,12 @@ test("Security Finding 10 & 11: hash-only image cache, boundedCacheSet, and priv
   assert.equal(Object.keys(imgCache).length, 2);
   assert.equal(getCachedImageEntry(imgCache, cidX, shaA).hit, false);
 
-  // Finding 11: Main.qml passes isPrivate="true", advertise="false" to storage_download_chunks
+  // Finding 11 (0.4.11): reader downloads never advertise; isPrivate follows the fetch route
+  // (private through Mix, or the labelled direct fallback).
   const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
-  assert.ok(mainQml.includes('"storage_download_chunks", [cid, "false", "65536", "true", "false"]'));
-  assert.ok(!mainQml.includes('"storage_download_chunks", [cid, "false", "65536", "false", "true"]'));
+  assert.ok(mainQml.includes('var isPriv = dl.route === "private" ? "true" : "false"'));
+  assert.ok(mainQml.includes('"storage_download_chunks", [dl.cid, "false", "65536", isPriv, "false"]'));
+  assert.equal((mainQml.match(/"storage_download_chunks"/g) || []).length, 1, "one download call site");
 });
 
 test("Security Finding 12: generic CSS font families cannot be hijacked and loadedFontMap resets on navigation", () => {
@@ -4254,4 +4267,98 @@ test("gateway https links to LNS sites open inside as lns:// (Jef, 2026-11-28)",
     assert.equal(addressInput(url), url, url);
   }
   assert.equal(addressInput("alice"), "alice");
+});
+
+
+test("0.4.11 fetch route: private (Mix) first, labelled direct fallback, Only fetch privately", () => {
+  const now = 1_000_000;
+  // Unknown Mix state: probe. Known down: direct, or refuse when private only. HTTP backend: always direct.
+  assert.equal(decideFetchRoute({ downUntil: 0 }, now, false, "basecamp"), "probe");
+  assert.equal(decideFetchRoute({ downUntil: 0 }, now, true, "basecamp"), "probe");
+  assert.equal(decideFetchRoute({ downUntil: now + 1 }, now, false, "basecamp"), "direct");
+  assert.equal(decideFetchRoute({ downUntil: now + 1 }, now, true, "basecamp"), "refuse");
+  assert.equal(decideFetchRoute({ downUntil: now - 1 }, now, false, "basecamp"), "probe", "re-probe after the memory expires");
+  assert.equal(decideFetchRoute(null, now, false, "http"), "direct");
+  assert.equal(decideFetchRoute(null, now, true, "http"), "refuse");
+
+  assert.equal(routeAfterProbe(true, false), "private");
+  assert.equal(routeAfterProbe(true, true), "private");
+  assert.equal(routeAfterProbe(false, false), "direct");
+  assert.equal(routeAfterProbe(false, true), "refuse");
+
+  const down = nextMixState({ downUntil: 0, lastOkAt: 5 }, false, now);
+  assert.equal(down.downUntil, now + MIX_DOWN_REMEMBER_MS);
+  assert.equal(nextMixState(down, true, now + 10).downUntil, 0);
+  assert.ok(MIX_PROBE_TIMEOUT_MS >= 3000 && MIX_PROBE_TIMEOUT_MS <= 15000, "a short probe");
+
+  // Sticky per navigation: one direct file makes the page direct.
+  assert.equal(mergeFetchRoute("", "private"), "private");
+  assert.equal(mergeFetchRoute("private", "direct"), "direct");
+  assert.equal(mergeFetchRoute("direct", "private"), "direct");
+  assert.equal(mergeFetchRoute("", ""), "");
+  assert.equal(mergeFetchRoute("private", undefined), "private");
+
+  // The exact label (badge, accessible name, inspector).
+  assert.equal(FETCHED_DIRECTLY_TEXT, "Fetched directly: connected peers can see which site you opened");
+  const directTab = { url: "lns://web", kind: "lns", verified: true, staticDoc: {}, fetchRoute: "direct", mode: "manifest" };
+  assert.deepEqual(formatBadgeState(directTab, false), { visible: true, verified: true, direct: true, label: "✓ DIRECT" });
+  assert.deepEqual(formatBadgeState(directTab, true), { visible: true, verified: true, direct: true, label: "✓ VERIFIED · DIRECT" });
+  const a11y = formatBadgeAccessibleInfo(formatBadgeState(directTab, false), directTab);
+  assert.equal(a11y.name, "Verified, fetched directly");
+  assert.ok(a11y.description.includes(FETCHED_DIRECTLY_TEXT));
+  const det = formatFetchRouteDetails(directTab);
+  assert.equal(det.visible, true);
+  assert.equal(det.text, FETCHED_DIRECTLY_TEXT);
+  assert.ok(det.detail.includes("Only fetch privately (Mix)"));
+  const privTab = Object.assign({}, directTab, { fetchRoute: "private" });
+  assert.deepEqual(formatBadgeState(privTab, false), { visible: true, verified: true, label: "✓" });
+  assert.equal(formatFetchRouteDetails(privTab).text, "Fetched privately through Mix");
+  // Nothing fetched (cache only) or an on-chain page: no route line, no DIRECT badge.
+  assert.equal(formatFetchRouteDetails(Object.assign({}, directTab, { fetchRoute: "" })).visible, false);
+  const onChain = Object.assign({}, directTab, { mode: "onchain-page", onChainVerified: true });
+  assert.equal(formatBadgeState(onChain, true).label, "✓ ON CHAIN");
+
+  // A new navigation resets the route.
+  const nav = beginTabNavigationState(directTab, parseUrl("lns://other"), 2, { history: [], historyIdx: -1 });
+  assert.equal(nav.fetchRoute, "");
+
+  // "Private route unavailable" is final (no retry ladder) and never a route failure to fall back from.
+  const refusal = formatPrivateRouteUnavailable();
+  assert.ok(refusal.startsWith("Private route unavailable"));
+  assert.equal(isNonRetryableStorageError(refusal), true);
+  assert.equal(isNonRetryableStorageError("storage_module.downloadChunks refused: Private route unavailable: x"), true);
+  assert.equal(isRouteFailureDetail(refusal), false);
+  assert.equal(isRouteFailureDetail("SHA-256 mismatch on staged download"), false);
+  assert.equal(isRouteFailureDetail("storage_module.downloadToUrl refused: Failed to start download."), true);
+  assert.equal(isRouteFailureDetail("timed out waiting for Logos Storage peers"), true);
+
+  assert.equal(privateOnlyFromConfig({ private_only: true }), true);
+  assert.equal(privateOnlyFromConfig({ private_only: "true" }), false);
+  assert.equal(privateOnlyFromConfig(null), false, "off by default");
+});
+
+test("0.4.11 fetch route wiring in Main.qml", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  // The probe is the asynchronous private manifest fetch, answered by storageDownloadManifestDone.
+  assert.ok(mainQml.includes('"storage_download_manifest", [key, "true", "false"]'));
+  assert.ok(mainQml.includes('logos.onModuleEvent("storage_module", "storageDownloadManifestDone")'));
+  assert.ok(mainQml.includes('if (eventName === "storageDownloadManifestDone")'));
+  // Every Storage path goes through the route decision and passes its isPrivate explicitly.
+  assert.equal((mainQml.match(/withStorageRoute\(/g) || []).length, 5, "definition + page/asset + media + captions + saves");
+  assert.ok(mainQml.includes('"fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize), route === "private" ? "true" : "false"]'));
+  assert.ok(mainQml.includes('"fetch_verified_media", [entry.cid, entry.sha256, "captions", String(entry.size || 0), route === "private" ? "true" : "false"]'));
+  assert.ok(mainQml.includes('"download_verified_file", [String(cid || ""), String(pinnedSha256 || ""), String(filename || ""), route === "private" ? "true" : "false"]'));
+  // Fallback never happens with Only fetch privately on.
+  assert.ok(mainQml.includes('if (!dl || dl.route !== "private" || privateOnlyFetch) return false'));
+  // A cancelled private attempt's late failure can't end the direct fetch that replaced it.
+  assert.ok(mainQml.includes('if (!payload.success && sid && root.takeIgnoredDoneFailure(sid)) return'));
+  // The setting, saved through the core, with an accessible checkbox.
+  assert.ok(mainQml.includes('JSON.stringify({ private_only: privateOnlyFetch })'));
+  assert.ok(mainQml.includes('Accessible.name: "Only fetch privately (Mix)"'));
+  assert.ok(mainQml.includes("privateOnlyFetch = Logic.privateOnlyFromConfig(cfg)"));
+  // The inspector line and the badge width for the DIRECT label.
+  assert.ok(mainQml.includes("text: root.activeFetchRoute.text"));
+  assert.ok(mainQml.includes("!root.activeBadge.direct) ? px(20)"));
+  // A background update carries its route into the fresh navigation.
+  assert.ok(mainQml.includes('fetchRoute: String(bg.fetchRoute || "")'));
 });

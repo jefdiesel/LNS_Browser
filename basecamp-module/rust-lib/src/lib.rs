@@ -148,8 +148,17 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// with a real `Vec<String>` JSON array (avoiding QML bridge array marshalling limitations).
     fn storage_connect_peer(&mut self, peer_id: String, addrs_json: String) -> String;
 
+    /// Calls `storage_module.downloadManifest(cid, isPrivate, advertise)` (asynchronous: the result
+    /// arrives as the `storageDownloadManifestDone` event). The browser uses a private (Mix) manifest
+    /// fetch as a short probe of the private route before it downloads anything: a private call
+    /// never asks directly connected peers, so a failed probe reveals nothing to them. `advertise`
+    /// is always false. With Settings > Only fetch privately (Mix) on, a direct call is refused.
+    fn storage_download_manifest(&mut self, cid: String, is_private: String, advertise: String) -> String;
+
     /// Calls `storage_module.downloadChunks(cid, local, chunkSize, isPrivate, advertise)` via
     /// `logos-rust-sdk` with real Rust bool/integer arguments (QML passes strings).
+    /// `isPrivate=false` is a direct fetch (connected peers can see the CID); it is refused while
+    /// Settings > Only fetch privately (Mix) is on.
     fn storage_download_chunks(
         &mut self,
         cid: String,
@@ -170,12 +179,15 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// configured size cap, verifies its pinned SHA-256 against the site manifest/`lns-links/1`
     /// commitment, and returns a verified temp `file://` URL (or VTT text for captions) — or
     /// stages via Basecamp `storage_module` until `finalize_staged_media`.
+    /// `is_private`: "true" fetches over Mix, "false" fetches directly (refused while Only fetch
+    /// privately is on); the HTTP Storage backend is always direct.
     fn fetch_verified_media(
         &mut self,
         cid: String,
         expected_sha256: String,
         media_kind: String,
         expected_size: String,
+        is_private: String,
     ) -> String;
 
     /// Verifies a staged media file inside the plugin cache against its size cap, pinned SHA-256,
@@ -227,11 +239,13 @@ pub trait LnsBrowserCoreModule: Send + 'static {
 
     /// Downloads a SHA-256-pinned file into `$HOME/Downloads` after user confirmation.
     /// Refuses downloads without a valid 64-hex `expected_sha256`.
+    /// `is_private` as for `fetch_verified_media`.
     fn download_verified_file(
         &mut self,
         cid: String,
         expected_sha256: String,
         filename: String,
+        is_private: String,
     ) -> String;
 
     /// Returns persisted bookmarks from `~/.config/lns-browser/bookmarks.json`.
@@ -269,6 +283,10 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
 pub struct RustModuleContext;
 
 pub const DEFAULT_MAX_MEDIA_MB: u32 = 50;
+
+/// Refusal for any direct (non-Mix) Storage fetch while Settings > Only fetch privately (Mix) is on.
+/// QML matches "private route unavailable" to show the error without retrying.
+pub const PRIVATE_ROUTE_UNAVAILABLE: &str = "Private route unavailable: Settings > Only fetch privately (Mix) is on, so the browser does not fetch directly.";
 pub const MIN_MAX_MEDIA_MB: u32 = 1;
 pub const MAX_MAX_MEDIA_MB: u32 = 500;
 
@@ -309,6 +327,9 @@ struct LnsBrowser {
     more_contrast: bool,
     /// Settings > Media size limit in MiB (1-500, default 50).
     max_media_mb: u32,
+    /// Settings > Only fetch privately (Mix). Off by default. When on, the core refuses every
+    /// direct (non-Mix) Storage fetch, including the HTTP Storage backend, which is always direct.
+    private_only: bool,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
@@ -396,6 +417,7 @@ impl Default for LnsBrowser {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path,
             folder_cache: HashMap::new(),
             disk_cache,
@@ -1126,6 +1148,9 @@ impl LnsBrowser {
         if let Some(mb) = val["max_media_mb"].as_u64() {
             self.max_media_mb = clamp_max_media_mb(mb);
         }
+        if let Some(b) = val["private_only"].as_bool() {
+            self.private_only = b;
+        }
     }
 
     fn max_media_bytes(&self) -> u64 {
@@ -1144,6 +1169,7 @@ impl LnsBrowser {
             "reduce_motion": self.reduce_motion,
             "more_contrast": self.more_contrast,
             "max_media_mb": self.max_media_mb,
+            "private_only": self.private_only,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
         let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
@@ -1917,6 +1943,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         site_base: String,
         path: String,
     ) -> String {
+        if self.private_only {
+            return err(PRIVATE_ROUTE_UNAVAILABLE);
+        }
         let client = self.client();
         let exp = expected_sha256.trim();
         if !is_valid_sha256(exp) {
@@ -2300,6 +2329,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         viewport_width: String,
         color_scheme: String,
     ) -> String {
+        if self.private_only {
+            return err(PRIVATE_ROUTE_UNAVAILABLE);
+        }
         let vp_w = viewport_width
             .trim()
             .parse::<f64>()
@@ -2976,6 +3008,19 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
     }
 
+    fn storage_download_manifest(&mut self, cid: String, is_private: String, _advertise: String) -> String {
+        let clean_cid = cid.trim().to_owned();
+        if !crate::storage::is_valid_cid(&clean_cid) {
+            return err(format!("invalid CID `{clean_cid}`"));
+        }
+        let priv_b = parse_bool_arg(&is_private, true);
+        if !priv_b && self.private_only {
+            return err(PRIVATE_ROUTE_UNAVAILABLE);
+        }
+        let args = json!([clean_cid, priv_b, false]);
+        relay_storage_result("downloadManifest", &args)
+    }
+
     fn storage_download_chunks(
         &mut self,
         cid: String,
@@ -2991,7 +3036,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let local_b = parse_bool_arg(&local, false);
         let chunk_i = parse_chunk_size_arg(&chunk_size, 65536);
         // Security (Finding 11): Reader downloads are private by default and NEVER advertise to DHT.
+        // A direct fetch (isPrivate=false) is the browser's fallback when Mix is unavailable; it is
+        // refused while Settings > Only fetch privately (Mix) is on.
         let priv_b = parse_bool_arg(&is_private, true);
+        if !priv_b && self.private_only {
+            return err(PRIVATE_ROUTE_UNAVAILABLE);
+        }
         let adv_b = false;
         let args = json!([clean_cid, local_b, chunk_i, priv_b, adv_b]);
         relay_storage_result("downloadChunks", &args)
@@ -3024,8 +3074,10 @@ impl LnsBrowserCoreModule for LnsBrowser {
         expected_sha256: String,
         media_kind: String,
         expected_size: String,
+        is_private: String,
     ) -> String {
-        match self.fetch_verified_media_inner(&cid, &expected_sha256, &media_kind, &expected_size) {
+        let priv_b = parse_bool_arg(&is_private, true);
+        match self.fetch_verified_media_inner(&cid, &expected_sha256, &media_kind, &expected_size, priv_b) {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -3163,6 +3215,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "more_contrast": self.more_contrast,
             "max_media_mb": self.max_media_mb,
             "max_media_bytes": self.max_media_bytes(),
+            "private_only": self.private_only,
             "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
         }))
@@ -3225,6 +3278,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         if let Some(mb) = parsed["max_media_mb"].as_u64() {
             self.max_media_mb = clamp_max_media_mb(mb);
         }
+        if let Some(b) = parsed["private_only"].as_bool() {
+            self.private_only = b;
+        }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
         }
@@ -3236,12 +3292,14 @@ impl LnsBrowserCoreModule for LnsBrowser {
         cid: String,
         expected_sha256: String,
         filename: String,
+        is_private: String,
     ) -> String {
         let downloads_dir = match default_downloads_dir() {
             Ok(d) => d,
             Err(e) => return err(e),
         };
-        match self.download_verified_file_in_dir(&cid, &expected_sha256, &filename, &downloads_dir)
+        let priv_b = parse_bool_arg(&is_private, true);
+        match self.download_verified_file_in_dir(&cid, &expected_sha256, &filename, &downloads_dir, priv_b)
         {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -3674,6 +3732,7 @@ impl LnsBrowser {
         expected_sha256: &str,
         filename: &str,
         downloads_dir: &Path,
+        is_private: bool,
     ) -> Result<Value, String> {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
@@ -3691,6 +3750,10 @@ impl LnsBrowser {
         let candidate = downloads_dir.join(&final_name);
         let target = resolve_path_in_downloads(&candidate.to_string_lossy(), downloads_dir, true)?;
         let target_str = target.to_string_lossy().into_owned();
+        // The HTTP Storage backend is always a direct fetch.
+        if self.private_only && (!is_private || !self.storage_api.is_empty()) {
+            return Err(PRIVATE_ROUTE_UNAVAILABLE.to_owned());
+        }
 
         if !self.storage_api.is_empty() {
             let client = StorageClient::new(&self.storage_api);
@@ -3758,7 +3821,8 @@ impl LnsBrowser {
         }
         let staging_path = self.disk_cache.allocate_download_staging_path()?;
         let staging_str = staging_path.to_string_lossy().into_owned();
-        let args = json!([clean_cid, staging_str, false, 65536i64, true, false]);
+        // Never advertised; private (Mix) unless the browser fell back to a direct fetch.
+        let args = json!([clean_cid, staging_str, false, 65536i64, is_private, false]);
         match invoke_storage_module("downloadToUrl", &args) {
             Ok(reply) => {
                 if reply["success"].as_bool() == Some(false) {
@@ -3883,6 +3947,7 @@ impl LnsBrowser {
         expected_sha256: &str,
         media_kind: &str,
         expected_size: &str,
+        is_private: bool,
     ) -> Result<Value, String> {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
@@ -3941,6 +4006,11 @@ impl LnsBrowser {
             }
         }
 
+        // The HTTP Storage backend is always a direct fetch.
+        if self.private_only && (!is_private || !self.storage_api.is_empty()) {
+            return Err(PRIVATE_ROUTE_UNAVAILABLE.to_owned());
+        }
+
         // HTTP Storage backend: download directly with strict cap + SHA-256 verification
         if !self.storage_api.is_empty() {
             let client = StorageClient::new(&self.storage_api);
@@ -3985,8 +4055,8 @@ impl LnsBrowser {
         }
         let staging_path = self.disk_cache.allocate_media_staging_path()?;
         let staging_str = staging_path.to_string_lossy().into_owned();
-        // Always private and never advertised to the DHT
-        let args = json!([clean_cid, staging_str, false, 65536i64, true, false]);
+        // Never advertised; private (Mix) unless the browser fell back to a direct fetch.
+        let args = json!([clean_cid, staging_str, false, 65536i64, is_private, false]);
         match invoke_storage_module("downloadToUrl", &args) {
             Ok(reply) => {
                 if reply["success"].as_bool() == Some(false) {
@@ -4594,6 +4664,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4675,6 +4746,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4756,6 +4828,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(plugin_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4914,6 +4987,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -4953,6 +5027,7 @@ mod tests {
             cid.clone(),
             String::new(),
             "app.lgx".to_owned(),
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(r3["success"], false);
@@ -5034,6 +5109,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5090,6 +5166,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5146,6 +5223,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5177,7 +5255,7 @@ mod tests {
         let cid2 = "z4W2jStagedTwo0000000000000000000000000000000000";
 
         let s1 = m
-            .download_verified_file_in_dir(cid1, &sha1, "one.lgx", &dl_dir)
+            .download_verified_file_in_dir(cid1, &sha1, "one.lgx", &dl_dir, true)
             .unwrap();
         let save_id_1 = s1["save_id"].as_str().unwrap().to_owned();
         let call1 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
@@ -5188,7 +5266,7 @@ mod tests {
 
         // Starting a second concurrent download creates a second save_id without overwriting save_id_1
         let s2 = m
-            .download_verified_file_in_dir(cid2, &sha2, "two.lgx", &dl_dir)
+            .download_verified_file_in_dir(cid2, &sha2, "two.lgx", &dl_dir, true)
             .unwrap();
         let save_id_2 = s2["save_id"].as_str().unwrap().to_owned();
         assert_ne!(save_id_1, save_id_2);
@@ -5219,7 +5297,7 @@ mod tests {
 
         // 5. Aborting a staged download (timeout/error) deletes staging file and leaves nothing in Downloads
         let s3 = m
-            .download_verified_file_in_dir(cid1, &sha1, "three.lgx", &dl_dir)
+            .download_verified_file_in_dir(cid1, &sha1, "three.lgx", &dl_dir, true)
             .unwrap();
         let save_id_3 = s3["save_id"].as_str().unwrap().to_owned();
         let call3 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
@@ -5253,6 +5331,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5340,6 +5419,7 @@ mod tests {
                     page_text_percent: 100,
                     reduce_motion: false,
                     more_contrast: false,
+                    private_only: false,
                     config_path: Some(base2.join("config.json")),
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
@@ -5412,6 +5492,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5524,6 +5605,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5633,6 +5715,7 @@ mod tests {
             page_text_percent: 100,
             reduce_motion: false,
             more_contrast: false,
+            private_only: false,
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -6118,6 +6201,91 @@ mod tests {
     }
 
     #[test]
+    fn fetch_route_direct_fallback_and_only_fetch_privately_setting() {
+        let (mut m, base) = round3_test_browser("fetch-route");
+        let cid = "z4W2jRouteTest000000000000000000000000000000000000";
+        let last = || TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let clear = || TEST_LAST_STORAGE_CALL.with(|c| *c.borrow_mut() = None);
+        let is_err_private = |v: &Value| {
+            v["success"] == false
+                && v["error"].as_str().unwrap_or("").to_ascii_lowercase().contains("private route unavailable")
+        };
+        assert!(!m.private_only, "Only fetch privately is off by default");
+
+        // The private probe is an asynchronous private manifest fetch that never advertises.
+        let probe: Value = serde_json::from_str(&m.storage_download_manifest(
+            cid.to_owned(), "true".to_owned(), "true".to_owned())).unwrap();
+        assert_eq!(probe["success"], true);
+        let c = last();
+        assert_eq!(c.0, "downloadManifest");
+        assert_eq!(c.1, json!([cid, true, false]));
+
+        // Setting off: the direct fallback reaches storage_module with isPrivate=false.
+        let direct: Value = serde_json::from_str(&m.storage_download_chunks(
+            cid.to_owned(), "false".to_owned(), "65536".to_owned(), "false".to_owned(), "true".to_owned())).unwrap();
+        assert_eq!(direct["success"], true);
+        let c = last();
+        assert_eq!(c.0, "downloadChunks");
+        assert_eq!(c.1[3], false, "direct fetch passes isPrivate=false");
+        assert_eq!(c.1[4], false, "advertise is always false");
+
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomROUTEPAYLOAD";
+        let mp4_sha = sha256_hex(mp4);
+        let media: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(), mp4_sha.clone(), "video".to_owned(), mp4.len().to_string(), "false".to_owned())).unwrap();
+        assert_eq!(media["success"], true);
+        let c = last();
+        assert_eq!(c.0, "downloadToUrl");
+        assert_eq!(c.1[4], false, "direct media fetch passes isPrivate=false");
+        assert_eq!(c.1[5], false);
+
+        // Setting on (persisted): every direct path is refused before storage_module is called.
+        let on: Value = serde_json::from_str(&m.config_set(json!({ "private_only": true }).to_string())).unwrap();
+        assert_eq!(on["value"]["private_only"], true);
+        let (mut fresh, other_base) = round3_test_browser("fetch-route-b");
+        fresh.config_path = m.config_path.clone();
+        fresh.load_config_from_disk();
+        assert!(fresh.private_only, "private_only persisted in config.json");
+
+        clear();
+        let r: Value = serde_json::from_str(&m.storage_download_chunks(
+            cid.to_owned(), "false".to_owned(), "65536".to_owned(), "false".to_owned(), "false".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+        let r: Value = serde_json::from_str(&m.storage_download_manifest(
+            cid.to_owned(), "false".to_owned(), "false".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+        let r: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(), "b".repeat(64), "video".to_owned(), "10".to_owned(), "false".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+        let dl_dir = base.join("dl-route");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let r = m.download_verified_file_in_dir(cid, &"c".repeat(64), "x.lgx", &dl_dir, false);
+        assert!(r.unwrap_err().to_ascii_lowercase().contains("private route unavailable"));
+        assert!(TEST_LAST_STORAGE_CALL.with(|c| c.borrow().is_none()), "nothing reached storage_module");
+
+        // Private calls still work with the setting on.
+        let r: Value = serde_json::from_str(&m.storage_download_chunks(
+            cid.to_owned(), "false".to_owned(), "65536".to_owned(), "true".to_owned(), "false".to_owned())).unwrap();
+        assert_eq!(r["success"], true);
+        assert_eq!(last().1[3], true);
+
+        // The HTTP Storage backend is always direct: refused while the setting is on.
+        m.storage_api = "http://127.0.0.1:1".to_owned();
+        let r: Value = serde_json::from_str(&m.fetch_static_site(
+            cid.to_owned(), "d".repeat(64), "lns://demo".to_owned(), "/".to_owned(), "960".to_owned(), "light".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+        let r: Value = serde_json::from_str(&m.fetch_site(
+            cid.to_owned(), "d".repeat(64), "lns://demo".to_owned(), "/".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+        let r: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(), "e".repeat(64), "video".to_owned(), "10".to_owned(), "true".to_owned())).unwrap();
+        assert!(is_err_private(&r), "{r}");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
     fn media_fetch_verifies_sha256_enforces_cap_sniffs_format_and_deletes_temp_files_on_drop() {
         let (mut m, base) = round3_test_browser("media-verify");
         let cache_dir = m.disk_cache.root_dir().unwrap().to_path_buf();
@@ -6129,6 +6297,7 @@ mod tests {
             String::new(),
             "video".to_owned(),
             "1024".to_owned(),
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(no_sha["success"], false);
@@ -6141,6 +6310,7 @@ mod tests {
             "a".repeat(64),
             "video".to_owned(),
             too_big_declared,
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(over_cap["success"], false);
@@ -6154,6 +6324,7 @@ mod tests {
             mp4_sha.clone(),
             "video".to_owned(),
             mp4_bytes.len().to_string(),
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(st1["success"], true);
@@ -6201,6 +6372,7 @@ mod tests {
             mp4_sha.clone(),
             "video".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(again["value"]["mode"], "reused");
@@ -6218,6 +6390,7 @@ mod tests {
             mp4_sha.clone(),
             "video".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         let media_id_1b = st1b["value"]["media_id"].as_str().unwrap().to_owned();
@@ -6235,6 +6408,7 @@ mod tests {
             other_sha.clone(),
             "video".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         let media_id_2 = st2["value"]["media_id"].as_str().unwrap().to_owned();
@@ -6255,6 +6429,7 @@ mod tests {
             html_sha.clone(),
             "video".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         let media_id_3 = st3["value"]["media_id"].as_str().unwrap().to_owned();
@@ -6276,6 +6451,7 @@ mod tests {
             big_sha.clone(),
             "audio".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         let media_id_4 = st4["value"]["media_id"].as_str().unwrap().to_owned();
@@ -6296,6 +6472,7 @@ mod tests {
             vtt_sha.clone(),
             "captions".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         let media_id_5 = st5["value"]["media_id"].as_str().unwrap().to_owned();
@@ -6315,6 +6492,7 @@ mod tests {
             sha256_hex(b"in-flight clip"),
             "video".to_owned(),
             String::new(),
+            "true".to_owned(),
         ))
         .unwrap();
         assert_eq!(st6["success"], true);

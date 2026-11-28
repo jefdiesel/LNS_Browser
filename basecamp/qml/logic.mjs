@@ -253,6 +253,92 @@ export function resolveEffectiveStoragePeers(rawText, useDefaultSeed) {
   };
 }
 
+// ── Fetch route: private (Mix) first, direct fallback (0.4.11) ──────────────────────────────
+// Logos declined letting a private fetch ask directly connected peers (Storage PR #1602, closed
+// 2026-11-28 as by design), and the Mix relays are down (Storage issue #1603). So each Storage
+// fetch first probes the private route with an asynchronous private manifest fetch (Mix only:
+// a failed probe reveals nothing to connected peers). If Mix answers, the file is fetched
+// privately; if not, the browser fetches directly and labels the page, unless Settings >
+// Only fetch privately (Mix) is on, in which case it shows "Private route unavailable".
+export const MIX_PROBE_TIMEOUT_MS = 8000;
+export const MIX_DOWN_REMEMBER_MS = 120000;
+export const FETCHED_DIRECTLY_TEXT = "Fetched directly: connected peers can see which site you opened";
+export const FETCHED_PRIVATELY_TEXT = "Fetched privately through Mix";
+export const PRIVATE_ROUTE_UNAVAILABLE_TEXT = "Private route unavailable";
+export const PRIVATE_ONLY_SETTING_LABEL = "Only fetch privately (Mix)";
+
+export function formatPrivateRouteUnavailable() {
+  return PRIVATE_ROUTE_UNAVAILABLE_TEXT + ": Mix could not be reached, so nothing was fetched. Settings > "
+    + PRIVATE_ONLY_SETTING_LABEL + " is on, so the browser does not fall back to a direct fetch.";
+}
+
+/** "probe" (try Mix), "direct" (Mix known down, fallback allowed) or "refuse" (Mix down, private only). */
+export function decideFetchRoute(mixState, nowMs, privateOnly, backend) {
+  if (backend === "http") return privateOnly ? "refuse" : "direct";
+  const downUntil = Number((mixState && mixState.downUntil) || 0);
+  if (downUntil > Number(nowMs || 0)) return privateOnly ? "refuse" : "direct";
+  return "probe";
+}
+
+/** Route after a private probe answered (or timed out). */
+export function routeAfterProbe(probeOk, privateOnly) {
+  if (probeOk) return "private";
+  return privateOnly ? "refuse" : "direct";
+}
+
+/** Mix state after a probe: a failure is remembered for MIX_DOWN_REMEMBER_MS so assets don't each wait. */
+export function nextMixState(mixState, probeOk, nowMs) {
+  if (probeOk) return { downUntil: 0, lastOkAt: Number(nowMs || 0) };
+  return { downUntil: Number(nowMs || 0) + MIX_DOWN_REMEMBER_MS, lastOkAt: Number((mixState && mixState.lastOkAt) || 0) };
+}
+
+/** A page load's route is "direct" as soon as any of its files came directly; else "private". */
+export function mergeFetchRoute(prev, next) {
+  const p = String(prev || "");
+  const n = String(next || "");
+  if (p === "direct" || n === "direct") return "direct";
+  if (p === "private" || n === "private") return "private";
+  return "";
+}
+
+/** The fetch-route line of the Verified Site Inspector. */
+export function formatFetchRouteDetails(tab) {
+  const route = String((tab && tab.fetchRoute) || "");
+  if (!tab || !tab.url || tab.kind === "internal" || tab.internalPage) return { visible: false, text: "", detail: "" };
+  if (route === "direct") {
+    return {
+      visible: true,
+      direct: true,
+      text: FETCHED_DIRECTLY_TEXT,
+      detail: "The private route (Mix) was not available, so the browser asked the Storage network directly. "
+        + "To never do this, turn on Settings > " + PRIVATE_ONLY_SETTING_LABEL + ".",
+    };
+  }
+  if (route === "private") {
+    return { visible: true, direct: false, text: FETCHED_PRIVATELY_TEXT, detail: "" };
+  }
+  return { visible: false, text: "", detail: "" };
+}
+
+/**
+ * Whether a failed private (Mix) fetch should fall back to a direct one: yes for Storage/route
+ * problems (lookups that time out, "failed to start", nothing found), no for integrity or input
+ * errors that a different route cannot fix.
+ */
+export function isRouteFailureDetail(detail) {
+  const lower = String(detail || "").toLowerCase();
+  const notRoute = ["sha-256", "integrity", "unverified", "exceeds", "invalid", "unsupported",
+    "refused media", "refused captions", "private route unavailable", "too many concurrent", "not a valid"];
+  for (let i = 0; i < notRoute.length; i++) {
+    if (lower.indexOf(notRoute[i]) !== -1) return false;
+  }
+  return true;
+}
+
+export function privateOnlyFromConfig(cfg) {
+  return Boolean(cfg && cfg.private_only === true);
+}
+
 export function getStorageDownloadTimeoutMs(purpose, attempt) {
   const p = String(purpose || "page");
   if (p === "asset" || p === "asset_dir") {
@@ -286,7 +372,8 @@ export function isNonRetryableStorageError(detail) {
     lower.indexOf("unknown method") !== -1 ||
     lower.indexOf("unauthorized") !== -1 ||
     lower.indexOf("refused:") !== -1 ||
-    lower.indexOf("folder nesting exceeds") !== -1
+    lower.indexOf("folder nesting exceeds") !== -1 ||
+    lower.indexOf("private route unavailable") !== -1
   );
 }
 
@@ -3069,6 +3156,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     onChainVerified: false,
     staleVersion: null,
     skippedUnverifiedCount: 0,
+    fetchRoute: "",
     mode: "",
     rootCid: "",
     rootSha256: "",
@@ -3342,6 +3430,11 @@ export function formatBadgeState(tab, badgeExpanded) {
   const canVerify = Boolean(tab.verified && tab.staticDoc && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
+  }
+  // 0.4.11: a page whose files were fetched directly (not through Mix) says so in the badge.
+  const direct = tab.fetchRoute === "direct" && !(tab.onChainVerified && tab.mode === "onchain-page");
+  if (direct) {
+    return { visible: true, verified: true, direct: true, label: badgeExpanded ? "✓ VERIFIED · DIRECT" : "✓ DIRECT" };
   }
   if (!badgeExpanded) {
     return { visible: true, verified: true, label: "✓" };
@@ -6382,6 +6475,14 @@ export function formatBadgeAccessibleInfo(badgeState, tab) {
     return {
       name: "Verifying page",
       description: "Checking the LNS record and SHA-256 commitment.",
+      isAlert: false,
+    };
+  }
+  if (b.verified && b.direct) {
+    return {
+      name: "Verified, fetched directly",
+      description: "Page verified against LNS record SHA-256 commitment. " + FETCHED_DIRECTLY_TEXT
+        + ". Activate to open the Verified Site Inspector.",
       isAlert: false,
     };
   }

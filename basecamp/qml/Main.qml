@@ -125,6 +125,15 @@ Item {
     property double lastStorageStartAttemptAt: 0
     readonly property string storageStartingMessage: "Basecamp's Storage node is still starting. Start it in Settings or click Retry."
 
+    // Fetch route (0.4.11): every Storage fetch first tries the private route (Mix) with a short
+    // asynchronous private manifest probe; when Mix can't be used it falls back to a direct fetch
+    // and labels the page, unless Settings > Only fetch privately (Mix) is on.
+    property bool privateOnlyFetch: false
+    property var mixRouteState: ({ downUntil: 0, lastOkAt: 0 })
+    property var mixProbes: ({})
+    property var ignoredDoneFailures: ({})
+    readonly property var activeFetchRoute: Logic.formatFetchRouteDetails(activeTab)
+
     // Active storage_module async upload / navigation / retry / background-update state
     property var activeUpload: null
     property var pendingResolve: null
@@ -403,6 +412,14 @@ Item {
     }
 
     Timer {
+        id: mixProbeSweepTimer
+        interval: 1000
+        repeat: true
+        running: false
+        onTriggered: root.sweepPrivateProbes()
+    }
+
+    Timer {
         id: downloadSweepTimer
         interval: 2000
         repeat: true
@@ -432,6 +449,7 @@ Item {
             var e = expired[i]
             Logic.removeActiveDownload(activeDownloads, e.downloadId)
             if (e.navSeq !== root.activeNavSeq || e.tabId !== root.activeNavTabId) continue
+            if (root.fallBackToDirect(e, "timed out waiting for Logos Storage peers", true)) continue
             if (e.purpose === "asset") {
                 failAssetDownloadWaiters(e)
                 continue
@@ -596,8 +614,17 @@ Item {
                 return
             }
 
+            if (eventName === "storageDownloadManifestDone") {
+                var probeCid = String(payload.cid || "")
+                if (probeCid) root.onPrivateProbeAnswer(probeCid, payload.success === true, String(payload.error || ""))
+                return
+            }
+
             if (eventName === "storageDownloadDone") {
                 var sid = String(payload.sessionId || "")
+                // A private attempt the browser gave up on (and cancelled) may still report its
+                // failure; it must not end the direct fetch of the same CID that replaced it.
+                if (!payload.success && sid && root.takeIgnoredDoneFailure(sid)) return
 
                 // 1. User binary download save (staged in private cache, moved to ~/Downloads ONLY after SHA-256 match)
                 var sv = sid ? Logic.takeMatchingActiveSave(root.activeSaves, sid) : null
@@ -630,6 +657,11 @@ Item {
                         if (sv.saveId) {
                             root.callCore("lns_browser_core", "abort_staged_download", [sv.saveId], function() {}, function() {}, 5000)
                         }
+                        if (sv.retryDirect && !root.privateOnlyFetch && Logic.isRouteFailureDetail(payload.error)) {
+                            root.markMixDown("save: " + String(payload.error || ""))
+                            sv.retryDirect()
+                            return
+                        }
                         root.loading = false
                         var svErr = Logic.formatStorageFetchError(sv.cid, sv.path || sv.filename, payload.error || "download failed")
                         root.problem = svErr
@@ -650,6 +682,7 @@ Item {
                         return
                     }
                     if (payload.success) {
+                        root.noteFetchRoute(mf.tabId, mf.navSeq, mf.route)
                         if (Logic.isValidSha256(mf.sha256) && mf.mediaId) {
                             root.callCore("lns_browser_core", "finalize_staged_media", [mf.mediaId, mf.sha256], function(fin) {
                                 if (mf.tabId !== root.activeNavTabId || mf.navSeq !== root.activeNavSeq) return
@@ -684,6 +717,11 @@ Item {
                         if (mf.mediaId) {
                             root.callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
                         }
+                        if (mf.retryDirect && !root.privateOnlyFetch && Logic.isRouteFailureDetail(payload.error)) {
+                            root.markMixDown("media: " + String(payload.error || ""))
+                            mf.retryDirect()
+                            return
+                        }
                         if (mf.kind !== "captions") {
                             root.setMediaState(mf.srcPath, {
                                 status: "error",
@@ -704,6 +742,7 @@ Item {
                     if (doneDl.navSeq !== root.activeNavSeq || doneDl.tabId !== root.activeNavTabId)
                         return
                     if (!payload.success) {
+                        if (root.fallBackToDirect(doneDl, payload.error || "not found on network", false)) return
                         if (doneDl.purpose === "asset") {
                             root.failAssetDownloadWaiters(doneDl)
                             return
@@ -1747,13 +1786,23 @@ Item {
             if (onError) onError("Unverified file skipped: download requires a pinned 64-hex SHA-256 hash.")
             return
         }
-        callCore("lns_browser_core", "download_verified_file", [String(cid || ""), String(pinnedSha256 || ""), String(filename || "")], function(info) {
+        withStorageRoute(String(cid || ""), function(route) {
+            startCoreDownloadWithRoute(cid, pinnedSha256, relPath, filename, onStarted, onError, route)
+        }, function(refusal) {
+            if (onError) onError(refusal)
+        })
+    }
+
+    function startCoreDownloadWithRoute(cid, pinnedSha256, relPath, filename, onStarted, onError, route) {
+        callCore("lns_browser_core", "download_verified_file", [String(cid || ""), String(pinnedSha256 || ""), String(filename || ""), route === "private" ? "true" : "false"], function(info) {
             if (info && info.done) {
                 if (onStarted) onStarted(info)
                 return
             }
             if (info && info.cid && info.save_id) {
                 Logic.registerActiveSave(activeSaves, {
+                    route: route,
+                    retryDirect: route === "private" ? function() { startCoreDownloadWithRoute(cid, pinnedSha256, relPath, filename, null, onError, "direct") } : null,
                     saveId: String(info.save_id),
                     sessionId: String(info.session_id || info.cid),
                     cid: String(info.cid),
@@ -1769,6 +1818,11 @@ Item {
                 onError("Unexpected download reply from core")
             }
         }, function(errMsg) {
+            if (route === "private" && !privateOnlyFetch && Logic.isRouteFailureDetail(errMsg)) {
+                markMixDown("save: " + String(errMsg || ""))
+                startCoreDownloadWithRoute(cid, pinnedSha256, relPath, filename, onStarted, onError, "direct")
+                return
+            }
             if (onError) onError(errMsg)
         }, 60000)
     }
@@ -1872,6 +1926,7 @@ Item {
             logos.onModuleEvent("storage_module", "storageConnect")
             logos.onModuleEvent("storage_module", "storageDownloadProgress")
             logos.onModuleEvent("storage_module", "storageDownloadDone")
+            logos.onModuleEvent("storage_module", "storageDownloadManifestDone")
             logos.onModuleEvent("storage_module", "storageUploadProgress")
             logos.onModuleEvent("storage_module", "storageUploadDone")
         }
@@ -1884,6 +1939,7 @@ Item {
             var a11yPrefs = Logic.a11yPrefsFromConfig(cfg)
             reduceMotion = a11yPrefs.reduceMotion
             moreContrastSetting = a11yPrefs.moreContrast
+            privateOnlyFetch = Logic.privateOnlyFromConfig(cfg)
             storageConfigLoaded = true
             probeStorageBackends()
         }, function() {
@@ -2336,6 +2392,7 @@ Item {
                         var binCid = String(data.cid || cid)
                         var binSha = String(data.sha256).trim().toLowerCase()
                         var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
+                        noteFetchRoute(tabId, outSeq, "direct")
                         renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
                             mode: data.mode || "links",
                             title: binName,
@@ -2366,6 +2423,8 @@ Item {
                             rawHtml: data.raw_html || "",
                             stylesheetsMap: data.stylesheets_map || Logic.createSafeMap(),
                         }, siteInfoObj)
+                        // The HTTP Storage backend is always a direct fetch.
+                        noteFetchRoute(tabId, outSeq, "direct")
                     } else if (showingStale) {
                         var sIdx = findTabIndexById(tabId)
                         if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
@@ -2935,7 +2994,7 @@ Item {
         if (bg.tabId !== root.activeNavTabId || bg.navSeq !== root.activeNavSeq) return
         var newRootList = bg.rootList
         var newManifest = bg.manifest
-        var freshSeq = startFreshNavSeqForTab(bg.tabId, { rawHtml: "" })
+        var freshSeq = startFreshNavSeqForTab(bg.tabId, { rawHtml: "", fetchRoute: String(bg.fetchRoute || "") })
         if (freshSeq < 0) return
         activeRootList = newRootList
         activeManifest = newManifest
@@ -3198,6 +3257,162 @@ Item {
         })
     }
 
+    // ── Fetch route (0.4.11) ────────────────────────────────────────────────────────────────
+    // Private probe: an asynchronous private (Mix-only) manifest fetch. It never asks directly
+    // connected peers, so a failed probe reveals nothing to them. Coalesced per CID; times out
+    // after Logic.MIX_PROBE_TIMEOUT_MS; one failure settles every pending probe and is
+    // remembered for Logic.MIX_DOWN_REMEMBER_MS so the files of a page don't each wait.
+    function runPrivateProbe(cid, onDone) {
+        var key = String(cid || "")
+        var existing = mixProbes[key]
+        if (existing) {
+            existing.waiters.push(onDone)
+            return
+        }
+        mixProbes[key] = { cid: key, startedAt: Date.now(), waiters: [onDone] }
+        if (!mixProbeSweepTimer.running) mixProbeSweepTimer.start()
+        callCore("lns_browser_core", "storage_download_manifest", [key, "true", "false"], function() {}, function(err) {
+            settlePrivateProbe(key, false, String(err || "the private manifest fetch was refused"))
+        }, Logic.MIX_PROBE_TIMEOUT_MS + 2000)
+    }
+
+    function settlePrivateProbe(cid, ok, detail) {
+        var probe = mixProbes[cid]
+        if (!probe) return
+        delete mixProbes[cid]
+        mixRouteState = Logic.nextMixState(mixRouteState, ok, Date.now())
+        console.log("lns_browser: private route (Mix) " + (ok ? "answered" : ("unavailable: " + detail)) + " for " + Logic.shortHash(cid))
+        for (var i = 0; i < probe.waiters.length; i++) probe.waiters[i](ok, detail)
+        if (!ok) {
+            var others = Object.keys(mixProbes)
+            for (var j = 0; j < others.length; j++) settlePrivateProbe(others[j], false, "the private route (Mix) is unavailable")
+        }
+        if (Object.keys(mixProbes).length === 0) mixProbeSweepTimer.stop()
+    }
+
+    function onPrivateProbeAnswer(cid, ok, detail) {
+        if (mixProbes[cid]) {
+            settlePrivateProbe(cid, ok, detail)
+            return
+        }
+        // A late success after a timeout: Mix works again, so stop skipping it.
+        if (ok) mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
+    }
+
+    function sweepPrivateProbes() {
+        var now = Date.now()
+        var keys = Object.keys(mixProbes)
+        for (var i = 0; i < keys.length; i++) {
+            var p = mixProbes[keys[i]]
+            if (p && now - p.startedAt >= Logic.MIX_PROBE_TIMEOUT_MS) {
+                settlePrivateProbe(keys[i], false, "no answer within " + Math.round(Logic.MIX_PROBE_TIMEOUT_MS / 1000) + " s")
+            }
+        }
+        if (Object.keys(mixProbes).length === 0) mixProbeSweepTimer.stop()
+    }
+
+    function markMixDown(why) {
+        mixRouteState = Logic.nextMixState(mixRouteState, false, Date.now())
+        console.log("lns_browser: private route (Mix) failed (" + String(why || "") + "); falling back to a direct fetch")
+    }
+
+    // Calls onRoute("private" | "direct") or onRefuse(message). Never fetches directly while
+    // privateOnlyFetch is on (the core refuses that too).
+    function withStorageRoute(cid, onRoute, onRefuse) {
+        var backend = storageBackend === "http" ? "http" : "basecamp"
+        var decision = Logic.decideFetchRoute(mixRouteState, Date.now(), privateOnlyFetch, backend)
+        if (decision === "refuse") {
+            onRefuse(Logic.formatPrivateRouteUnavailable())
+            return
+        }
+        if (decision === "direct") {
+            onRoute("direct")
+            return
+        }
+        runPrivateProbe(cid, function(ok) {
+            var route = Logic.routeAfterProbe(ok, privateOnlyFetch)
+            if (route === "refuse") {
+                onRefuse(Logic.formatPrivateRouteUnavailable())
+                return
+            }
+            onRoute(route)
+        })
+    }
+
+    // The page's route is "direct" as soon as one of its files came directly (sticky per navigation).
+    function noteFetchRoute(tabId, navSeq, route) {
+        if (!route) return
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        var merged = Logic.mergeFetchRoute(t.fetchRoute, route)
+        if (merged !== String(t.fetchRoute || "")) patchTabById(tabId, { fetchRoute: merged })
+    }
+
+    function takeIgnoredDoneFailure(sid) {
+        var n = Number(ignoredDoneFailures[sid] || 0)
+        if (n <= 0) return false
+        if (n === 1) delete ignoredDoneFailures[sid]
+        else ignoredDoneFailures[sid] = n - 1
+        return true
+    }
+
+    function issueStorageDownload(dl) {
+        dl.startedAt = Date.now()
+        var dlId = Logic.registerActiveDownload(activeDownloads, dl)
+        if (!downloadSweepTimer.running) downloadSweepTimer.start()
+        // Security (Finding 11): never advertised; private (Mix) unless the route fell back to direct.
+        var isPriv = dl.route === "private" ? "true" : "false"
+        callCore("lns_browser_core", "storage_download_chunks", [dl.cid, "false", "65536", isPriv, "false"], function() {}, function(err) {
+            if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+            var failedDl = Logic.removeActiveDownload(activeDownloads, dlId) || dl
+            if (!hasActiveDownloads()) downloadSweepTimer.stop()
+            if (fallBackToDirect(failedDl, err, false)) return
+            if (failedDl.purpose === "asset") {
+                failAssetDownloadWaiters(failedDl)
+                return
+            }
+            if (failedDl.purpose === "asset_dir") {
+                failDirResolveWaiters(failedDl.dirWaitKey)
+                return
+            }
+            handleStorageFetchFailure(failedDl, err)
+        }, dl.timeoutMs + 5000)
+    }
+
+    // A private download that failed after a good probe: try the same file directly, once.
+    function fallBackToDirect(dl, detail, inFlight) {
+        if (!dl || dl.route !== "private" || privateOnlyFetch) return false
+        if (!Logic.isRouteFailureDetail(detail)) return false
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return false
+        markMixDown(String(detail || ""))
+        if (inFlight) {
+            var sid = String(dl.sessionId || dl.cid)
+            ignoredDoneFailures[sid] = Number(ignoredDoneFailures[sid] || 0) + 1
+            callCore("storage_module", "downloadCancel", [sid], function() {}, function() {}, 5000)
+        }
+        dl.route = "direct"
+        dl.chunks = []
+        dl.receivedBytes = 0
+        dl.isSniffedSvg = false
+        issueStorageDownload(dl)
+        return true
+    }
+
+    function setPrivateOnlyFetch(on) {
+        privateOnlyFetch = !!on
+        notice = privateOnlyFetch
+            ? "Only fetch privately (Mix) is on: when Mix can't be reached, sites don't load."
+            : "Only fetch privately (Mix) is off: when Mix can't be reached, the browser fetches directly and says so."
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ private_only: privateOnlyFetch })], function(v) {
+            if (v && typeof v.private_only === "boolean") privateOnlyFetch = v.private_only
+        }, function(err) {
+            problem = "Could not save the Only fetch privately setting: " + err
+        }, 5000)
+    }
+
     function startBasecampDownload(tabId, navSeq, cid, expectedSha256, siteBase, path, manifestFiles, rootVerified, opts) {
         var extra = opts || {}
         var purpose = extra.purpose || "page"
@@ -3318,24 +3533,25 @@ Item {
             ensurePeersThen(tabId, navSeq, function() {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 if (checkActiveConflictOrCoalesce()) return
-                dl.startedAt = Date.now()
-                var dlId = Logic.registerActiveDownload(activeDownloads, dl)
-                if (!downloadSweepTimer.running) downloadSweepTimer.start()
-                // Security (Finding 11): Reader downloads use isPrivate=true, advertise=false.
-                callCore("lns_browser_core", "storage_download_chunks", [cid, "false", "65536", "true", "false"], function() {}, function(err) {
+                // 0.4.11: private route (Mix) first; direct only when Mix can't be used and the
+                // user allows it. A refusal ("Private route unavailable") is not retried.
+                withStorageRoute(cid, function(route) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                    var failedDl = Logic.removeActiveDownload(activeDownloads, dlId)
-                    if (!hasActiveDownloads()) downloadSweepTimer.stop()
+                    if (checkActiveConflictOrCoalesce()) return
+                    dl.route = route
+                    issueStorageDownload(dl)
+                }, function(refusal) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     if (purpose === "asset") {
-                        failAssetDownloadWaiters(failedDl || dl)
+                        failAssetDownloadWaiters(dl)
                         return
                     }
                     if (purpose === "asset_dir") {
                         failDirResolveWaiters(dl.dirWaitKey)
                         return
                     }
-                    handleStorageFetchFailure(failedDl || dl, err)
-                }, dl.timeoutMs + 5000)
+                    handleStorageFetchFailure(dl, refusal)
+                })
             })
         }
 
@@ -3421,6 +3637,10 @@ Item {
 
     function finishBasecampDownload(dl) {
         if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (dl.route) {
+            if (dl.bgUpdate) dl.bgUpdate.fetchRoute = Logic.mergeFetchRoute(dl.bgUpdate.fetchRoute, dl.route)
+            else noteFetchRoute(dl.tabId, dl.navSeq, dl.route)
+        }
         var looksSvg = dl.purpose === "asset" && dl.assetKind === "image" && (
             Logic.isSvgPath(dl.path) ||
             dl.isSniffedSvg ||
@@ -4108,10 +4328,12 @@ Item {
         var navSeq = root.activeNavSeq
         resolveSameSiteMediaEntry(trackPath, tabId, navSeq, function(entry) {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-            var start = function() {
-                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, "captions", String(entry.size || 0)], function(info) {
+            var fetchWithRoute = function(route) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, "captions", String(entry.size || 0), route === "private" ? "true" : "false"], function(info) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     if (info && info.done) {
+                        if (info.mode !== "reused") noteFetchRoute(tabId, navSeq, route)
                         showVerifiedCaptions(trackPath, info.vtt_text ? String(info.vtt_text) : "")
                         return
                     }
@@ -4127,6 +4349,8 @@ Item {
                             size: Number(entry.size || 0),
                             tabId: tabId,
                             navSeq: navSeq,
+                            route: route,
+                            retryDirect: route === "private" ? function() { fetchWithRoute("direct") } : null,
                             startedAt: Date.now()
                         })
                         if (!mediaSweepTimer.running) mediaSweepTimer.start()
@@ -4135,8 +4359,19 @@ Item {
                     captionsFailed("Unexpected reply from the browser core.")
                 }, function(errMsg) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (route === "private" && !privateOnlyFetch && Logic.isRouteFailureDetail(errMsg)) {
+                        markMixDown("captions: " + String(errMsg || ""))
+                        fetchWithRoute("direct")
+                        return
+                    }
                     captionsFailed(String(errMsg || "Could not load the captions."))
                 }, 60000)
+            }
+            var start = function() {
+                withStorageRoute(entry.cid, fetchWithRoute, function(refusal) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    captionsFailed(refusal)
+                })
             }
             if (storageBackend === "basecamp") ensurePeersThen(tabId, navSeq, start)
             else start()
@@ -4225,11 +4460,12 @@ Item {
                 setMediaState(srcPath, { status: "error", size: knownSize, error: capCheck.message })
                 return
             }
-            var startCoreFetch = function() {
+            var fetchWithRoute = function(route) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize)], function(info) {
+                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize), route === "private" ? "true" : "false"], function(info) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     if (info && info.done) {
+                        if (info.mode !== "reused") noteFetchRoute(tabId, navSeq, route)
                         openVerifiedMedia(srcPath, info, tabId, navSeq)
                         return
                     }
@@ -4245,6 +4481,8 @@ Item {
                             size: knownSize,
                             tabId: tabId,
                             navSeq: navSeq,
+                            route: route,
+                            retryDirect: route === "private" ? function() { fetchWithRoute("direct") } : null,
                             startedAt: Date.now()
                         })
                         if (!mediaSweepTimer.running) mediaSweepTimer.start()
@@ -4253,8 +4491,19 @@ Item {
                     setMediaState(srcPath, { status: "error", error: "Unexpected media fetch reply from core." })
                 }, function(errMsg) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (route === "private" && !privateOnlyFetch && Logic.isRouteFailureDetail(errMsg)) {
+                        markMixDown("media: " + String(errMsg || ""))
+                        fetchWithRoute("direct")
+                        return
+                    }
                     setMediaState(srcPath, { status: "error", error: String(errMsg || "Media fetch failed.") })
                 }, 120000)
+            }
+            var startCoreFetch = function() {
+                withStorageRoute(entry.cid, fetchWithRoute, function(refusal) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    setMediaState(srcPath, { status: "error", error: refusal })
+                })
             }
             if (storageBackend === "basecamp") {
                 ensurePeersThen(tabId, navSeq, startCoreFetch)
@@ -5330,7 +5579,7 @@ Item {
                                 id: verBadge
                                 visible: root.activeBadge.visible
                                 readonly property bool big: (root.badgeExpanded || activeFocus) && root.activeBadge.verified
-                                implicitWidth: (root.activeBadge.verified && !big) ? px(20) : verTxt.implicitWidth + px(14)
+                                implicitWidth: (root.activeBadge.verified && !big && !root.activeBadge.direct) ? px(20) : verTxt.implicitWidth + px(14)
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
@@ -6474,6 +6723,46 @@ Item {
                                     Accessible.focused: activeFocus
                                 }
                             }
+                        }
+                        // 0.4.11: Only fetch privately (Mix), off by default.
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: root.px(8)
+                            Rectangle {
+                                id: privateOnlyToggle
+                                width: root.px(16); height: root.px(16); radius: root.px(3)
+                                color: root.privateOnlyFetch ? root.brass : root.slate
+                                border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setPrivateOnlyFetch(!root.privateOnlyFetch); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setPrivateOnlyFetch(!root.privateOnlyFetch); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setPrivateOnlyFetch(!root.privateOnlyFetch); event.accepted = true }
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.checkable: true
+                                Accessible.checked: root.privateOnlyFetch
+                                Accessible.name: "Only fetch privately (Mix)"
+                                Accessible.description: "Off by default. When on, the browser never fetches directly, so sites do not load while Mix can't be reached."
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setPrivateOnlyFetch(!root.privateOnlyFetch)
+                                Accessible.onToggleAction: root.setPrivateOnlyFetch(!root.privateOnlyFetch)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: root.privateOnlyFetch ? "✓" : ""; color: root.slate; font.bold: true; font.pixelSize: root.px(11); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setPrivateOnlyFetch(!root.privateOnlyFetch) }
+                            }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: root.px(11)
+                                textFormat: Text.PlainText
+                                text: "Only fetch privately (Mix) (off by default)"
+                                Accessible.ignored: true
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setPrivateOnlyFetch(!root.privateOnlyFetch) }
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
+                            textFormat: Text.PlainText
+                            text: "The browser first tries the private route (Mix), which hides which site you open from the peers your Storage node is connected to. If Mix can't be reached, it fetches directly: those peers can then see which site you opened, and the page says \"Fetched directly\". Turn this on to never fetch directly; while Mix can't be reached, sites then show \"Private route unavailable\" and do not load."
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                         // Round 3 Finding 4: the built-in seed peer can be switched off (on by default).
                         RowLayout {
@@ -7927,6 +8216,26 @@ Item {
                                             : "Unverified (no verified SHA-256 commitment loaded)")
                                     Accessible.role: root.activeBadge.verified ? Accessible.StaticText : Accessible.AlertMessage
                                     Accessible.name: text
+                                }
+                                // 0.4.11: how the files of this page were fetched (private route or direct).
+                                Text {
+                                    id: fetchRouteLine
+                                    visible: root.activeFetchRoute.visible
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.ink
+                                    font.bold: true; font.pixelSize: px(12)
+                                    text: root.activeFetchRoute.text
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text + (root.activeFetchRoute.detail ? (". " + root.activeFetchRoute.detail) : "")
+                                }
+                                Text {
+                                    visible: root.activeFetchRoute.visible && root.activeFetchRoute.detail.length > 0
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: root.ink; font.pixelSize: px(11)
+                                    text: root.activeFetchRoute.detail
+                                    Accessible.ignored: true
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
