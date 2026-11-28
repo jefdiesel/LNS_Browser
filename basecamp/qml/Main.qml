@@ -1163,6 +1163,7 @@ Item {
             return
         }
         var shouldPush = recordHistory === undefined ? true : recordHistory
+        rawUrl = Logic.addressInput(rawUrl)
         var parsed = Logic.parseUrl(rawUrl)
         if (!parsed.ok) {
             problem = parsed.error
@@ -1292,6 +1293,12 @@ Item {
     function handleStaticLinkActivated(rawHref) {
         var s = String(rawHref || "").trim()
         if (!s) return
+        // https://<name>.lnsweb.online/... (or .nameswallet.app) is an LNS site: open it here as lns://<name>/...
+        var gw = Logic.gatewayLinkToLns(s)
+        if (gw) {
+            navigateInActiveTab(gw, true)
+            return
+        }
         if (Logic.isExternalHttpsUrl(s)) {
             pendingExternalUrl = s
             return

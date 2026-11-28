@@ -456,6 +456,61 @@ export function isValidName(name) {
   return NAME_RE.test(String(name || ""));
 }
 
+// ---------------------------------------------------------------------------
+// https gateway links to LNS sites (Jef, 2026-11-28)
+// ---------------------------------------------------------------------------
+
+/** Domains the public https gateway serves LNS sites on, as `https://<name>.<domain>/` (nameswallet.app redirects). */
+export const GATEWAY_DOMAINS = ["lnsweb.online", "nameswallet.app"];
+
+/** Hosts on those domains that are not LNS sites: lns-gateway's RESERVED_LABELS (reserved.mjs, 2026-11-28). */
+export const GATEWAY_RESERVED_LABELS = [
+  "www", "mail", "smtp", "imap", "pop", "mx", "ns", "ns1", "ns2", "dns", "ftp", "cdn", "static", "assets",
+  "media", "proxy", "gateway", "gw", "tunnel", "origin", "edge", "cache", "api", "rpc", "ws", "status",
+  "health", "metrics", "admin", "root", "system", "internal", "localhost", "autoconfig", "autodiscover",
+  "wpad", "mta-sts", "bimi", "abuse", "report", "legal", "dmca", "terms", "privacy", "security", "trust",
+  "safety", "help", "support", "contact", "billing", "login", "signin", "auth", "oauth", "sso", "account",
+  "verify", "official", "claim", "claims", "airdrop", "airdrops", "giveaway", "reward", "rewards", "bonus",
+  "refund", "refunds", "download", "downloads", "recovery", "recover", "restore", "backup", "seed",
+  "seedphrase", "unlock", "validate", "validation", "verification", "migrate", "migration", "sync",
+  "connect", "walletconnect", "kyc", "presale", "whitelist", "allowlist", "update", "updates", "release",
+  "releases", "storage", "files", "staging", "docs", "blog", "beta", "lez"
+];
+
+/**
+ * `https://vest.lnsweb.online/docs/` (or `.nameswallet.app`) as `lns://vest/docs/`, or "" when the link is not one
+ * LNS site on a gateway domain: other domains, the bare domain, two labels, reserved hosts (`lez`, `www`, ...),
+ * `xn--` and `--` labels (the gateway's subname form, which this browser does not open), a port or user info,
+ * plain http, an invalid name, or the gateway's own `/.lns/` paths. The query is dropped; path and fragment are kept.
+ */
+export function gatewayLinkToLns(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s || s.length > 2048 || !/^[\x21-\x7e]+$/.test(s)) return "";
+  const m = /^https:\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(s);
+  if (!m) return "";
+  const authority = m[1];
+  if (!authority || authority.indexOf("@") !== -1 || authority.indexOf(":") !== -1) return "";
+  const host = authority.toLowerCase();
+  for (let i = 0; i < GATEWAY_DOMAINS.length; i++) {
+    const suffix = "." + GATEWAY_DOMAINS[i];
+    if (host.length <= suffix.length || host.slice(host.length - suffix.length) !== suffix) continue;
+    const label = host.slice(0, host.length - suffix.length);
+    if (label.indexOf(".") !== -1 || label.indexOf("--") !== -1) return "";
+    if (GATEWAY_RESERVED_LABELS.indexOf(label) !== -1 || !NAME_RE.test(label)) return "";
+    const path = m[2] || "";
+    if (path.indexOf("/.lns/") === 0) return "";
+    const frag = m[4] || "";
+    const out = "lns://" + label + (path === "/" ? "" : path) + frag;
+    return parseUrl(out).ok ? out : "";
+  }
+  return "";
+}
+
+/** What the address bar (or a link) opens: a gateway https address becomes its lns:// one; anything else as given. */
+export function addressInput(raw) {
+  return gatewayLinkToLns(raw) || String(raw == null ? "" : raw);
+}
+
 export function isExternalHttpsUrl(raw) {
   const s = String(raw || "").trim();
   if (s.length < 12 || s.length > 1024) return false;

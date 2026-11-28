@@ -223,6 +223,7 @@ import {
   STORAGE_PEER_REDIAL_MS,
   storagePeersKey,
 } from "./qml/logic.mjs";
+import { addressInput, gatewayLinkToLns } from "./qml/logic.mjs";
 import {
   A11Y_TEXT_NAME_MAX,
   computeEnsureVisibleX,
@@ -4217,4 +4218,40 @@ test("media QML invariants: system player only, no autoplay, no animations, acce
   assert.ok(!resetFn.includes("cleanupMediaTempFiles"), "navigation does not delete a copy the player may have open");
   assert.ok(mainSrc.includes('text: "Media size limit"') && mainSrc.includes("max_media_mb"), "Settings exposes configurable media size cap");
   assert.ok(mainSrc.includes("TextEdit {") && mainSrc.includes("textFormat: TextEdit.PlainText"), "captions are shown as plain text");
+});
+
+test("gateway https links to LNS sites open inside as lns:// (Jef, 2026-11-28)", () => {
+  const cases = {
+    "https://vest.lnsweb.online/": "lns://vest",
+    "https://vest.lnsweb.online": "lns://vest",
+    "https://Vest.nameswallet.app/docs/start.html#top": "lns://vest/docs/start.html#top",
+    "https://tokens.nameswallet.app/browser/?ref=x": "lns://tokens/browser/",
+  };
+  for (const [url, lns] of Object.entries(cases)) {
+    assert.equal(gatewayLinkToLns(url), lns, url);
+    assert.equal(addressInput(url), lns, url);
+  }
+  for (const url of [
+    "https://lez.nameswallet.app/",
+    "https://www.nameswallet.app/",
+    "https://abuse.lnsweb.online/",
+    "https://nameswallet.app/apps/",
+    "https://lnsweb.online/",
+    "https://a.b.lnsweb.online/",
+    "https://evil-lnsweb.online/",
+    "https://vest.lnsweb.online.evil.com/",
+    "https://vest.lnsweb.online:8443/",
+    "https://user@vest.lnsweb.online/",
+    "https://vest.lnsweb.online/.lns/raw/zDvZRwzkxAgm61SbYoYUPYc2MdbqKWMQVjiyftVC8aCeTVGrN4mr",
+    "https://xn--80ak6aa92e.lnsweb.online/",
+    "https://blog--alice.lnsweb.online/",
+    "https://bad_name.lnsweb.online/",
+    "http://vest.lnsweb.online/",
+    "https://github.com/jefdiesel",
+    "lns://vest",
+  ]) {
+    assert.equal(gatewayLinkToLns(url), "", url);
+    assert.equal(addressInput(url), url, url);
+  }
+  assert.equal(addressInput("alice"), "alice");
 });
