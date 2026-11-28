@@ -2460,6 +2460,7 @@ test("Storage Round: built-in seed peer used only when setting is empty; user li
     DEFAULT_STORAGE_SEED_PEERS[0],
     "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173",
   );
+  assert.ok(!/\/ip[46]\//.test(DEFAULT_STORAGE_SEED_PEERS.join(" ")), "the seed peer is named by host, never by IP");
 
   // Empty or comments-only setting -> uses default seed peer
   for (const emptyInput of ["", "   \n\n  ", "# just a comment\n"]) {

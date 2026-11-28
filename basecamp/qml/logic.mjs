@@ -49,6 +49,8 @@ export const DEFAULT_FAVORITES = [
   { url: "lns://helloworld", title: "Hello World", name: "helloworld" },
 ];
 
+// The built-in seed peer is named by host (a DNS-only record), never by IP. Logos Storage can't
+// dial /dns4/ addresses itself, so the core (storage_connect_peer) resolves the host at each dial.
 export const DEFAULT_STORAGE_SEED_PEERS = [
   "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173",
 ];

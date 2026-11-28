@@ -720,9 +720,117 @@ pub(crate) fn is_safe_external_https_url(url: &str) -> bool {
     true
 }
 
+/// The built-in seed peer is named by host, not by IP address: `seed.lnsweb.online` (a DNS-only
+/// record), so the node can move without a new browser release.
 const DEFAULT_STORAGE_SEED_PEER: &str =
     "16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio /dns4/seed.lnsweb.online/tcp/8173";
 const STORAGE_CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Upper bound for one host lookup before a dial (the QML side gives the whole dial 12 s).
+const STORAGE_DNS_RESOLVE_TIMEOUT_SECS: u64 = 5;
+
+/// A `/dns/<host>/…`, `/dns4/<host>/…` or `/dns6/<host>/…` multiaddr, split into its parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnsMultiaddr {
+    host: String,
+    /// `None` = `/dns` (either family), `Some(false)` = `/dns4`, `Some(true)` = `/dns6`.
+    want_v6: Option<bool>,
+    /// Everything after the host, e.g. `/tcp/8173` or `/tcp/8173/p2p/<id>`.
+    rest: String,
+}
+
+/// Parses a DNS multiaddr. `None` for anything else (an `/ip4/…` address is passed on unchanged).
+fn parse_dns_multiaddr(addr: &str) -> Option<DnsMultiaddr> {
+    let tail = addr.strip_prefix('/')?;
+    let (proto, tail) = tail.split_once('/')?;
+    let want_v6 = match proto {
+        "dns" => None,
+        "dns4" => Some(false),
+        "dns6" => Some(true),
+        _ => return None,
+    };
+    let (host, rest) = match tail.split_once('/') {
+        Some((h, r)) => (h, format!("/{r}")),
+        None => (tail, String::new()),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !host_ok {
+        return None;
+    }
+    Some(DnsMultiaddr { host: host.to_ascii_lowercase(), want_v6, rest })
+}
+
+/// Logos Storage (v0.5.3 in Basecamp 0.3.2, and 0.6.0-rc1) builds its libp2p switch without a name
+/// resolver, so it cannot dial a `/dns4/…` address ("Can't resolve DNS multiaddress without
+/// NameResolver"). The core therefore resolves DNS multiaddrs itself, at every dial (so a changed
+/// address is picked up on the next redial), and hands Storage plain `/ip4/…` / `/ip6/…` addresses.
+/// Other addresses pass through unchanged. `resolve` is injected so the tests need no network.
+fn resolve_storage_multiaddrs<F>(addrs: &[String], mut resolve: F) -> Result<Vec<String>, String>
+where
+    F: FnMut(&str) -> Result<Vec<std::net::IpAddr>, String>,
+{
+    let mut out: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for addr in addrs {
+        let Some(dns) = parse_dns_multiaddr(addr) else {
+            if !out.contains(addr) {
+                out.push(addr.clone());
+            }
+            continue;
+        };
+        match resolve(&dns.host) {
+            Ok(ips) => {
+                let before = out.len();
+                for ip in ips {
+                    let (proto, wanted) = match ip {
+                        std::net::IpAddr::V4(_) => ("ip4", dns.want_v6 != Some(true)),
+                        std::net::IpAddr::V6(_) => ("ip6", dns.want_v6 != Some(false)),
+                    };
+                    let mapped = format!("/{proto}/{ip}{}", dns.rest);
+                    if wanted && !out.contains(&mapped) {
+                        out.push(mapped);
+                    }
+                }
+                if out.len() == before {
+                    failures.push(format!("`{}` has no {} address", dns.host, match dns.want_v6 {
+                        Some(true) => "IPv6",
+                        Some(false) => "IPv4",
+                        None => "IP",
+                    }));
+                }
+            }
+            Err(e) => failures.push(format!("could not look up `{}`: {e}", dns.host)),
+        }
+    }
+    if out.is_empty() {
+        return Err(if failures.is_empty() {
+            "no address to dial".to_owned()
+        } else {
+            failures.join("; ")
+        });
+    }
+    Ok(out)
+}
+
+/// The system resolver (getaddrinfo), bounded by `STORAGE_DNS_RESOLVE_TIMEOUT_SECS`.
+fn system_resolve_host(host: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = host.to_owned();
+    std::thread::spawn(move || {
+        let res = (target.as_str(), 0u16)
+            .to_socket_addrs()
+            .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(STORAGE_DNS_RESOLVE_TIMEOUT_SECS)) {
+        Ok(res) => res,
+        Err(_) => Err(format!("no answer in {STORAGE_DNS_RESOLVE_TIMEOUT_SECS} s")),
+    }
+}
 const STORAGE_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const STORAGE_UPLOAD_TIMEOUT_SECS: u64 = 30;
 
@@ -745,7 +853,7 @@ fn effective_storage_peers(configured: &[String], use_default_seed_peer: bool) -
 }
 
 /// Short Settings text: what using the built-in seed peer means for privacy.
-const DEFAULT_SEED_PEER_PRIVACY_NOTE: &str = "While the built-in seed peer is in use, that node sees your IP address and which files you fetch from Logos Storage. Turn it off in Settings to use only your own peers or Storage's own peer discovery.";
+const DEFAULT_SEED_PEER_PRIVACY_NOTE: &str = "While the built-in seed peer is in use, that node sees your IP address and which files you fetch from Logos Storage, and your DNS resolver sees a lookup of its host name, seed.lnsweb.online. Turn it off in Settings to use only your own peers or Storage's own peer discovery.";
 
 /// Security (Round 3 Finding 3): every `~/.config/lns-browser/*.json` file is written atomically
 /// (private temp file in the same directory + rename) with owner-only `0600` permissions, and a
@@ -2987,7 +3095,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 return err(format!("invalid multiaddr `{addr}`"));
             }
         }
-        match invoke_storage_module("connect", &json!([clean_id, addrs])) {
+        // Storage cannot dial `/dns4/…` addresses itself: resolve them here (see resolve_storage_multiaddrs).
+        let dial_addrs = match resolve_storage_multiaddrs(&addrs, system_resolve_host) {
+            Ok(list) => list,
+            Err(e) => return err(format!("could not resolve the address of storage peer `{clean_id}`: {e}")),
+        };
+        match invoke_storage_module("connect", &json!([clean_id, dial_addrs])) {
             Ok(reply) => {
                 if reply["success"].as_bool() == Some(false) {
                     let detail = reply["error"]
@@ -3001,6 +3114,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
                     "sent": true,
                     "peer_id": clean_id,
                     "addrs": addrs,
+                    "dialed_addrs": dial_addrs,
                     "reply": reply,
                 }))
             }
@@ -5629,6 +5743,7 @@ mod tests {
         );
         assert!(DEFAULT_STORAGE_SEED_PEER.contains("16Uiu2HAmV94WU11PJqTHQJ5zaMmo4phh8M6ZQkEnBmSE2xE2uJio"));
         assert!(DEFAULT_STORAGE_SEED_PEER.contains("/dns4/seed.lnsweb.online/tcp/8173"));
+        assert!(!DEFAULT_STORAGE_SEED_PEER.contains("/ip4/"), "the seed peer is named by host, never by IP");
 
         // 2. User's own peer list completely replaces the default seed peer
         let custom_peer =
@@ -5831,6 +5946,66 @@ mod tests {
     }
 
     #[test]
+    fn seed_host_dns_multiaddrs_are_resolved_before_the_dial() {
+        use std::net::IpAddr;
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        let fake = |host: &str| -> Result<Vec<IpAddr>, String> {
+            match host {
+                "seed.lnsweb.online" => Ok(vec![v4, v6]),
+                "v6only.example" => Ok(vec![v6]),
+                _ => Err("not found".to_owned()),
+            }
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // The built-in seed peer: /dns4 keeps only IPv4, the rest of the address is kept.
+        let seed_addr = DEFAULT_STORAGE_SEED_PEER.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            resolve_storage_multiaddrs(&s(&[seed_addr]), fake).unwrap(),
+            s(&["/ip4/203.0.113.7/tcp/8173"])
+        );
+        // /dns gives both families, /dns6 only IPv6; a /p2p suffix stays on.
+        assert_eq!(
+            resolve_storage_multiaddrs(&s(&["/dns/seed.lnsweb.online/tcp/1/p2p/16Uiu2HAmX"]), fake).unwrap(),
+            s(&["/ip4/203.0.113.7/tcp/1/p2p/16Uiu2HAmX", "/ip6/2001:db8::7/tcp/1/p2p/16Uiu2HAmX"])
+        );
+        assert_eq!(
+            resolve_storage_multiaddrs(&s(&["/dns6/SEED.lnsweb.online/udp/9"]), fake).unwrap(),
+            s(&["/ip6/2001:db8::7/udp/9"])
+        );
+        // IP addresses pass through untouched (and the resolver is not asked).
+        let mut asked = 0;
+        assert_eq!(
+            resolve_storage_multiaddrs(&s(&["/ip4/10.0.0.5/tcp/8070", "/ip4/10.0.0.5/tcp/8070"]), |_| {
+                asked += 1;
+                Ok(vec![])
+            })
+            .unwrap(),
+            s(&["/ip4/10.0.0.5/tcp/8070"])
+        );
+        assert_eq!(asked, 0);
+        // One unresolvable host next to a good address: the good one is dialled.
+        assert_eq!(
+            resolve_storage_multiaddrs(&s(&["/dns4/nope.example/tcp/1", "/ip4/10.0.0.5/tcp/8070"]), fake).unwrap(),
+            s(&["/ip4/10.0.0.5/tcp/8070"])
+        );
+        // Nothing left to dial: a clear error, never a fallback IP.
+        let e = resolve_storage_multiaddrs(&s(&["/dns4/nope.example/tcp/1"]), fake).unwrap_err();
+        assert!(e.contains("could not look up `nope.example`"), "{e}");
+        let e = resolve_storage_multiaddrs(&s(&["/dns4/v6only.example/tcp/1"]), fake).unwrap_err();
+        assert!(e.contains("has no IPv4 address"), "{e}");
+        // Not a DNS multiaddr (bad host): passed on as is, Storage refuses it as before.
+        assert_eq!(parse_dns_multiaddr("/dns4/bad_host!/tcp/1"), None);
+        assert_eq!(parse_dns_multiaddr("/dns4//tcp/1"), None);
+        assert_eq!(parse_dns_multiaddr("/ip4/1.2.3.4/tcp/1"), None);
+        assert_eq!(
+            parse_dns_multiaddr("/dns4/seed.lnsweb.online"),
+            Some(DnsMultiaddr { host: "seed.lnsweb.online".into(), want_v6: Some(false), rest: String::new() })
+        );
+    }
+
+    #[test]
     fn round3_finding4_builtin_seed_peer_toggle_defaults_on_and_persists() {
         let (mut m, base) = round3_test_browser("f4");
         let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();
@@ -5840,6 +6015,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("which files you fetch from Logos Storage"));
+        assert!(cfg0["value"]["default_seed_peer_note"].as_str().unwrap().contains("seed.lnsweb.online"));
 
         let off: Value = serde_json::from_str(&m.config_set(json!({ "use_default_seed_peer": false }).to_string())).unwrap();
         assert_eq!(off["success"], true);

@@ -6862,7 +6862,7 @@ Item {
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(11)
                             textFormat: Text.PlainText
-                            text: "The seed peer is a single fixed node. While it is in use, that node sees your IP address and which files you fetch from Logos Storage (pages are still checked against their SHA-256, so it cannot change what you see). With it off and no peers of your own, Storage finds peers by itself, which can be slower. Turning it off stops new dials at once; a connection already open stays until Basecamp's Storage node restarts."
+                            text: "The seed peer is a single fixed node, found by looking up seed.lnsweb.online through your DNS resolver. While it is in use, that node sees your IP address and which files you fetch from Logos Storage (pages are still checked against their SHA-256, so it cannot change what you see). With it off and no peers of your own, Storage finds peers by itself, which can be slower. Turning it off stops new dials at once; a connection already open stays until Basecamp's Storage node restarts."
                             Accessible.role: Accessible.StaticText
                             Accessible.name: text
                         }
