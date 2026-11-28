@@ -263,7 +263,7 @@ export function resolveEffectiveStoragePeers(rawText, useDefaultSeed) {
 export const MIX_PROBE_TIMEOUT_MS = 8000;
 export const MIX_DOWN_REMEMBER_MS = 120000;
 export const FETCHED_DIRECTLY_TEXT = "Fetched directly: connected peers can see which site you opened";
-export const FETCHED_PRIVATELY_TEXT = "Fetched privately through Mix";
+export const FETCHED_PRIVATELY_TEXT = "Fetched privately: through Mix, or from this computer's own Storage node";
 export const PRIVATE_ROUTE_UNAVAILABLE_TEXT = "Private route unavailable";
 export const PRIVATE_ONLY_SETTING_LABEL = "Only fetch privately (Mix)";
 

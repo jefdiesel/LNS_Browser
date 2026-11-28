@@ -4312,7 +4312,7 @@ test("0.4.11 fetch route: private (Mix) first, labelled direct fallback, Only fe
   assert.ok(det.detail.includes("Only fetch privately (Mix)"));
   const privTab = Object.assign({}, directTab, { fetchRoute: "private" });
   assert.deepEqual(formatBadgeState(privTab, false), { visible: true, verified: true, label: "✓" });
-  assert.equal(formatFetchRouteDetails(privTab).text, "Fetched privately through Mix");
+  assert.equal(formatFetchRouteDetails(privTab).text, "Fetched privately: through Mix, or from this computer's own Storage node");
   // Nothing fetched (cache only) or an on-chain page: no route line, no DIRECT badge.
   assert.equal(formatFetchRouteDetails(Object.assign({}, directTab, { fetchRoute: "" })).visible, false);
   const onChain = Object.assign({}, directTab, { mode: "onchain-page", onChainVerified: true });
