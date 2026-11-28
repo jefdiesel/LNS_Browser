@@ -4953,6 +4953,18 @@ export function patchStaticTreeImages(node, imageMap) {
           });
           f.changed = true;
         }
+      } else if (cur.kind === "media" && cur.poster_path && !cur.poster_file_url) {
+        const mappedPoster = safeMapGet(imageMap, String(cur.poster_path));
+        let posterUrl = "";
+        if (mappedPoster && typeof mappedPoster === "object" && typeof mappedPoster.file_url === "string" && mappedPoster.file_url.indexOf("file://") === 0) {
+          posterUrl = mappedPoster.file_url;
+        } else if (typeof mappedPoster === "string" && mappedPoster.indexOf("file://") === 0) {
+          posterUrl = mappedPoster;
+        }
+        if (posterUrl) {
+          nextNode = Object.assign({}, cur, { poster_file_url: posterUrl });
+          f.changed = true;
+        }
       }
       f.nextNode = nextNode;
       f.nextSummary = nextNode.summary || null;
@@ -5656,7 +5668,7 @@ export function extractNodePlainText(node, maxLen) {
       continue;
     }
 
-    if (n.kind === "image" || n.kind === "svg") {
+    if (n.kind === "image" || n.kind === "svg" || n.kind === "media") {
       const label = sanitizeDisplayText(n.aria_label || n.alt || "", limit);
       if (label) {
         parts.push(label);
@@ -6052,6 +6064,29 @@ function computeNodeAccessibleInfoBase(node, opts) {
         : "Image not shown (outside this site or not a supported image)";
     }
     return blockedInfo;
+  }
+
+  // 4b. Media nodes (<video> / <audio>)
+  if (kind === "media") {
+    const isAudio = tag === "audio";
+    const typeLabel = isAudio ? "Audio" : "Video";
+    const label = mediaDisplayLabel(node);
+    const descParts = [];
+    if (node.blocked) {
+      descParts.push(sanitizeDisplayText(node.media_refusal_reason || "Media refused (same-site files only)", 200));
+    } else {
+      if (Number(node.file_size) > 0) descParts.push(formatMediaSize(Number(node.file_size)));
+      descParts.push("Play opens the verified file in your computer's player");
+    }
+    return {
+      roleKey: "grouping",
+      name: label || typeLabel,
+      description: descParts.join(" · "),
+      ignored: false,
+      headingLevel: 0,
+      isLink: false,
+      isButton: false,
+    };
   }
 
   // 5. Links (box link or single-link text node whose href is not already handled by parent box)
@@ -7374,6 +7409,22 @@ function flattenSubtreeToReadingBlocks(rootNode, stripChrome, budget, detailsDep
       continue;
     }
 
+    // 2b. Media (<video> / <audio>): summarized cleanly in Reading View
+    if (kind === "media") {
+      const isAudio = tag === "audio";
+      const typeWord = isAudio ? "Audio" : "Video";
+      const label = mediaDisplayLabel(n);
+      const sizeBit = Number(n.file_size) > 0 ? (" (" + formatMediaSize(Number(n.file_size)) + ")") : "";
+      const summaryLine = "[" + typeWord + ": " + label + sizeBit + (n.blocked ? " — not shown" : " — leave Reading View to play it") + "]";
+      const runs = [{ text: summaryLine, href: null, aria_label: null, font_weight: 400, font_style: "italic", text_decoration: "none", is_br: false, is_code: false }];
+      const mBlock = buildTextLikeReadingBlock("paragraph", "p", n, runs, "", cur.inQuote, {});
+      if (mBlock) {
+        budget.count += 1;
+        blocks.push(mBlock);
+      }
+      continue;
+    }
+
     // 3. Table simplified to rows
     if (kind === "table") {
       const rowBlocks = buildReadingTableRowBlocks(n, effectiveHref, cur.inQuote, budget);
@@ -7767,4 +7818,422 @@ export function countReadingBlocksMatches(blocks, query) {
     pos = idx + q.length;
   }
   return count;
+}
+
+// ── Verified Same-Site Media (<video> / <audio>) & WebVTT Captions ─────────
+
+export const DEFAULT_MAX_MEDIA_MB = 50;
+export const MIN_MAX_MEDIA_MB = 1;
+export const MAX_MAX_MEDIA_MB = 500;
+export const MAX_VTT_BYTES = 512 * 1024;
+export const MAX_VTT_CUES = 5000;
+export const STAGED_MEDIA_TIMEOUT_MS = 180000;
+
+export function clampMaxMediaMb(mb) {
+  const n = Math.round(Number(mb));
+  if (!isFinite(n) || n <= 0) return DEFAULT_MAX_MEDIA_MB;
+  if (n < MIN_MAX_MEDIA_MB) return MIN_MAX_MEDIA_MB;
+  if (n > MAX_MAX_MEDIA_MB) return MAX_MAX_MEDIA_MB;
+  return n;
+}
+
+export function maxMediaBytesFromMb(mb) {
+  return clampMaxMediaMb(mb) * 1024 * 1024;
+}
+
+export function maxMediaMbFromConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return DEFAULT_MAX_MEDIA_MB;
+  if (cfg.max_media_mb === undefined || cfg.max_media_mb === null) return DEFAULT_MAX_MEDIA_MB;
+  return clampMaxMediaMb(cfg.max_media_mb);
+}
+
+export function formatMediaSize(bytes) {
+  const n = Number(bytes);
+  if (!isFinite(n) || n < 0) return "";
+  if (n === 0) return "0 B";
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+
+export function formatMediaTime(ms) {
+  const totalSec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad2 = function(v) { return v < 10 ? ("0" + v) : String(v); };
+  if (hours > 0) return hours + ":" + pad2(mins) + ":" + pad2(secs);
+  return mins + ":" + pad2(secs);
+}
+
+/**
+ * Returns true strictly for normalized same-site paths (`/media/clip.mp4`).
+ * Rejects external URLs, protocol-relative URLs, `cid://`, `data:`, `file:`,
+ * `javascript:`, traversal segments, and BiDi/control characters.
+ */
+export function isSameSiteMediaPath(rawPath) {
+  if (typeof rawPath !== "string") return false;
+  const s = rawPath.trim();
+  if (!s || s.charAt(0) !== "/" || s.indexOf("//") === 0) return false;
+  if (s.indexOf("\\") !== -1 || s.indexOf("://") !== -1) return false;
+  if (/[?#]/.test(s)) return false;
+  const lower = s.toLowerCase();
+  if (lower.indexOf("javascript:") !== -1 || lower.indexOf("data:") !== -1 || lower.indexOf("cid:") !== -1) return false;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f) return false;
+  }
+  const segs = s.split("/");
+  for (let j = 0; j < segs.length; j++) {
+    if (segs[j] === "." || segs[j] === "..") return false;
+  }
+  return s.length > 1;
+}
+
+export function checkMediaSizeCap(fileSizeBytes, maxMediaMb) {
+  const capMb = clampMaxMediaMb(maxMediaMb);
+  const capBytes = capMb * 1024 * 1024;
+  const size = Number(fileSizeBytes);
+  if (!isFinite(size) || size <= 0) {
+    return { allowed: true, known: false, sizeBytes: 0, capBytes: capBytes, capMb: capMb, message: "" };
+  }
+  if (size > capBytes) {
+    return {
+      allowed: false,
+      known: true,
+      sizeBytes: size,
+      capBytes: capBytes,
+      capMb: capMb,
+      message: "Media file (" + formatMediaSize(size) + ") exceeds the " + capMb + " MB size limit. Raise the limit in Settings to play it."
+    };
+  }
+  return { allowed: true, known: true, sizeBytes: size, capBytes: capBytes, capMb: capMb, message: "" };
+}
+
+export function mediaDisplayLabel(node) {
+  if (!node || typeof node !== "object") return "Media";
+  const isAudio = String(node.tag || "").toLowerCase() === "audio";
+  // aria-label, then title (the core puts title into aria_label), then the file name. The
+  // fallback text inside <video> is for browsers that cannot play, so it is not a title.
+  const named = sanitizeDisplayText(node.aria_label || "", 200);
+  if (named) return named;
+  const srcPath = String(node.src_path || "").trim();
+  if (srcPath) {
+    const parts = srcPath.split("/");
+    const base = sanitizeDisplayText(parts[parts.length - 1] || "", 120);
+    if (base) return base;
+  }
+  return isAudio ? "Audio" : "Video";
+}
+
+export function selectDefaultCaptionTrack(nodeOrTracks) {
+  const tracks = Array.isArray(nodeOrTracks)
+    ? nodeOrTracks
+    : (nodeOrTracks && Array.isArray(nodeOrTracks.media_tracks) ? nodeOrTracks.media_tracks : []);
+  if (tracks.length === 0) return null;
+  let firstCaptions = null;
+  for (let i = 0; i < tracks.length; i++) {
+    const tr = tracks[i];
+    if (!tr || !isSameSiteMediaPath(tr.src_path)) continue;
+    const k = String(tr.kind || "captions").toLowerCase();
+    if (k !== "captions" && k !== "subtitles") continue;
+    if (tr["default"] || tr.is_default) return tr;
+    if (!firstCaptions) firstCaptions = tr;
+  }
+  return firstCaptions;
+}
+
+/**
+ * Everything the media card shows and says. States: idle, loading (fetch + SHA-256 check),
+ * opening (handing the checked copy to the system player), opened, error. Play opens the
+ * verified file in the computer's own player; the browser has no player of its own.
+ */
+export function formatMediaPlaceholderA11y(node, mediaState, maxMediaMb) {
+  const isAudio = Boolean(node && String(node.tag || "").toLowerCase() === "audio");
+  const kindWord = isAudio ? "audio" : "video";
+  const label = mediaDisplayLabel(node);
+  const srcPath = (node && typeof node.src_path === "string") ? node.src_path.trim() : "";
+  const refusal = (node && typeof node.media_refusal_reason === "string") ? sanitizeDisplayText(node.media_refusal_reason, 200) : "";
+  const blocked = Boolean(node && node.blocked) || Boolean(refusal) || !isSameSiteMediaPath(srcPath);
+  const fileSize = Number((mediaState && mediaState.size) || (node && node.file_size) || 0);
+  const durationMs = Number((mediaState && mediaState.durationMs) || 0);
+  const cap = checkMediaSizeCap(fileSize, maxMediaMb);
+  const overCap = !blocked && !cap.allowed;
+  const canPlay = !blocked && !overCap;
+  const status = (mediaState && mediaState.status) ? String(mediaState.status) : "idle";
+
+  const facts = [];
+  if (durationMs > 0) facts.push(formatMediaTime(durationMs));
+  if (fileSize > 0) facts.push(formatMediaSize(fileSize));
+  else if (!blocked) facts.push("Size checked when you press Play (limit " + cap.capMb + " MB)");
+  const factsText = facts.join(" · ");
+
+  let statusDescription;
+  if (blocked) {
+    statusDescription = refusal || "Not shown: only files from this site can be played.";
+  } else if (overCap) {
+    statusDescription = cap.message;
+  } else if (status === "loading") {
+    statusDescription = "Downloading the whole file and checking its SHA-256 hash…";
+  } else if (status === "opening") {
+    statusDescription = "Checked. Opening it in your computer's player…";
+  } else if (status === "opened") {
+    statusDescription = "Opened in your computer's player. The file matched its SHA-256 hash.";
+  } else if (status === "error") {
+    statusDescription = sanitizeDisplayText(String((mediaState && mediaState.error) || "Could not load and check this file."), 300);
+  } else {
+    statusDescription = "Play opens the verified file in your computer's player.";
+  }
+
+  let playButtonText = "▶ Play " + kindWord;
+  if (status === "loading") playButtonText = "Checking…";
+  else if (status === "opening") playButtonText = "Opening…";
+  else if (status === "opened") playButtonText = "▶ Play again";
+  else if (status === "error") playButtonText = "Try again";
+  const sizeBit = fileSize > 0 ? (", " + formatMediaSize(fileSize)) : "";
+  const playButtonName = (status === "error" ? "Try again: play " : "Play ") + kindWord + " " + label
+    + " in your computer's player" + sizeBit;
+
+  return {
+    label: label,
+    factsText: factsText,
+    sizeText: fileSize > 0 ? formatMediaSize(fileSize) : "",
+    statusDescription: statusDescription,
+    playButtonName: playButtonName,
+    playButtonText: playButtonText,
+    status: status,
+    blocked: blocked,
+    overCap: overCap,
+    canPlay: canPlay
+  };
+}
+
+/** Parses a WebVTT timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`) into milliseconds, or -1 if invalid. */
+export function parseWebVttTimestamp(raw) {
+  if (typeof raw !== "string") return -1;
+  const s = raw.trim();
+  const m = /^(\d{2,}):(\d{2}):(\d{2})\.(\d{3})$/.exec(s);
+  if (m) {
+    const h = parseInt(m[1], 10);
+    const mi = parseInt(m[2], 10);
+    const se = parseInt(m[3], 10);
+    const ms = parseInt(m[4], 10);
+    if (mi > 59 || se > 59) return -1;
+    return (((h * 60 + mi) * 60) + se) * 1000 + ms;
+  }
+  const m2 = /^(\d{2}):(\d{2})\.(\d{3})$/.exec(s);
+  if (m2) {
+    const mi = parseInt(m2[1], 10);
+    const se = parseInt(m2[2], 10);
+    const ms = parseInt(m2[3], 10);
+    if (mi > 59 || se > 59) return -1;
+    return (mi * 60 + se) * 1000 + ms;
+  }
+  return -1;
+}
+
+/** Strips WebVTT voice/class/style tags and BiDi/control chars from cue text. */
+export function cleanVttCueText(raw) {
+  if (typeof raw !== "string") return "";
+  let s = raw.replace(/<[^>]*>/g, "");
+  s = s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lrm;/g, "")
+    .replace(/&rlm;/g, "");
+  const lines = s.split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const cleaned = sanitizeDisplayText(lines[i], 300);
+    if (cleaned) out.push(cleaned);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Parses a verified WebVTT string into `{ ok, cues: [{ startMs, endMs, text }], error }`.
+ * Strictly requires a `WEBVTT` header (optional UTF-8 BOM), skips NOTE/STYLE/REGION blocks,
+ * strips HTML/VTT markup and BiDi controls, and bounds total bytes & cue count.
+ */
+export function parseWebVtt(vttText) {
+  if (typeof vttText !== "string") {
+    return { ok: false, cues: [], error: "WebVTT captions must be text" };
+  }
+  if (vttText.length > MAX_VTT_BYTES) {
+    return { ok: false, cues: [], error: "WebVTT captions exceed size limit" };
+  }
+  let text = vttText;
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const firstNewline = text.indexOf("\n");
+  const headerLine = (firstNewline === -1 ? text : text.slice(0, firstNewline)).trim();
+  if (headerLine !== "WEBVTT" && headerLine.indexOf("WEBVTT ") !== 0 && headerLine.indexOf("WEBVTT\t") !== 0) {
+    return { ok: false, cues: [], error: "Missing WEBVTT header" };
+  }
+  const blocks = text.slice(firstNewline === -1 ? text.length : firstNewline + 1).split(/\n{2,}/);
+  const cues = [];
+  for (let i = 0; i < blocks.length && cues.length < MAX_VTT_CUES; i++) {
+    const rawBlock = blocks[i].trim();
+    if (!rawBlock) continue;
+    const lines = rawBlock.split("\n");
+    const first = lines[0].trim();
+    if (first === "NOTE" || first.indexOf("NOTE ") === 0 || first.indexOf("NOTE\t") === 0) continue;
+    if (first === "STYLE" || first.indexOf("STYLE ") === 0) continue;
+    if (first === "REGION" || first.indexOf("REGION ") === 0) continue;
+
+    let timeIdx = -1;
+    if (lines[0].indexOf("-->") !== -1) {
+      timeIdx = 0;
+    } else if (lines.length > 1 && lines[1].indexOf("-->") !== -1) {
+      timeIdx = 1;
+    }
+    if (timeIdx === -1) continue;
+
+    const arrowIdx = lines[timeIdx].indexOf("-->");
+    const startPart = lines[timeIdx].slice(0, arrowIdx).trim();
+    const restPart = lines[timeIdx].slice(arrowIdx + 3).trim();
+    const endToken = restPart.split(/[\t ]+/)[0] || "";
+    const startMs = parseWebVttTimestamp(startPart);
+    const endMs = parseWebVttTimestamp(endToken);
+    if (startMs < 0 || endMs < 0 || endMs <= startMs) continue;
+
+    const cueText = cleanVttCueText(lines.slice(timeIdx + 1).join("\n"));
+    if (!cueText) continue;
+    cues.push({ startMs: startMs, endMs: endMs, text: cueText });
+  }
+  cues.sort(function(a, b) { return a.startMs - b.startMs; });
+  return { ok: true, cues: cues, error: "" };
+}
+
+/**
+ * A checked WebVTT file as plain lines for the Captions panel: "0:05 – 0:16  text".
+ * Returns { ok, text, cueCount, error }.
+ */
+export function captionsAsText(vttText) {
+  const parsed = parseWebVtt(vttText);
+  if (!parsed.ok) return { ok: false, text: "", cueCount: 0, error: parsed.error || "Not a WebVTT file" };
+  const lines = [];
+  for (let i = 0; i < parsed.cues.length; i++) {
+    const c = parsed.cues[i];
+    lines.push(formatMediaTime(c.startMs) + " – " + formatMediaTime(c.endMs) + "  " + c.text.replace(/\n/g, " "));
+  }
+  return { ok: true, text: lines.join("\n"), cueCount: parsed.cues.length, error: "" };
+}
+
+function enrichTreeMediaSizes(node, manifestFiles) {
+  if (!node || typeof node !== "object") return node;
+  let changed = false;
+  let next = node;
+  if (node.kind === "media" && node.src_path && !(Number(node.file_size || 0) > 0)) {
+    const entry = safeMapGet(manifestFiles, node.src_path);
+    if (entry && Number(entry.size || 0) > 0) {
+      next = Object.assign({}, node, { file_size: Number(entry.size) });
+      changed = true;
+    }
+  }
+  if (Array.isArray(node.children) && node.children.length > 0) {
+    let childChanged = false;
+    const newChildren = new Array(node.children.length);
+    for (let i = 0; i < node.children.length; i++) {
+      const c = enrichTreeMediaSizes(node.children[i], manifestFiles);
+      newChildren[i] = c;
+      if (c !== node.children[i]) childChanged = true;
+    }
+    if (childChanged) {
+      if (!changed) next = Object.assign({}, node);
+      next.children = newChildren;
+      changed = true;
+    }
+  }
+  if (node.summary) {
+    const s = enrichTreeMediaSizes(node.summary, manifestFiles);
+    if (s !== node.summary) {
+      if (!changed) next = Object.assign({}, node);
+      next.summary = s;
+      changed = true;
+    }
+  }
+  if (node.caption) {
+    const cap = enrichTreeMediaSizes(node.caption, manifestFiles);
+    if (cap !== node.caption) {
+      if (!changed) next = Object.assign({}, node);
+      next.caption = cap;
+      changed = true;
+    }
+  }
+  return next;
+}
+
+/** Attaches declared byte sizes from a verified SiteManifest to `kind === "media"` nodes. */
+export function enrichStaticDocMediaSizes(doc, manifest) {
+  if (!doc || typeof doc !== "object" || !doc.root || !manifest || !manifest.files) return doc;
+  const nextRoot = enrichTreeMediaSizes(doc.root, manifest.files);
+  if (nextRoot === doc.root) return doc;
+  return Object.assign({}, doc, { root: nextRoot });
+}
+
+/** Tracks in-flight staged Basecamp media/caption fetches keyed by `mediaId`. */
+export function createMediaFetchRegistry() {
+  return { byId: createSafeMap() };
+}
+
+export function registerActiveMediaFetch(registry, entry) {
+  if (!registry || !registry.byId || !entry || !entry.mediaId) return;
+  safeMapSet(registry.byId, String(entry.mediaId), entry);
+}
+
+export function takeMatchingActiveMediaFetch(registry, sessionId) {
+  if (!registry || !registry.byId || !sessionId) return null;
+  const sid = String(sessionId);
+  const keys = Object.keys(registry.byId);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const entry = safeMapGet(registry.byId, k);
+    if (entry && (String(entry.sessionId || "") === sid || String(entry.cid || "") === sid)) {
+      delete registry.byId[k];
+      return entry;
+    }
+  }
+  return null;
+}
+
+export function removeActiveMediaFetch(registry, mediaId) {
+  if (!registry || !registry.byId || !mediaId) return null;
+  const k = String(mediaId);
+  const entry = safeMapGet(registry.byId, k);
+  if (entry) delete registry.byId[k];
+  return entry || null;
+}
+
+export function listActiveMediaFetches(registry) {
+  if (!registry || !registry.byId) return [];
+  const keys = Object.keys(registry.byId);
+  const out = [];
+  for (let i = 0; i < keys.length; i++) {
+    const e = safeMapGet(registry.byId, keys[i]);
+    if (e) out.push(e);
+  }
+  return out;
+}
+
+export function hasActiveMediaFetches(registry) {
+  return listActiveMediaFetches(registry).length > 0;
+}
+
+export function sweepExpiredMediaFetches(registry, nowMs, timeoutMs) {
+  const limit = Number(timeoutMs || STAGED_MEDIA_TIMEOUT_MS);
+  const all = listActiveMediaFetches(registry);
+  const expired = [];
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    if (e && nowMs - (e.startedAt || 0) >= limit) {
+      delete registry.byId[String(e.mediaId)];
+      expired.push(e);
+    }
+  }
+  return expired;
 }

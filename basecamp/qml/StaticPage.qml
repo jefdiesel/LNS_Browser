@@ -25,9 +25,27 @@ Rectangle {
     property string pageLang: ""
     // Page text size multiplier on top of the zoom (Settings > Page text size x Basecamp text size)
     property real textScale: 1.0
+    property bool reduceMotion: false
+    property int maxMediaMb: Logic.DEFAULT_MAX_MEDIA_MB
+    property var mediaStateMap: ({})
 
     signal linkRequested(string href)
     signal viewportResized(int newWidth)
+    signal mediaPlayRequested(string srcPath, string mediaKind, string trackPath, real declaredSize)
+    signal mediaCancelRequested(string srcPath)
+    signal mediaCaptionsRequested(string trackPath, string trackLabel, string mediaLabel)
+
+    function requestMediaCaptions(trackPath, trackLabel, mediaLabel) {
+        mediaCaptionsRequested(String(trackPath || ""), String(trackLabel || ""), String(mediaLabel || ""))
+    }
+
+    function requestMediaPlay(srcPath, mediaKind, trackPath, declaredSize) {
+        mediaPlayRequested(String(srcPath || ""), String(mediaKind || "video"), String(trackPath || ""), Number(declaredSize || 0))
+    }
+
+    function requestMediaCancel(srcPath) {
+        mediaCancelRequested(String(srcPath || ""))
+    }
 
     readonly property int effectiveSkippedCount: Math.max(
         Number(skippedUnverifiedCount || 0),

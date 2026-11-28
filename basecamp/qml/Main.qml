@@ -92,6 +92,14 @@ Item {
     // Round 3 Finding 7: a background update waiting for Basecamp's Storage node to finish starting.
     property var pendingBgStart: null
     property var activeSaves: null
+    property var activeMediaFetches: null
+    property var mediaStateMap: ({})
+    // Captions panel (a site's WebVTT track, checked and shown as text)
+    property bool captionsPanelOpen: false
+    property string captionsTitle: ""
+    property string captionsText: ""
+    property string captionsStatus: ""
+    property string captionsPath: ""
     property string downloadsDir: ""
 
     // Storage backend state: "checking" | "basecamp" | "http" | "none"
@@ -165,6 +173,7 @@ Item {
     // Page text size (Settings), saved in the browser's config; times Basecamp's own text size
     // when this Basecamp has one (Theme.typography.scale)
     property int pageTextPercent: 100
+    property int maxMediaMb: Logic.DEFAULT_MAX_MEDIA_MB
     readonly property real pageTextScale: Logic.pageTextScale(pageTextPercent, Theme.typography ? Theme.typography.scale : 1)
     readonly property color focusRing: Logic.focusRingColor(Theme.isDark)
     readonly property color focusRingHalo: Logic.focusRingInnerColor(Theme.isDark)
@@ -220,6 +229,8 @@ Item {
         lastVerifiedSites = Logic.createSafeMap()
         activeDownloads = Logic.createDownloadRegistry()
         activeSaves = Logic.createSaveRegistry()
+        activeMediaFetches = Logic.createMediaFetchRegistry()
+        mediaStateMap = Logic.createSafeMap()
         pendingDirResolves = Logic.createSafeMap()
         prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
         initDiskCache()
@@ -265,6 +276,9 @@ Item {
         } else {
             prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
         }
+        // Pending media fetches stop; checked copies stay (the system player may still have one
+        // open) until the browser closes or they are 24 hours old.
+        abortAllPendingMedia()
     }
 
     function abortAllPendingSaves() {
@@ -278,9 +292,28 @@ Item {
         }
     }
 
+    function abortAllPendingMedia() {
+        mediaSweepTimer.stop()
+        var pending = Logic.listActiveMediaFetches(activeMediaFetches)
+        activeMediaFetches = Logic.createMediaFetchRegistry()
+        mediaStateMap = Logic.createSafeMap()
+        for (var i = 0; i < pending.length; i++) {
+            if (pending[i] && pending[i].mediaId && bridgeReady) {
+                callCore("lns_browser_core", "abort_staged_media", [pending[i].mediaId], function() {}, function() {}, 5000)
+            }
+        }
+    }
+
+    function cleanupMediaTempFiles() {
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "cleanup_media_temp_files", [], function() {}, function() {}, 5000)
+    }
+
     Component.onDestruction: {
         resetActiveNavigationState()
         abortAllPendingSaves()
+        abortAllPendingMedia()
+        cleanupMediaTempFiles()
     }
 
     onColorSchemeNameChanged: {
@@ -318,6 +351,37 @@ Item {
         repeat: true
         running: false
         onTriggered: root.sweepExpiredSaves()
+    }
+
+    Timer {
+        id: mediaSweepTimer
+        interval: 2000
+        repeat: true
+        running: false
+        onTriggered: root.sweepExpiredMediaFetches()
+    }
+
+    function sweepExpiredMediaFetches() {
+        var expired = Logic.sweepExpiredMediaFetches(root.activeMediaFetches, Date.now(), Logic.STAGED_MEDIA_TIMEOUT_MS)
+        for (var i = 0; i < expired.length; i++) {
+            var mf = expired[i]
+            if (mf.mediaId && root.bridgeReady) {
+                root.callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
+            }
+            if (mf.tabId === root.activeNavTabId && mf.navSeq === root.activeNavSeq) {
+                if (mf.kind === "captions") {
+                    root.captionsFailed("Timed out downloading the captions from Logos Storage.")
+                } else {
+                    root.setMediaState(mf.srcPath, {
+                        status: "error",
+                        error: "Timed out downloading the file from Logos Storage."
+                    })
+                }
+            }
+        }
+        if (!Logic.hasActiveMediaFetches(root.activeMediaFetches)) {
+            mediaSweepTimer.stop()
+        }
     }
 
     function sweepExpiredSaves() {
@@ -570,6 +634,64 @@ Item {
                         var svErr = Logic.formatStorageFetchError(sv.cid, sv.path || sv.filename, payload.error || "download failed")
                         root.problem = svErr
                         root.onNativeDownloadFinished(false, sv.filename, "", false, svErr)
+                    }
+                    return
+                }
+
+                // 1b. Staged verified media / WebVTT captions fetch (tap-to-play; verified before playback)
+                var mf = sid ? Logic.takeMatchingActiveMediaFetch(root.activeMediaFetches, sid) : null
+                if (mf !== null) {
+                    if (!Logic.hasActiveMediaFetches(root.activeMediaFetches)) mediaSweepTimer.stop()
+                    var isCurrentNav = (mf.tabId === root.activeNavTabId && mf.navSeq === root.activeNavSeq)
+                    if (!isCurrentNav) {
+                        if (mf.mediaId) {
+                            root.callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
+                        }
+                        return
+                    }
+                    if (payload.success) {
+                        if (Logic.isValidSha256(mf.sha256) && mf.mediaId) {
+                            root.callCore("lns_browser_core", "finalize_staged_media", [mf.mediaId, mf.sha256], function(fin) {
+                                if (mf.tabId !== root.activeNavTabId || mf.navSeq !== root.activeNavSeq) return
+                                if (mf.kind === "captions") {
+                                    root.showVerifiedCaptions(mf.srcPath, fin && fin.vtt_text ? String(fin.vtt_text) : "")
+                                    return
+                                }
+                                root.openVerifiedMedia(mf.srcPath, fin, mf.tabId, mf.navSeq)
+                            }, function(verErr) {
+                                if (mf.tabId !== root.activeNavTabId || mf.navSeq !== root.activeNavSeq) return
+                                if (mf.kind !== "captions") {
+                                    root.setMediaState(mf.srcPath, {
+                                        status: "error",
+                                        error: String(verErr || "The file did not match its SHA-256 hash, so it was not opened.")
+                                    })
+                                } else {
+                                    root.captionsFailed(String(verErr || "The captions file did not match its SHA-256 hash."))
+                                }
+                            }, 30000)
+                        } else {
+                            if (mf.mediaId) {
+                                root.callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
+                            }
+                            if (mf.kind !== "captions") {
+                                root.setMediaState(mf.srcPath, {
+                                    status: "error",
+                                    error: "Unverified media skipped: missing pinned SHA-256 hash."
+                                })
+                            }
+                        }
+                    } else {
+                        if (mf.mediaId) {
+                            root.callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
+                        }
+                        if (mf.kind !== "captions") {
+                            root.setMediaState(mf.srcPath, {
+                                status: "error",
+                                error: Logic.formatStorageFetchError(mf.cid, mf.srcPath, payload.error || "download failed")
+                            })
+                        } else {
+                            root.captionsFailed(Logic.formatStorageFetchError(mf.cid, mf.srcPath, payload.error || "download failed"))
+                        }
                     }
                     return
                 }
@@ -886,6 +1008,9 @@ Item {
 
     function closeTabAt(idx) {
         closeAllPopups()
+        if (idx === activeTabIndex) {
+            abortAllPendingMedia()
+        }
         var res = Logic.closeTabState(tabs, activeTabIndex, idx)
         tabs = res.tabs
         activeTabIndex = res.activeIndex
@@ -1325,6 +1450,7 @@ Item {
         if (!Logic.canAttachPageToTab(t, navSeq, meta)) return
         var isStale = !!(meta && meta.staleVersion)
         var patchedDoc = Logic.patchStaticDocAssets(docObj, t.imageDataMap, t.fontUrlMap)
+        patchedDoc = Logic.enrichStaticDocMediaSizes(patchedDoc, activeManifest)
         var inlineSvgWork = Logic.countStaticTreeSvgWork(patchedDoc ? patchedDoc.root : null)
         var nextBudget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
         if (nextBudget.svgOps < inlineSvgWork.ops) nextBudget.svgOps = inlineSvgWork.ops
@@ -1747,6 +1873,7 @@ Item {
             useDefaultSeedPeer = Logic.seedPeerSettingFromConfig(cfg, true)
             if (cfg && typeof cfg.downloads_dir === "string") downloadsDir = cfg.downloads_dir
             if (cfg && cfg.page_text_percent !== undefined) pageTextPercent = Logic.clampPageTextPercent(cfg.page_text_percent)
+            maxMediaMb = Logic.maxMediaMbFromConfig(cfg)
             var a11yPrefs = Logic.a11yPrefsFromConfig(cfg)
             reduceMotion = a11yPrefs.reduceMotion
             moreContrastSetting = a11yPrefs.moreContrast
@@ -2401,7 +2528,12 @@ Item {
             if (manifest) {
                 var filesList = []
                 for (var p in manifest.files) {
-                    filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
+                    filesList.push({
+                        path: p,
+                        cid: manifest.files[p].cid,
+                        sha256: manifest.files[p].sha256 || "",
+                        size: Number(manifest.files[p].size || 0)
+                    })
                 }
                 var wantPath = requestedPath && requestedPath !== "/" ? requestedPath : (manifest.index || "/index.html")
                 var mEntry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
@@ -2712,7 +2844,12 @@ Item {
                 bg.rootList = null
                 var filesList = []
                 for (var p in manifest.files) {
-                    filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
+                    filesList.push({
+                        path: p,
+                        cid: manifest.files[p].cid,
+                        sha256: manifest.files[p].sha256 || "",
+                        size: Number(manifest.files[p].size || 0)
+                    })
                 }
                 var wantPath = bg.requestedPath && bg.requestedPath !== "/" ? bg.requestedPath : (manifest.index || "/index.html")
                 var entry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
@@ -3429,7 +3566,12 @@ Item {
                 activeRootList = null
                 var filesList = []
                 for (var p in manifest.files) {
-                    filesList.push({ path: p, cid: manifest.files[p].cid, sha256: manifest.files[p].sha256 || "" })
+                    filesList.push({
+                        path: p,
+                        cid: manifest.files[p].cid,
+                        sha256: manifest.files[p].sha256 || "",
+                        size: Number(manifest.files[p].size || 0)
+                    })
                 }
                 var wantPath = dl.path && dl.path !== "/" ? dl.path : (manifest.index || "/index.html")
                 var entry = manifest.files[wantPath] || (wantPath.charAt(wantPath.length - 1) === "/" ? manifest.files[wantPath + "index.html"] : manifest.files[wantPath + "/index.html"])
@@ -3796,7 +3938,11 @@ Item {
         if (waiters) delete pendingDirResolves[dirWaitKey]
         if (!waiters) return
         for (var i = 0; i < waiters.length; i++) {
-            stepAssetResolveTask(waiters[i], parsedDir)
+            if (waiters[i] && typeof waiters[i].onDir === "function") {
+                waiters[i].onDir(parsedDir)
+            } else {
+                stepAssetResolveTask(waiters[i], parsedDir)
+            }
         }
     }
 
@@ -3805,8 +3951,329 @@ Item {
         if (waiters) delete pendingDirResolves[dirWaitKey]
         if (!waiters) return
         for (var i = 0; i < waiters.length; i++) {
-            failPrefetchTask(waiters[i])
+            if (waiters[i] && typeof waiters[i].onError === "function") {
+                waiters[i].onError("Could not load verified site folder listing.")
+            } else {
+                failPrefetchTask(waiters[i])
+            }
         }
+    }
+
+    // ── Tap-to-Play Verified Same-Site Media (<video> / <audio> / WebVTT) ─
+    function setMediaState(srcPath, patch) {
+        if (!srcPath) return
+        var key = String(srcPath)
+        var next = Object.assign(Logic.createSafeMap(), root.mediaStateMap || {})
+        var existing = Logic.safeMapGet(next, key) || {}
+        Logic.safeMapSet(next, key, Object.assign({}, existing, patch || {}))
+        root.mediaStateMap = next
+    }
+
+    function resolveSameSiteMediaEntry(relPath, tabId, navSeq, onResolved, onError) {
+        if (!Logic.isSameSiteMediaPath(relPath)) {
+            onError("Refused media path: only verified same-site files are allowed.")
+            return
+        }
+        // 1. Verified SiteManifest (has CID, pinned SHA-256, and declared file size)
+        if (activeManifest && activeManifest.files) {
+            var mEnt = Logic.safeMapGet(activeManifest.files, relPath)
+            if (!mEnt || !mEnt.cid) {
+                onError("Media file " + relPath + " was not found in the verified site manifest.")
+                return
+            }
+            if (!Logic.isValidSha256(mEnt.sha256)) {
+                onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
+                return
+            }
+            onResolved({
+                cid: String(mEnt.cid),
+                sha256: String(mEnt.sha256).trim().toLowerCase(),
+                size: Number(mEnt.size || 0)
+            })
+            return
+        }
+
+        // 2. Verified `lns-links/1` root list (walk subfolders with pinned SHA-256 verification)
+        if (activeRootList) {
+            var norm = Logic.normalizePath(relPath)
+            if (!norm.ok) {
+                onError(norm.error || "Invalid same-site media path.")
+                return
+            }
+            var walkState = {
+                segments: norm.segments,
+                trailingSlash: norm.trailingSlash,
+                stepIndex: 0,
+                depth: 0
+            }
+            var stepWalk = function(list) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                var step = Logic.stepLinksResolve(list, walkState.segments, walkState.stepIndex, walkState.trailingSlash)
+                if (step.action === "found" && step.entry) {
+                    if (!Logic.isValidSha256(step.entry.sha256)) {
+                        onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
+                        return
+                    }
+                    onResolved({
+                        cid: String(step.entry.cid),
+                        sha256: String(step.entry.sha256).trim().toLowerCase(),
+                        size: Number(step.entry.size || 0)
+                    })
+                    return
+                }
+                if (step.action === "fetch_dir") {
+                    walkState.depth += 1
+                    if (walkState.depth > Logic.MAX_LINKS_DEPTH) {
+                        onError("Site folder nesting exceeds safety limit.")
+                        return
+                    }
+                    if (!Logic.isValidSha256(step.sha256)) {
+                        onError("Unverified media skipped: parent folder has no pinned SHA-256 hash.")
+                        return
+                    }
+                    walkState.stepIndex = step.nextIndex
+                    var cachedDir = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                    if (cachedDir.hit) {
+                        stepWalk(cachedDir.list)
+                        return
+                    }
+                    if (storageBackend !== "basecamp") {
+                        onError("Media subfolder resolution requires Basecamp Storage or a site manifest.")
+                        return
+                    }
+                    var waitKey = step.cid + "|" + step.sha256.toLowerCase()
+                    var waiter = {
+                        onDir: function(parsedDir) { stepWalk(parsedDir) },
+                        onError: function(errMsg) { onError(errMsg) }
+                    }
+                    var waiting = Logic.safeMapGet(pendingDirResolves, waitKey)
+                    if (waiting) {
+                        waiting.push(waiter)
+                        return
+                    }
+                    Logic.safeMapSet(pendingDirResolves, waitKey, [waiter])
+                    startBasecampDownload(tabId, navSeq, step.cid, step.sha256, readerSiteBase, relPath, null, false, {
+                        purpose: "asset_dir",
+                        dirWaitKey: waitKey
+                    })
+                    return
+                }
+                onError("Media file " + relPath + " was not found in the site's lns-links/1 listing.")
+            }
+            stepWalk(activeRootList)
+            return
+        }
+
+        // 3. Fallback: current pageData.files list (e.g. HTTP Storage backend)
+        var pageFiles = activeTabFiles
+        for (var i = 0; i < pageFiles.length; i++) {
+            var f = pageFiles[i]
+            if (f && String(f.path || "") === relPath) {
+                if (!f.cid || !Logic.isValidSha256(f.sha256)) {
+                    onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
+                    return
+                }
+                onResolved({
+                    cid: String(f.cid),
+                    sha256: String(f.sha256).trim().toLowerCase(),
+                    size: Number(f.size || 0)
+                })
+                return
+            }
+        }
+        onError("Media file " + relPath + " is unavailable on this page (no verified site listing).")
+    }
+
+    // Captions: the site's WebVTT track, fetched only when asked, checked against its SHA-256 and
+    // shown as text in the Captions panel (the system player is not given the track).
+    function requestMediaCaptions(trackPath, trackLabel, mediaLabel) {
+        captionsTitle = "Captions" + (trackLabel ? (" (" + Logic.sanitizeDisplayText(trackLabel, 60) + ")") : "")
+            + (mediaLabel ? (": " + Logic.sanitizeDisplayText(mediaLabel, 120)) : "")
+        captionsText = ""
+        captionsStatus = "Downloading the captions and checking their SHA-256 hash…"
+        captionsPath = String(trackPath || "")
+        captionsPanelOpen = true
+        if (!Logic.isSameSiteMediaPath(trackPath)) { captionsFailed("Only captions from this site can be shown."); return }
+        if (!bridgeReady) { captionsFailed("The browser core is not loaded."); return }
+        if (storageBackend === "none") { captionsFailed("No Logos Storage backend is available."); return }
+        if (storageBackend === "basecamp" && !basecampStorageReady) { captionsFailed(root.storageStartingMessage); return }
+        var tabId = root.activeNavTabId
+        var navSeq = root.activeNavSeq
+        resolveSameSiteMediaEntry(trackPath, tabId, navSeq, function(entry) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            var start = function() {
+                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, "captions", String(entry.size || 0)], function(info) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (info && info.done) {
+                        showVerifiedCaptions(trackPath, info.vtt_text ? String(info.vtt_text) : "")
+                        return
+                    }
+                    if (info && info.media_id && info.cid) {
+                        Logic.registerActiveMediaFetch(root.activeMediaFetches, {
+                            mediaId: String(info.media_id),
+                            sessionId: String(info.session_id || info.cid),
+                            cid: String(info.cid),
+                            sha256: String(info.sha256 || entry.sha256),
+                            kind: "captions",
+                            srcPath: trackPath,
+                            mediaSrcPath: trackPath,
+                            size: Number(entry.size || 0),
+                            tabId: tabId,
+                            navSeq: navSeq,
+                            startedAt: Date.now()
+                        })
+                        if (!mediaSweepTimer.running) mediaSweepTimer.start()
+                        return
+                    }
+                    captionsFailed("Unexpected reply from the browser core.")
+                }, function(errMsg) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    captionsFailed(String(errMsg || "Could not load the captions."))
+                }, 60000)
+            }
+            if (storageBackend === "basecamp") ensurePeersThen(tabId, navSeq, start)
+            else start()
+        }, function(resolveErr) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            captionsFailed(String(resolveErr || "Could not find the captions file."))
+        })
+    }
+
+    function showVerifiedCaptions(trackPath, vttText) {
+        if (!captionsPanelOpen || trackPath !== captionsPath) return
+        var res = Logic.captionsAsText(vttText)
+        if (!res.ok) { captionsFailed("The captions file is not WebVTT: " + res.error); return }
+        captionsText = res.text
+        captionsStatus = "Checked against its SHA-256 hash. " + res.cueCount + (res.cueCount === 1 ? " caption." : " captions.")
+            + " Your computer's player does not show this track."
+        notice = "Captions loaded."
+    }
+
+    function captionsFailed(msg) {
+        captionsText = ""
+        captionsStatus = Logic.sanitizeDisplayText(String(msg || "Could not load the captions."), 300)
+    }
+
+    // A checked copy (token from the core, never a path) goes to the computer's own player.
+    function openVerifiedMedia(srcPath, info, tabId, navSeq) {
+        var token = (info && info.token) ? String(info.token) : ""
+        if (!/^[A-Za-z0-9]{1,64}$/.test(token)) {
+            setMediaState(srcPath, { status: "error", error: "The browser core did not return a checked file." })
+            return
+        }
+        setMediaState(srcPath, {
+            status: "opening",
+            size: Number((info && info.size) || 0),
+            durationMs: Number((info && info.duration_ms) || 0),
+            error: ""
+        })
+        callCore("lns_browser_core", "open_verified_media", [token], function(res) {
+            setMediaState(srcPath, {
+                status: "opened",
+                size: Number((res && res.size) || (info && info.size) || 0),
+                durationMs: Number((res && res.duration_ms) || (info && info.duration_ms) || 0),
+                error: ""
+            })
+            if (tabId === root.activeNavTabId && navSeq === root.activeNavSeq) notice = "Opened in your computer's player."
+        }, function(errMsg) {
+            setMediaState(srcPath, { status: "error", error: String(errMsg || "Could not open the file in your computer's player.") })
+        }, 30000)
+    }
+
+    function requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) {
+        if (!Logic.isSameSiteMediaPath(srcPath)) {
+            setMediaState(srcPath, { status: "error", error: "Only verified same-site media files can be played." })
+            return
+        }
+        var preCap = Logic.checkMediaSizeCap(declaredSize, maxMediaMb)
+        if (!preCap.allowed) {
+            setMediaState(srcPath, { status: "error", error: preCap.message })
+            return
+        }
+        if (!bridgeReady) {
+            setMediaState(srcPath, { status: "error", error: "Run inside Basecamp with `lns_browser_core` loaded." })
+            return
+        }
+        if (storageBackend === "none") {
+            setMediaState(srcPath, { status: "error", error: "No Logos Storage backend is available to fetch media." })
+            return
+        }
+        if (storageBackend === "basecamp" && !basecampStorageReady) {
+            setMediaState(srcPath, { status: "error", error: root.storageStartingMessage })
+            return
+        }
+        var tabId = root.activeNavTabId
+        var navSeq = root.activeNavSeq
+        var kind = mediaKind === "audio" ? "audio" : "video"
+        setMediaState(srcPath, {
+            status: "loading",
+            size: Number(declaredSize || 0),
+            error: ""
+        })
+        resolveSameSiteMediaEntry(srcPath, tabId, navSeq, function(entry) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            var knownSize = Number(entry.size || declaredSize || 0)
+            var capCheck = Logic.checkMediaSizeCap(knownSize, root.maxMediaMb)
+            if (!capCheck.allowed) {
+                setMediaState(srcPath, { status: "error", size: knownSize, error: capCheck.message })
+                return
+            }
+            var startCoreFetch = function() {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize)], function(info) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (info && info.done) {
+                        openVerifiedMedia(srcPath, info, tabId, navSeq)
+                        return
+                    }
+                    if (info && info.media_id && info.cid) {
+                        Logic.registerActiveMediaFetch(root.activeMediaFetches, {
+                            mediaId: String(info.media_id),
+                            sessionId: String(info.session_id || info.cid),
+                            cid: String(info.cid),
+                            sha256: String(info.sha256 || entry.sha256),
+                            kind: kind,
+                            srcPath: srcPath,
+                            mediaSrcPath: srcPath,
+                            size: knownSize,
+                            tabId: tabId,
+                            navSeq: navSeq,
+                            startedAt: Date.now()
+                        })
+                        if (!mediaSweepTimer.running) mediaSweepTimer.start()
+                        return
+                    }
+                    setMediaState(srcPath, { status: "error", error: "Unexpected media fetch reply from core." })
+                }, function(errMsg) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    setMediaState(srcPath, { status: "error", error: String(errMsg || "Media fetch failed.") })
+                }, 120000)
+            }
+            if (storageBackend === "basecamp") {
+                ensurePeersThen(tabId, navSeq, startCoreFetch)
+            } else {
+                startCoreFetch()
+            }
+        }, function(resolveErr) {
+            if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            setMediaState(srcPath, { status: "error", error: String(resolveErr || "Could not locate media file.") })
+        })
+    }
+
+    function cancelVerifiedMediaPlayback(srcPath) {
+        if (!srcPath) return
+        var active = Logic.listActiveMediaFetches(root.activeMediaFetches)
+        for (var i = 0; i < active.length; i++) {
+            var mf = active[i]
+            if (mf && (mf.srcPath === srcPath || mf.mediaSrcPath === srcPath)) {
+                Logic.removeActiveMediaFetch(root.activeMediaFetches, mf.mediaId)
+                if (mf.mediaId && root.bridgeReady) {
+                    callCore("lns_browser_core", "abort_staged_media", [mf.mediaId], function() {}, function() {}, 5000)
+                }
+            }
+        }
+        if (!Logic.hasActiveMediaFetches(root.activeMediaFetches)) mediaSweepTimer.stop()
+        setMediaState(srcPath, { status: "idle", error: "" })
     }
 
     function applySvgTextToTasks(_cid, actualHash, svgText, tasks) {
@@ -4282,6 +4749,26 @@ Item {
             if (v && v.page_text_percent !== undefined) pageTextPercent = Logic.clampPageTextPercent(v.page_text_percent)
         }, function(err) {
             problem = "Could not save the page text size: " + err
+        }, 5000)
+    }
+
+    function setMaxMediaMb(mb) {
+        var next = Logic.clampMaxMediaMb(mb)
+        if (next === maxMediaMb) {
+            notice = next >= Logic.MAX_MAX_MEDIA_MB
+                ? ("Media size limit is at its maximum (" + next + " MB).")
+                : (next <= Logic.MIN_MAX_MEDIA_MB
+                    ? ("Media size limit is at its minimum (" + next + " MB).")
+                    : ("Media size limit " + next + " MB."))
+            return
+        }
+        maxMediaMb = next
+        notice = "Media size limit set to " + next + " MB."
+        if (!bridgeReady) return
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ max_media_mb: next })], function(v) {
+            if (v && v.max_media_mb !== undefined) maxMediaMb = Logic.clampMaxMediaMb(v.max_media_mb)
+        }, function(err) {
+            problem = "Could not save the media size limit: " + err
         }, 5000)
     }
 
@@ -5529,6 +6016,76 @@ Item {
                 }
             }
 
+            // 7b. Captions panel: a site's WebVTT track, checked against its SHA-256, as plain text
+            Rectangle {
+                id: captionsPanel
+                visible: root.captionsPanelOpen
+                Layout.fillWidth: true
+                implicitHeight: Math.min(px(320), capPanelCol.implicitHeight + px(24))
+                color: root.card; border.color: root.line
+                Accessible.role: Accessible.Pane
+                Accessible.name: root.captionsTitle || "Captions"
+
+                Flickable {
+                    id: capFlick
+                    anchors.fill: parent; anchors.margins: px(12)
+                    contentWidth: width; contentHeight: capPanelCol.implicitHeight; clip: true
+
+                    ColumnLayout {
+                        id: capPanelCol
+                        width: parent.width; spacing: px(8)
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { textFormat: Text.PlainText; text: root.captionsTitle || "Captions"; color: root.ink; font.bold: true; font.pixelSize: px(14); elide: Text.ElideRight; Layout.fillWidth: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
+                            Rectangle {
+                                id: closeCapPanelBtn
+                                Layout.preferredWidth: px(24); Layout.preferredHeight: px(24)
+                                width: px(24); height: px(24); radius: px(5); color: root.raised
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.captionsPanelOpen = false; event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.captionsPanelOpen = false; event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.captionsPanelOpen = false; event.accepted = true }
+                                Keys.onEscapePressed: function(event) { root.captionsPanelOpen = false; event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Close captions"
+                                Accessible.focusable: root.captionsPanelOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.captionsPanelOpen = false
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(11); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.captionsPanelOpen = false }
+                                Rectangle { visible: closeCapPanelBtn.activeFocus; anchors.fill: parent; radius: closeCapPanelBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                            }
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: root.captionsStatus
+                            color: root.dim; font.pixelSize: px(12); wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
+                        }
+                        TextEdit {
+                            id: captionsBody
+                            visible: root.captionsText !== ""
+                            Layout.fillWidth: true
+                            textFormat: TextEdit.PlainText
+                            readOnly: true
+                            selectByMouse: true
+                            wrapMode: TextEdit.Wrap
+                            text: root.captionsText
+                            color: root.ink
+                            font.family: root.sans
+                            font.pixelSize: Math.round(px(13) * root.pageTextScale)
+                            activeFocusOnTab: visible
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: "Captions text"
+                            Accessible.description: text
+                            Rectangle { visible: captionsBody.activeFocus; anchors.fill: parent; anchors.margins: -px(3); color: "transparent"; border.width: 2; border.color: root.focusRing; radius: px(4); Accessible.ignored: true }
+                        }
+                    }
+                }
+            }
+
             // 8. Collapsible Downloads Panel (opened from ⋯ → Downloads)
             Rectangle {
                 visible: root.downloadsDrawerOpen
@@ -5749,6 +6306,85 @@ Item {
                                 Accessible.ignored: true
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMoreContrast(!root.moreContrastSetting) }
                             }
+                        }
+
+                        // Media size limit (default 50 MB; configurable; media never autoplays)
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: root.px(8)
+                            Text {
+                                Layout.fillWidth: true; color: root.ink; font.pixelSize: root.px(11)
+                                textFormat: Text.PlainText
+                                text: "Media size limit"
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "Media size limit: " + root.maxMediaMb + " megabytes"
+                            }
+                            Rectangle {
+                                id: mediaCapSmallerBtn
+                                implicitWidth: root.px(28); height: root.px(26); radius: root.px(5)
+                                color: root.raised; border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                opacity: root.maxMediaMb > Logic.MIN_MAX_MEDIA_MB ? 1.0 : 0.45
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setMaxMediaMb(root.maxMediaMb - 10); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setMaxMediaMb(root.maxMediaMb - 10); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setMaxMediaMb(root.maxMediaMb - 10); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Decrease media size limit"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setMaxMediaMb(root.maxMediaMb - 10)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "−"; color: root.ink; font.bold: true; font.pixelSize: root.px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMaxMediaMb(root.maxMediaMb - 10) }
+                            }
+                            Text {
+                                textFormat: Text.PlainText
+                                text: root.maxMediaMb + " MB"
+                                color: root.ink; font.family: root.mono; font.pixelSize: root.px(11)
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: root.maxMediaMb + " megabytes"
+                            }
+                            Rectangle {
+                                id: mediaCapLargerBtn
+                                implicitWidth: root.px(28); height: root.px(26); radius: root.px(5)
+                                color: root.raised; border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                opacity: root.maxMediaMb < Logic.MAX_MAX_MEDIA_MB ? 1.0 : 0.45
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setMaxMediaMb(root.maxMediaMb + 10); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setMaxMediaMb(root.maxMediaMb + 10); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setMaxMediaMb(root.maxMediaMb + 10); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Increase media size limit"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setMaxMediaMb(root.maxMediaMb + 10)
+                                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "+"; color: root.ink; font.bold: true; font.pixelSize: root.px(13); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMaxMediaMb(root.maxMediaMb + 10) }
+                            }
+                            Rectangle {
+                                id: mediaCapResetBtn
+                                implicitWidth: mediaCapResetTxt.implicitWidth + root.px(14); height: root.px(26); radius: root.px(5)
+                                color: root.raised; border.width: activeFocus ? 2 : 1
+                                border.color: activeFocus ? root.focusRing : root.line
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: function(event) { root.setMaxMediaMb(Logic.DEFAULT_MAX_MEDIA_MB); event.accepted = true }
+                                Keys.onEnterPressed: function(event) { root.setMaxMediaMb(Logic.DEFAULT_MAX_MEDIA_MB); event.accepted = true }
+                                Keys.onSpacePressed: function(event) { root.setMaxMediaMb(Logic.DEFAULT_MAX_MEDIA_MB); event.accepted = true }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Reset media size limit to 50 megabytes"
+                                Accessible.focusable: root.settingsOpen
+                                Accessible.focused: activeFocus
+                                Accessible.onPressAction: root.setMaxMediaMb(Logic.DEFAULT_MAX_MEDIA_MB)
+                                Text { id: mediaCapResetTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Reset"; color: root.ink; font.pixelSize: root.px(11); Accessible.ignored: true }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.setMaxMediaMb(Logic.DEFAULT_MAX_MEDIA_MB) }
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: root.px(10)
+                            textFormat: Text.PlainText
+                            text: "Maximum size of a single verified video or audio file before playback (default 50 MB). Media never autoplays."
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
 
                         Text {
@@ -6284,8 +6920,14 @@ Item {
                         chromeDim: root.dim
                         isDarkTheme: Theme.isDark
                         textScale: root.pageTextScale
+                        reduceMotion: root.reduceMotion
+                        maxMediaMb: root.maxMediaMb
+                        mediaStateMap: root.mediaStateMap
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
+                        onMediaPlayRequested: function(srcPath, mediaKind, trackPath, declaredSize) { root.requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) }
+                        onMediaCancelRequested: function(srcPath) { root.cancelVerifiedMediaPlayback(srcPath) }
+                        onMediaCaptionsRequested: function(trackPath, trackLabel, mediaLabel) { root.requestMediaCaptions(trackPath, trackLabel, mediaLabel) }
                         onTextCopied: function(what) { root.notice = what === "link" ? "Link address copied to clipboard." : "Copied to clipboard." }
                         onViewportResized: function(newW) {
                             if (root.activeTab && root.activeTab.rawHtml) {

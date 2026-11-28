@@ -717,6 +717,78 @@ pub fn is_svg_bytes(bytes: &[u8]) -> bool {
     false
 }
 
+/// Maximum WebVTT caption file size (512 KiB).
+pub const MAX_VTT_BYTES: usize = 512 * 1024;
+
+/// Sniffs supported audio/video container magic bytes from the leading header bytes and returns
+/// `(canonical_ext, mime_type)`. Rejects HTML, scripts, executables, and unknown formats.
+pub fn sniff_media_extension(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    // ISO BMFF (MP4 / M4V / M4A / QuickTime MOV): 4-byte size + "ftyp" + 4-byte major brand
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some(("m4a", "audio/mp4"));
+        }
+        if brand == b"qt  " {
+            return Some(("mov", "video/quicktime"));
+        }
+        // Require ASCII printable major brand
+        if brand.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            return Some(("mp4", "video/mp4"));
+        }
+        return None;
+    }
+    // EBML header (WebM / Matroska)
+    if bytes[0..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        return Some(("webm", "video/webm"));
+    }
+    // Ogg container (Opus / Vorbis / Theora)
+    if &bytes[0..4] == b"OggS" {
+        let head = &bytes[..bytes.len().min(64)];
+        if head.windows(6).any(|w| w == b"theora") || head.windows(4).any(|w| w == b"VP80") {
+            return Some(("ogv", "video/ogg"));
+        }
+        return Some(("ogg", "audio/ogg"));
+    }
+    // FLAC
+    if &bytes[0..4] == b"fLaC" {
+        return Some(("flac", "audio/flac"));
+    }
+    // WAV (RIFF .... WAVE)
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some(("wav", "audio/wav"));
+    }
+    // MP3: ID3v2 header or MPEG audio frame sync
+    if &bytes[0..3] == b"ID3" {
+        return Some(("mp3", "audio/mpeg"));
+    }
+    if bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0 && (bytes[1] & 0x06) != 0x00 {
+        return Some(("mp3", "audio/mpeg"));
+    }
+    None
+}
+
+/// Validates a WebVTT captions payload (non-empty, <= MAX_VTT_BYTES, valid UTF-8, WEBVTT signature).
+pub fn is_valid_webvtt(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_VTT_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = trimmed.strip_prefix("WEBVTT") else {
+        return false;
+    };
+    match rest.as_bytes().first().copied() {
+        None | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') => true,
+        _ => false,
+    }
+}
+
 /// Sniffs a general verified blob's extension from its bytes.
 pub fn sniff_blob_extension(bytes: &[u8]) -> &'static str {
     if let Some(ext) = sniff_image_extension(bytes) {
@@ -1051,6 +1123,35 @@ impl VerifiedDiskCache {
             .map_err(|e| format!("Staged download file does not exist: {e}"))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err("Staged download target is not a regular file".to_owned());
+        }
+        Ok(resolved)
+    }
+
+    /// Allocates a private non-existing staging file path inside the plugin cache directory
+    /// for verifying tapped video/audio/caption files BEFORE playback.
+    pub fn allocate_media_staging_path(&self) -> Result<PathBuf, String> {
+        let root = self.require_root()?;
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let name = format!("media-stage-{}-{n}.part", std::process::id());
+        resolve_cache_entry_path(root, &name)
+    }
+
+    /// Verifies that `staging_path` is a regular non-symlink `media-stage-*.part` file strictly
+    /// inside the plugin cache root directory.
+    pub fn validate_media_staging_path(&self, staging_path: &Path) -> Result<PathBuf, String> {
+        let root = self.require_root()?;
+        let fname = staging_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Invalid media staging filename".to_owned())?;
+        if !fname.starts_with("media-stage-") || !fname.ends_with(".part") {
+            return Err("Media staging path is not a private staging file".to_owned());
+        }
+        let resolved = resolve_cache_entry_path(root, fname)?;
+        let meta = fs::symlink_metadata(&resolved)
+            .map_err(|e| format!("Staged media file does not exist: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("Staged media target is not a regular file".to_owned());
         }
         Ok(resolved)
     }
@@ -1525,7 +1626,11 @@ impl VerifiedDiskCache {
         let mut removed = 0usize;
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".part") || !(name.starts_with("dl-stage-") || name.starts_with("tmp-")) {
+            let is_stale_part = name.ends_with(".part")
+                && (name.starts_with("dl-stage-")
+                    || name.starts_with("tmp-")
+                    || name.starts_with("media-stage-"));
+            if !is_stale_part {
                 continue;
             }
             let path = entry.path();
@@ -2223,6 +2328,84 @@ mod tests {
 
         // None of the rejected inputs wrote anything to disk
         assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), files_before_rejections);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn media_sniffer_webvtt_validator_and_temp_staging_reaping() {
+        // Container magic sniffing
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"),
+            Some(("mp4", "video/mp4"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"),
+            Some(("m4a", "audio/mp4"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00"),
+            Some(("mov", "video/quicktime"))
+        );
+        assert_eq!(
+            sniff_media_extension(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f]),
+            Some(("webm", "video/webm"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"OggS\x00\x02\x00\x00OpusHead"),
+            Some(("ogg", "audio/ogg"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"OggS\x00\x02\x00\x00\x80theora"),
+            Some(("ogv", "video/ogg"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"ID3\x03\x00\x00\x00\x00"),
+            Some(("mp3", "audio/mpeg"))
+        );
+        assert_eq!(
+            sniff_media_extension(&[0xff, 0xfb, 0x90, 0x00]),
+            Some(("mp3", "audio/mpeg"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            Some(("wav", "audio/wav"))
+        );
+        assert_eq!(
+            sniff_media_extension(b"fLaC\x00\x00\x00\x22"),
+            Some(("flac", "audio/flac"))
+        );
+        // Reject HTML, scripts, ELF, PE, truncated
+        assert_eq!(sniff_media_extension(b"<!doctype html><html>"), None);
+        assert_eq!(sniff_media_extension(b"<script>alert(1)</script>"), None);
+        assert_eq!(sniff_media_extension(b"\x7fELF\x02\x01\x01\x00"), None);
+        assert_eq!(sniff_media_extension(b"MZ\x90\x00\x03\x00"), None);
+        assert_eq!(sniff_media_extension(b"ft"), None);
+
+        // WebVTT validation
+        assert!(is_valid_webvtt(b"WEBVTT\n\n00:00.000 --> 00:02.000\nHello\n"));
+        assert!(is_valid_webvtt(b"\xef\xbb\xbfWEBVTT - Captions\r\n\r\n00:01.000 --> 00:03.000\r\nHi"));
+        assert!(!is_valid_webvtt(b""));
+        assert!(!is_valid_webvtt(b"WEBVTTX\n00:00.000 --> 00:01.000\nBad"));
+        assert!(!is_valid_webvtt(b"<html><body>not vtt</body></html>"));
+        assert!(!is_valid_webvtt(&[0xff, 0xfe, 0x00]));
+
+        // Media staging and playback temp path allocation + reaping
+        let base = make_temp_dir("lns-cache-media-stage");
+        let cache_dir = base.join("cache");
+        let cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        let stage = cache.allocate_media_staging_path().unwrap();
+        assert!(stage.file_name().unwrap().to_string_lossy().starts_with("media-stage-"));
+        assert!(stage.file_name().unwrap().to_string_lossy().ends_with(".part"));
+        fs::write(&stage, b"partial-media").unwrap();
+        assert!(cache.validate_media_staging_path(&stage).is_ok());
+
+        // Reaping removes a stale media-stage file after max_age
+        let later = SystemTime::now() + Duration::from_secs(16 * 60);
+        let reaped = cache.reap_stale_partials(later, STALE_PART_MAX_AGE);
+        assert_eq!(reaped, 1);
+        assert!(!stage.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

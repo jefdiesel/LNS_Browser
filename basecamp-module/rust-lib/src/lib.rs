@@ -8,6 +8,7 @@
 #![recursion_limit = "256"]
 mod cache;
 mod links;
+mod media;
 mod sanitize;
 mod static_render;
 mod storage;
@@ -23,9 +24,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cache::{
-    is_svg_bytes, run_bounded_parallel, sniff_image_extension, validate_image_dimensions,
-    AssetKind, CacheReadOutcome, VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES,
-    MAX_CONCURRENT_PREFETCH, MAX_PAGE_IMAGE_PIXELS,
+    is_svg_bytes, is_valid_webvtt, path_to_file_url, run_bounded_parallel, sniff_image_extension,
+    sniff_media_extension, validate_image_dimensions, AssetKind, CacheReadOutcome,
+    VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES, MAX_CONCURRENT_PREFETCH,
+    MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES,
 };
 use crate::links::{
     clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text, is_valid_sha256,
@@ -164,6 +166,34 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// Cancels a staged download and deletes its private staging file inside the plugin cache.
     fn abort_staged_download(&mut self, save_id: String) -> String;
 
+    /// Fetches a tapped same-site media file (`video`, `audio`, or `captions` WebVTT) under the
+    /// configured size cap, verifies its pinned SHA-256 against the site manifest/`lns-links/1`
+    /// commitment, and returns a verified temp `file://` URL (or VTT text for captions) — or
+    /// stages via Basecamp `storage_module` until `finalize_staged_media`.
+    fn fetch_verified_media(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        media_kind: String,
+        expected_size: String,
+    ) -> String;
+
+    /// Verifies a staged media file inside the plugin cache against its size cap, pinned SHA-256,
+    /// and container/WebVTT format; moves verified video/audio to a tracked temp playback file
+    /// (deleted on exit) or returns verified WebVTT text directly; deletes staging on any error.
+    fn finalize_staged_media(&mut self, media_id: String, expected_sha256: String) -> String;
+
+    /// Cancels a staged media fetch and deletes its private staging file inside the plugin cache.
+    fn abort_staged_media(&mut self, media_id: String) -> String;
+
+    /// Deletes all verified media copies created by this instance (called when the browser closes).
+    fn cleanup_media_temp_files(&mut self) -> String;
+
+    /// Opens a verified media copy (by the token `fetch_verified_media` / `finalize_staged_media`
+    /// returned) in the computer's default player, after checking its SHA-256 again. Only files
+    /// the core itself wrote into its private media folder can be opened.
+    fn open_verified_media(&mut self, media_token: String) -> String;
+
     /// Verifies the SHA-256 of a file saved inside `$HOME/Downloads` and deletes it on mismatch.
     fn verify_saved_file(&mut self, file_path: String, expected_sha256: String) -> String;
 
@@ -238,6 +268,14 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
 #[cfg(test)]
 pub struct RustModuleContext;
 
+pub const DEFAULT_MAX_MEDIA_MB: u32 = 50;
+pub const MIN_MAX_MEDIA_MB: u32 = 1;
+pub const MAX_MAX_MEDIA_MB: u32 = 500;
+
+fn clamp_max_media_mb(raw: u64) -> u32 {
+    raw.clamp(MIN_MAX_MEDIA_MB as u64, MAX_MAX_MEDIA_MB as u64) as u32
+}
+
 struct PendingSave {
     #[allow(dead_code)]
     cid: String,
@@ -245,6 +283,15 @@ struct PendingSave {
     staging_path: PathBuf,
     target_path: PathBuf,
     filename: String,
+}
+
+struct PendingMedia {
+    #[allow(dead_code)]
+    cid: String,
+    expected_sha256: String,
+    media_kind: String, // "video" | "audio" | "captions"
+    max_bytes: u64,
+    staging_path: PathBuf,
 }
 
 struct LnsBrowser {
@@ -260,12 +307,18 @@ struct LnsBrowser {
     /// Settings > More contrast: pages get `prefers-contrast: more` even when the system setting
     /// cannot be read (Basecamp's Qt 6.9). Off by default.
     more_contrast: bool,
+    /// Settings > Media size limit in MiB (1-500, default 50).
+    max_media_mb: u32,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
     allowed_cache_roots: Vec<PathBuf>,
     pending_saves: HashMap<String, PendingSave>,
     save_seq: u64,
+    pending_media: HashMap<String, PendingMedia>,
+    media_seq: u64,
+    /// Verified media copies for the system player (private folder, deleted on exit and after 24 h).
+    media_tmp: media::MediaTemp,
 }
 
 impl Drop for LnsBrowser {
@@ -273,6 +326,10 @@ impl Drop for LnsBrowser {
         for (_, sv) in self.pending_saves.drain() {
             let _ = fs::remove_file(&sv.staging_path);
         }
+        for (_, pm) in self.pending_media.drain() {
+            let _ = fs::remove_file(&pm.staging_path);
+        }
+        self.media_tmp.clear();
     }
 }
 
@@ -307,6 +364,14 @@ fn default_allowed_cache_roots(config_path: Option<&PathBuf>) -> Vec<PathBuf> {
     roots
 }
 
+fn default_media_tmp(config_path: Option<&PathBuf>) -> media::MediaTemp {
+    // Next to the config (never a shared /tmp): ~/.config/lns-browser/media-tmp, mode 0700.
+    let Some(dir) = config_path.and_then(|p| p.parent()).map(|d| d.join("media-tmp")) else {
+        return media::MediaTemp::unconfigured();
+    };
+    media::MediaTemp::new(&dir).unwrap_or_else(|_| media::MediaTemp::unconfigured())
+}
+
 fn default_disk_cache(config_path: Option<&PathBuf>) -> VerifiedDiskCache {
     // Security (Finding 15): Never fall back to a shared world-writable `/tmp` directory.
     let Some(dir) = config_path
@@ -323,6 +388,7 @@ impl Default for LnsBrowser {
         let config_path = default_config_path();
         let disk_cache = default_disk_cache(config_path.as_ref());
         let allowed_cache_roots = default_allowed_cache_roots(config_path.as_ref());
+        let media_tmp = default_media_tmp(config_path.as_ref());
         let mut me = Self {
             storage_api: DEFAULT_STORAGE_API.to_owned(),
             storage_peers: Vec::new(),
@@ -334,7 +400,11 @@ impl Default for LnsBrowser {
             folder_cache: HashMap::new(),
             disk_cache,
             allowed_cache_roots,
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp,
             save_seq: 0,
         };
         me.load_config_from_disk();
@@ -1053,6 +1123,13 @@ impl LnsBrowser {
         if let Some(b) = val["more_contrast"].as_bool() {
             self.more_contrast = b;
         }
+        if let Some(mb) = val["max_media_mb"].as_u64() {
+            self.max_media_mb = clamp_max_media_mb(mb);
+        }
+    }
+
+    fn max_media_bytes(&self) -> u64 {
+        (self.max_media_mb as u64).saturating_mul(1024 * 1024)
     }
 
     fn save_config_to_disk(&self) -> Result<(), String> {
@@ -1066,6 +1143,7 @@ impl LnsBrowser {
             "page_text_percent": self.page_text_percent,
             "reduce_motion": self.reduce_motion,
             "more_contrast": self.more_contrast,
+            "max_media_mb": self.max_media_mb,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
         let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
@@ -1585,6 +1663,9 @@ impl LnsBrowser {
 
         if !img_file_urls.is_empty() || !img_svg_blocks.is_empty() {
             apply_image_assets_to_node(&mut doc.root, &img_file_urls, &img_svg_blocks);
+        }
+        if let Some(m) = manifest {
+            apply_manifest_media_sizes(&mut doc.root, m);
         }
     }
 
@@ -2937,6 +3018,45 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
     }
 
+    fn fetch_verified_media(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        media_kind: String,
+        expected_size: String,
+    ) -> String {
+        match self.fetch_verified_media_inner(&cid, &expected_sha256, &media_kind, &expected_size) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn finalize_staged_media(&mut self, media_id: String, expected_sha256: String) -> String {
+        match self.finalize_staged_media_inner(&media_id, &expected_sha256) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn abort_staged_media(&mut self, media_id: String) -> String {
+        match self.abort_staged_media_inner(&media_id) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn cleanup_media_temp_files(&mut self) -> String {
+        let removed = self.cleanup_media_temp_files_inner();
+        ok(json!({ "removed": removed }))
+    }
+
+    fn open_verified_media(&mut self, media_token: String) -> String {
+        match self.open_verified_media_inner(&media_token) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
     fn verify_saved_file(&mut self, file_path: String, expected_sha256: String) -> String {
         let downloads_dir = match default_downloads_dir() {
             Ok(d) => d,
@@ -3041,6 +3161,8 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "page_text_percent": self.page_text_percent,
             "reduce_motion": self.reduce_motion,
             "more_contrast": self.more_contrast,
+            "max_media_mb": self.max_media_mb,
+            "max_media_bytes": self.max_media_bytes(),
             "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
         }))
@@ -3099,6 +3221,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         if let Some(b) = parsed["more_contrast"].as_bool() {
             self.more_contrast = b;
+        }
+        if let Some(mb) = parsed["max_media_mb"].as_u64() {
+            self.max_media_mb = clamp_max_media_mb(mb);
         }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
@@ -3751,6 +3876,343 @@ impl LnsBrowser {
         }
         Ok(json!({ "aborted": false, "save_id": key }))
     }
+
+    fn fetch_verified_media_inner(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        media_kind: &str,
+        expected_size: &str,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim().to_owned();
+        if !crate::storage::is_valid_cid(&clean_cid) {
+            return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        let exp_sha = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp_sha) {
+            return Err(
+                "Unverified media skipped: playback requires a pinned 64-hex SHA-256 hash"
+                    .to_owned(),
+            );
+        }
+        let kind_norm = match media_kind.trim().to_ascii_lowercase().as_str() {
+            "video" => "video".to_owned(),
+            "audio" => "audio".to_owned(),
+            "captions" | "vtt" | "track" => "captions".to_owned(),
+            other => return Err(format!("Unsupported media kind `{other}`")),
+        };
+        let cap: u64 = if kind_norm == "captions" {
+            MAX_VTT_BYTES as u64
+        } else {
+            self.max_media_bytes()
+        };
+        let parsed_expected_size: Option<u64> = expected_size
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0);
+        if let Some(sz) = parsed_expected_size {
+            if sz > cap {
+                if kind_norm == "captions" {
+                    return Err(format!(
+                        "Captions file ({sz} bytes) exceeds the {} KiB caption limit",
+                        MAX_VTT_BYTES / 1024
+                    ));
+                }
+                return Err(format!(
+                    "Media file ({:.1} MB) exceeds the configured {} MB limit (change in Settings)",
+                    (sz as f64) / (1024.0 * 1024.0),
+                    self.max_media_mb
+                ));
+            }
+        }
+
+        if kind_norm != "captions" {
+            self.media_tmp
+                .reap_older_than(std::time::SystemTime::now(), media::MEDIA_TMP_MAX_AGE);
+            // Pressing Play again re-uses the copy checked earlier in this session.
+            if let Some((token, vm)) = self.media_tmp.token_for_sha(&exp_sha) {
+                if vm.size <= cap {
+                    let mut out = verified_media_json(&token, &vm);
+                    out["mode"] = json!("reused");
+                    out["done"] = json!(true);
+                    return Ok(out);
+                }
+            }
+        }
+
+        // HTTP Storage backend: download directly with strict cap + SHA-256 verification
+        if !self.storage_api.is_empty() {
+            let client = StorageClient::new(&self.storage_api);
+            let exp_sz_usize = parsed_expected_size.and_then(|s| usize::try_from(s).ok());
+            let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+            let dl = client.download_capped(&clean_cid, Some(&exp_sha), exp_sz_usize, cap_usize)?;
+            if !dl.verified || dl.sha256 != exp_sha {
+                return Err("Unverified media skipped: SHA-256 verification failed".to_owned());
+            }
+            if kind_norm == "captions" {
+                if !is_valid_webvtt(&dl.bytes) {
+                    return Err("Refused captions track: not a valid UTF-8 WebVTT file".to_owned());
+                }
+                let text = String::from_utf8(dl.bytes)
+                    .map_err(|_| "Refused captions track: invalid UTF-8".to_owned())?;
+                return Ok(json!({
+                    "mode": "http",
+                    "done": true,
+                    "verified": true,
+                    "kind": "captions",
+                    "sha256": dl.sha256,
+                    "size": text.len(),
+                    "vtt_text": text,
+                }));
+            }
+            let Some((ext, mime)) = sniff_media_extension(&dl.bytes) else {
+                return Err(
+                    "Refused media file: unrecognized or unsupported audio/video container"
+                        .to_owned(),
+                );
+            };
+            let (token, vm) = self.media_tmp.store_bytes(&dl.bytes, &dl.sha256, ext, mime)?;
+            let mut out = verified_media_json(&token, &vm);
+            out["mode"] = json!("http");
+            out["done"] = json!(true);
+            return Ok(out);
+        }
+
+        // Basecamp storage_module backend: stage privately inside plugin cache, verify SHA-256 + cap BEFORE playback
+        if self.pending_media.len() >= 16 {
+            return Err("Too many concurrent media fetches in progress".to_owned());
+        }
+        let staging_path = self.disk_cache.allocate_media_staging_path()?;
+        let staging_str = staging_path.to_string_lossy().into_owned();
+        // Always private and never advertised to the DHT
+        let args = json!([clean_cid, staging_str, false, 65536i64, true, false]);
+        match invoke_storage_module("downloadToUrl", &args) {
+            Ok(reply) => {
+                if reply["success"].as_bool() == Some(false) {
+                    let _ = fs::remove_file(&staging_path);
+                    let detail = reply["error"]
+                        .as_str()
+                        .or_else(|| reply["message"].as_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| reply.to_string());
+                    return Err(format!("storage_module.downloadToUrl refused: {detail}"));
+                }
+                self.media_seq = self.media_seq.wrapping_add(1);
+                let media_id = format!("media-{}-{}", std::process::id(), self.media_seq);
+                let session_id = reply["value"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&clean_cid)
+                    .to_owned();
+                self.pending_media.insert(
+                    media_id.clone(),
+                    PendingMedia {
+                        cid: clean_cid.clone(),
+                        expected_sha256: exp_sha.clone(),
+                        media_kind: kind_norm.clone(),
+                        max_bytes: cap,
+                        staging_path,
+                    },
+                );
+                Ok(json!({
+                    "mode": "basecamp",
+                    "done": false,
+                    "media_id": media_id,
+                    "session_id": session_id,
+                    "cid": clean_cid,
+                    "sha256": exp_sha,
+                    "kind": kind_norm,
+                    "max_bytes": cap,
+                }))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staging_path);
+                Err(e)
+            }
+        }
+    }
+
+    fn finalize_staged_media_inner(
+        &mut self,
+        media_id: &str,
+        expected_sha256: &str,
+    ) -> Result<Value, String> {
+        let key = media_id.trim();
+        let Some(pm) = self.pending_media.remove(key) else {
+            return Err("Unknown or expired staged media fetch".to_owned());
+        };
+        let exp = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp) || exp != pm.expected_sha256 {
+            let _ = fs::remove_file(&pm.staging_path);
+            return Err(
+                "Unverified media skipped: staged SHA-256 pin mismatch (deleted staging file)"
+                    .to_owned(),
+            );
+        }
+        let resolved_staging = match self.disk_cache.validate_media_staging_path(&pm.staging_path) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&pm.staging_path);
+                return Err(e);
+            }
+        };
+        let is_captions = pm.media_kind == "captions";
+        let (actual_sha, size, inspected_bytes) =
+            match hash_and_inspect_staged_media(&resolved_staging, pm.max_bytes, is_captions) {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = fs::remove_file(&resolved_staging);
+                    return Err(e);
+                }
+            };
+        if actual_sha != pm.expected_sha256 {
+            let _ = fs::remove_file(&resolved_staging);
+            return Err(format!(
+                "SHA-256 mismatch for media file: expected {}, got {actual_sha} (deleted tampered staging file)",
+                pm.expected_sha256
+            ));
+        }
+
+        if is_captions {
+            let _ = fs::remove_file(&resolved_staging);
+            if !is_valid_webvtt(&inspected_bytes) {
+                return Err("Refused captions track: not a valid UTF-8 WebVTT file".to_owned());
+            }
+            let text = String::from_utf8(inspected_bytes)
+                .map_err(|_| "Refused captions track: invalid UTF-8".to_owned())?;
+            return Ok(json!({
+                "verified": true,
+                "kind": "captions",
+                "sha256": actual_sha,
+                "size": size,
+                "vtt_text": text,
+            }));
+        }
+
+        let Some((ext, mime)) = sniff_media_extension(&inspected_bytes) else {
+            let _ = fs::remove_file(&resolved_staging);
+            return Err(
+                "Refused media file: unrecognized or unsupported audio/video container (deleted staging file)"
+                    .to_owned(),
+            );
+        };
+        let (token, vm) = self.media_tmp.adopt_file(&resolved_staging, &actual_sha, size, ext, mime)?;
+        Ok(verified_media_json(&token, &vm))
+    }
+
+    fn abort_staged_media_inner(&mut self, media_id: &str) -> Result<Value, String> {
+        let key = media_id.trim();
+        if let Some(pm) = self.pending_media.remove(key) {
+            let _ = fs::remove_file(&pm.staging_path);
+            return Ok(json!({ "aborted": true, "media_id": key }));
+        }
+        Ok(json!({ "aborted": false, "media_id": key }))
+    }
+
+    fn cleanup_media_temp_files_inner(&mut self) -> usize {
+        let mut removed = 0usize;
+        for (_, pm) in self.pending_media.drain() {
+            if fs::remove_file(&pm.staging_path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed + self.media_tmp.clear()
+    }
+
+    fn open_verified_media_inner(&mut self, media_token: &str) -> Result<Value, String> {
+        let token = media_token.trim();
+        if token.is_empty() || token.len() > 64 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid media token".to_owned());
+        }
+        let vm = self.media_tmp.checked_path(token)?;
+        media::open_with_system_player(&vm.path)?;
+        let mut out = verified_media_json(token, &vm);
+        out["opened"] = json!(true);
+        Ok(out)
+    }
+}
+
+/// What QML learns about a verified media copy: an opaque token, never the path.
+fn verified_media_json(token: &str, vm: &media::VerifiedMedia) -> Value {
+    let mut v = json!({
+        "verified": true,
+        "token": token,
+        "sha256": vm.sha256,
+        "size": vm.size,
+        "ext": vm.ext,
+        "mime": vm.mime,
+    });
+    if let Some(d) = vm.duration_ms {
+        v["duration_ms"] = json!(d);
+    }
+    v
+}
+
+/// Streams a staged media file in 64 KiB chunks to compute its SHA-256 and enforce `max_bytes`
+/// without loading multi-megabyte video files into RAM. Returns `(sha256_hex, size_bytes, head_or_full_bytes)`.
+fn hash_and_inspect_staged_media(
+    path: &Path,
+    max_bytes: u64,
+    read_full_bytes: bool,
+) -> Result<(String, u64, Vec<u8>), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect staged media file: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Staged media file is not a regular file".to_owned());
+    }
+    if meta.len() == 0 {
+        return Err("Staged media file is empty".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Media file ({:.1} MB) exceeds the configured limit of {:.1} MB (change in Settings)",
+            (meta.len() as f64) / (1024.0 * 1024.0),
+            (max_bytes as f64) / (1024.0 * 1024.0)
+        ));
+    }
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Cannot open staged media file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    let mut sample: Vec<u8> = Vec::with_capacity(if read_full_bytes {
+        meta.len().min(MAX_VTT_BYTES as u64) as usize
+    } else {
+        64
+    });
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Cannot read staged media file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "Media file exceeds the configured limit of {:.1} MB (change in Settings)",
+                (max_bytes as f64) / (1024.0 * 1024.0)
+            ));
+        }
+        hasher.update(&buf[..n]);
+        if read_full_bytes {
+            sample.extend_from_slice(&buf[..n]);
+        } else if sample.len() < 64 {
+            let take = (64 - sample.len()).min(n);
+            sample.extend_from_slice(&buf[..take]);
+        }
+    }
+    if total == 0 {
+        return Err("Staged media file is empty".to_owned());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok((out, total, sample))
 }
 
 struct PageAssetBudget {
@@ -3856,6 +4318,35 @@ fn apply_image_assets_to_node(
                 }
                 if node.natural_height.is_none() {
                     node.natural_height = Some(*h);
+                }
+            }
+        } else if node.kind == "media" && node.poster_file_url.is_none() {
+            if let Some(ref pp) = node.poster_path {
+                if let Some((url, _, _)) = file_urls.get(pp) {
+                    node.poster_file_url = Some(url.clone());
+                }
+            }
+        }
+        if let Some(ref mut sum) = node.summary {
+            stack.push(sum.as_mut());
+        }
+        for ch in node.children.iter_mut().rev() {
+            stack.push(ch);
+        }
+    }
+}
+
+/// Populates known `file_size` metadata onto `kind == "media"` placeholder nodes from the site
+/// manifest without fetching any media bytes (preserving tap-to-play).
+fn apply_manifest_media_sizes(root: &mut RenderNode, manifest: &SiteManifest) {
+    let mut stack: Vec<&mut RenderNode> = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == "media" && node.file_size.is_none() {
+            if let Some(ref sp) = node.src_path {
+                if let Some(entry) = manifest.files.get(sp) {
+                    if let Some(sz) = entry.size {
+                        node.file_size = Some(sz as u64);
+                    }
                 }
             }
         }
@@ -4107,7 +4598,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
             allowed_cache_roots: vec![cfg_dir.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4184,7 +4679,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
             allowed_cache_roots: vec![cfg_dir.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4261,7 +4760,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
             allowed_cache_roots: vec![plugin_dir.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4415,7 +4918,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
             allowed_cache_roots: Vec::new(),
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
         let cid = "z4W2jUnverifiedTest000000000000000000000000000000".to_owned();
@@ -4531,7 +5038,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
             allowed_cache_roots: Vec::new(),
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
         let cid = "z4W2jPrivacyTest00000000000000000000000000000000".to_owned();
@@ -4583,7 +5094,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
             allowed_cache_roots: vec![root.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4635,7 +5150,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
             allowed_cache_roots: vec![base.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4738,7 +5257,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
             allowed_cache_roots: vec![base.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4821,7 +5344,11 @@ mod tests {
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
                     allowed_cache_roots: vec![base2],
-                    pending_saves: HashMap::new(),
+                    max_media_mb: DEFAULT_MAX_MEDIA_MB,
+            pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
                     save_seq: 0,
                 };
                 let deep = format!(
@@ -4889,7 +5416,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
             allowed_cache_roots: vec![base.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -4997,7 +5528,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
             allowed_cache_roots: vec![base.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
             save_seq: 0,
         };
 
@@ -5102,7 +5637,11 @@ mod tests {
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
             allowed_cache_roots: vec![base.clone()],
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::new(&base.join("media-tmp")).unwrap(),
             save_seq: 0,
         };
         (m, base)
@@ -5539,6 +6078,257 @@ mod tests {
         assert_eq!(st2["value"]["reading_view"]["column_width"], "medium");
         assert_eq!(st2["value"]["reading_view"]["theme"], "light");
         assert_eq!(st2["value"]["reading_view"]["image_mode"], "alt");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn media_size_cap_setting_defaults_to_50mb_clamps_and_persists() {
+        let (mut m, base) = round3_test_browser("media-cap");
+        let cfg0: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg0["success"], true);
+        assert_eq!(cfg0["value"]["max_media_mb"], DEFAULT_MAX_MEDIA_MB);
+        assert_eq!(
+            cfg0["value"]["max_media_bytes"],
+            (DEFAULT_MAX_MEDIA_MB as u64) * 1024 * 1024
+        );
+
+        let low: Value =
+            serde_json::from_str(&m.config_set(json!({ "max_media_mb": 0 }).to_string())).unwrap();
+        assert_eq!(low["value"]["max_media_mb"], MIN_MAX_MEDIA_MB);
+
+        let high: Value =
+            serde_json::from_str(&m.config_set(json!({ "max_media_mb": 99999 }).to_string()))
+                .unwrap();
+        assert_eq!(high["value"]["max_media_mb"], MAX_MAX_MEDIA_MB);
+
+        let mid: Value =
+            serde_json::from_str(&m.config_set(json!({ "max_media_mb": 120 }).to_string()))
+                .unwrap();
+        assert_eq!(mid["value"]["max_media_mb"], 120);
+        assert_eq!(mid["value"]["max_media_bytes"], 120u64 * 1024 * 1024);
+
+        let (mut fresh, other_base) = round3_test_browser("media-cap-b");
+        fresh.config_path = m.config_path.clone();
+        fresh.load_config_from_disk();
+        assert_eq!(fresh.max_media_mb, 120, "max_media_mb persisted in config.json");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn media_fetch_verifies_sha256_enforces_cap_sniffs_format_and_deletes_temp_files_on_drop() {
+        let (mut m, base) = round3_test_browser("media-verify");
+        let cache_dir = m.disk_cache.root_dir().unwrap().to_path_buf();
+        let cid = "z4W2jMediaClip0000000000000000000000000000000000";
+
+        // 1. Missing/invalid SHA-256 is refused
+        let no_sha: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            String::new(),
+            "video".to_owned(),
+            "1024".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(no_sha["success"], false);
+        assert!(no_sha["error"].as_str().unwrap().contains("SHA-256"));
+
+        // 2. Declared size exceeding configured cap (default 50 MB) is refused BEFORE staging
+        let too_big_declared = ((DEFAULT_MAX_MEDIA_MB as u64) * 1024 * 1024 + 1).to_string();
+        let over_cap: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            "a".repeat(64),
+            "video".to_owned(),
+            too_big_declared,
+        ))
+        .unwrap();
+        assert_eq!(over_cap["success"], false);
+        assert!(over_cap["error"].as_str().unwrap().contains("exceeds"));
+
+        // 3. Valid MP4 bytes: staged privately (isPrivate=true, advertise=false), verified, returns temp file:// URL
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomFAKEPAYLOAD";
+        let mp4_sha = sha256_hex(mp4_bytes);
+        let st1: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            mp4_sha.clone(),
+            "video".to_owned(),
+            mp4_bytes.len().to_string(),
+        ))
+        .unwrap();
+        assert_eq!(st1["success"], true);
+        assert_eq!(st1["value"]["mode"], "basecamp");
+        let media_id_1 = st1["value"]["media_id"].as_str().unwrap().to_owned();
+        let call1 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        assert_eq!(call1.0, "downloadToUrl");
+        assert_eq!(call1.1[4], true, "isPrivate must be true");
+        assert_eq!(call1.1[5], false, "advertise must be false");
+        let stage_path_1 = PathBuf::from(call1.1[1].as_str().unwrap());
+
+        // Write valid bytes and finalize -> succeeds and produces tracked temp playback file
+        fs::write(&stage_path_1, mp4_bytes).unwrap();
+        let fin1: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_1, mp4_sha.clone())).unwrap();
+        assert_eq!(fin1["success"], true);
+        assert_eq!(fin1["value"]["verified"], true);
+        assert_eq!(fin1["value"]["ext"], "mp4");
+        assert_eq!(fin1["value"]["mime"], "video/mp4");
+        assert!(fin1["value"].get("file_url").is_none(), "QML never gets the path");
+        let token1 = fin1["value"]["token"].as_str().unwrap().to_owned();
+        assert!(!stage_path_1.exists(), "staging file moved into the private media folder");
+        assert_eq!(m.media_tmp.token_count(), 1);
+
+        // Open: only by token, re-checked, handed to the system player
+        let opened: Value = serde_json::from_str(&m.open_verified_media(token1.clone())).unwrap();
+        assert_eq!(opened["success"], true, "{opened}");
+        assert_eq!(opened["value"]["opened"], true);
+        let play_path_1 = crate::media::TEST_OPENED.with(|o| o.borrow().last().cloned()).unwrap();
+        assert_eq!(play_path_1.parent().unwrap(), base.join("media-tmp"));
+        assert!(play_path_1.to_string_lossy().ends_with(".mp4"), "extension from the sniffer");
+        assert_eq!(fs::read(&play_path_1).unwrap(), mp4_bytes.to_vec());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&play_path_1).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for bad in ["", "mdeadbeef", "../../etc/passwd", "file:///etc/passwd"] {
+            let r: Value = serde_json::from_str(&m.open_verified_media(bad.to_owned())).unwrap();
+            assert_eq!(r["success"], false, "token {bad:?} must be refused");
+        }
+        // Play again: the checked copy is re-used, no second download
+        let again: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            mp4_sha.clone(),
+            "video".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        assert_eq!(again["value"]["mode"], "reused");
+        assert_eq!(again["value"]["token"], token1.as_str());
+        // A copy changed on disk is never opened
+        fs::write(&play_path_1, b"\x00\x00\x00\x18ftypmp42SWAPPED").unwrap();
+        let swapped: Value = serde_json::from_str(&m.open_verified_media(token1.clone())).unwrap();
+        assert_eq!(swapped["success"], false);
+        assert!(!play_path_1.exists(), "changed copy deleted");
+        let n_opened = crate::media::TEST_OPENED.with(|o| o.borrow().len());
+        assert_eq!(n_opened, 1, "nothing else was opened");
+        // Fetch it again for the Drop check below
+        let st1b: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            mp4_sha.clone(),
+            "video".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        let media_id_1b = st1b["value"]["media_id"].as_str().unwrap().to_owned();
+        let call1b = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        fs::write(PathBuf::from(call1b.1[1].as_str().unwrap()), mp4_bytes).unwrap();
+        let fin1b: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_1b, mp4_sha.clone())).unwrap();
+        assert_eq!(fin1b["success"], true);
+        assert_eq!(fs::read_dir(base.join("media-tmp")).unwrap().count(), 1);
+
+        // 4. Tampered bytes fail SHA-256 verification and delete the staging file
+        let other_sha = sha256_hex(b"another clip");
+        let st2: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            other_sha.clone(),
+            "video".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        let media_id_2 = st2["value"]["media_id"].as_str().unwrap().to_owned();
+        let call2 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let stage_path_2 = PathBuf::from(call2.1[1].as_str().unwrap());
+        fs::write(&stage_path_2, b"\x00\x00\x00\x18ftypmp42TAMPERED").unwrap();
+        let fin2: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_2, other_sha.clone())).unwrap();
+        assert_eq!(fin2["success"], false);
+        assert!(fin2["error"].as_str().unwrap().contains("SHA-256 mismatch"));
+        assert!(!stage_path_2.exists(), "tampered media staging file must be deleted");
+
+        // 5. Non-media payload (HTML) with matching SHA-256 is refused by container sniffer and deleted
+        let html_bytes = b"<!doctype html><script>alert(1)</script>";
+        let html_sha = sha256_hex(html_bytes);
+        let st3: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            html_sha.clone(),
+            "video".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        let media_id_3 = st3["value"]["media_id"].as_str().unwrap().to_owned();
+        let call3 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let stage_path_3 = PathBuf::from(call3.1[1].as_str().unwrap());
+        fs::write(&stage_path_3, html_bytes).unwrap();
+        let fin3: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_3, html_sha)).unwrap();
+        assert_eq!(fin3["success"], false);
+        assert!(fin3["error"].as_str().unwrap().contains("unrecognized"));
+        assert!(!stage_path_3.exists());
+
+        // 6. Staged file exceeding configured cap (1 MB) is refused and deleted even when declared size was unknown
+        let _ = m.config_set(json!({ "max_media_mb": 1 }).to_string());
+        let big_bytes = vec![0x41u8; 1024 * 1024 + 64];
+        let big_sha = sha256_hex(&big_bytes);
+        let st4: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            big_sha.clone(),
+            "audio".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        let media_id_4 = st4["value"]["media_id"].as_str().unwrap().to_owned();
+        let call4 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let stage_path_4 = PathBuf::from(call4.1[1].as_str().unwrap());
+        fs::write(&stage_path_4, &big_bytes).unwrap();
+        let fin4: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_4, big_sha)).unwrap();
+        assert_eq!(fin4["success"], false);
+        assert!(fin4["error"].as_str().unwrap().contains("exceeds"));
+        assert!(!stage_path_4.exists(), "oversized staging file must be deleted");
+
+        // 7. WebVTT captions track: verified, returns vtt_text directly, deletes staging file immediately
+        let vtt_bytes = b"WEBVTT\n\n00:00.000 --> 00:03.500\nHello from LNS!\n";
+        let vtt_sha = sha256_hex(vtt_bytes);
+        let st5: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            vtt_sha.clone(),
+            "captions".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        let media_id_5 = st5["value"]["media_id"].as_str().unwrap().to_owned();
+        let call5 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let stage_path_5 = PathBuf::from(call5.1[1].as_str().unwrap());
+        fs::write(&stage_path_5, vtt_bytes).unwrap();
+        let fin5: Value =
+            serde_json::from_str(&m.finalize_staged_media(media_id_5, vtt_sha)).unwrap();
+        assert_eq!(fin5["success"], true);
+        assert_eq!(fin5["value"]["kind"], "captions");
+        assert!(fin5["value"]["vtt_text"].as_str().unwrap().contains("Hello from LNS!"));
+        assert!(!stage_path_5.exists(), "caption staging file deleted immediately after read");
+
+        // 8. Dropping LnsBrowser deletes the verified copies (and pending staging files)
+        let st6: Value = serde_json::from_str(&m.fetch_verified_media(
+            cid.to_owned(),
+            sha256_hex(b"in-flight clip"),
+            "video".to_owned(),
+            String::new(),
+        ))
+        .unwrap();
+        assert_eq!(st6["success"], true);
+        assert_eq!(st6["value"]["mode"], "basecamp");
+        let call6 = TEST_LAST_STORAGE_CALL.with(|c| c.borrow().clone()).unwrap();
+        let stage_path_6 = PathBuf::from(call6.1[1].as_str().unwrap());
+        fs::write(&stage_path_6, b"in-flight").unwrap();
+        assert!(stage_path_6.exists());
+        let media_dir = base.join("media-tmp");
+        assert_eq!(fs::read_dir(&media_dir).unwrap().count(), 1);
+        drop(m);
+        assert_eq!(fs::read_dir(&media_dir).unwrap().count(), 0, "Drop deletes the verified copies");
+        assert!(!stage_path_6.exists(), "Drop must delete in-flight media staging file");
+        assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&base);
     }

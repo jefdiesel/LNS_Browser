@@ -3998,3 +3998,219 @@ test("a11y 0.4.9: Reduce motion and More contrast settings reach the page and st
   assert.ok(src.includes('config_set", [JSON.stringify({ more_contrast: moreContrastSetting })]'));
   assert.ok(src.includes("Accessible.name: \"Reduce motion\"") && src.includes("Accessible.name: \"More contrast\""));
 });
+
+test("media: size cap clamping, config parsing, formatting, and same-site path enforcement", async () => {
+  const L = await import("./qml/logic.mjs");
+  assert.equal(L.DEFAULT_MAX_MEDIA_MB, 50);
+  assert.equal(L.clampMaxMediaMb(undefined), 50);
+  assert.equal(L.clampMaxMediaMb(0), 50);
+  assert.equal(L.clampMaxMediaMb(-10), 50);
+  assert.equal(L.clampMaxMediaMb(1), 1);
+  assert.equal(L.clampMaxMediaMb(250), 250);
+  assert.equal(L.clampMaxMediaMb(999), 500);
+  assert.equal(L.maxMediaBytesFromMb(50), 50 * 1024 * 1024);
+  assert.equal(L.maxMediaMbFromConfig(null), 50);
+  assert.equal(L.maxMediaMbFromConfig({ max_media_mb: 120 }), 120);
+  assert.equal(L.formatMediaSize(0), "0 B");
+  assert.equal(L.formatMediaSize(512), "512 B");
+  assert.equal(L.formatMediaSize(1536), "1.5 KB");
+  assert.equal(L.formatMediaSize(12.4 * 1024 * 1024), "12.4 MB");
+  assert.equal(L.formatMediaTime(0), "0:00");
+  assert.equal(L.formatMediaTime(65000), "1:05");
+  assert.equal(L.formatMediaTime(3661000), "1:01:01");
+
+  // Same-site path rules: reject external URLs, protocol-relative, cid://, data:, traversal, BiDi
+  assert.equal(L.isSameSiteMediaPath("/media/clip.mp4"), true);
+  assert.equal(L.isSameSiteMediaPath("/audio/track-01.ogg"), true);
+  assert.equal(L.isSameSiteMediaPath("https://example.com/v.mp4"), false);
+  assert.equal(L.isSameSiteMediaPath("http://example.com/v.mp4"), false);
+  assert.equal(L.isSameSiteMediaPath("//cdn.example.com/v.mp4"), false);
+  assert.equal(L.isSameSiteMediaPath("cid://zDvZRwzm123"), false);
+  assert.equal(L.isSameSiteMediaPath("data:video/mp4;base64,AAAA"), false);
+  assert.equal(L.isSameSiteMediaPath("javascript:alert(1)"), false);
+  assert.equal(L.isSameSiteMediaPath("/media/../secret.mp4"), false);
+  assert.equal(L.isSameSiteMediaPath("/media/\u202eclip.mp4"), false);
+  assert.equal(L.isSameSiteMediaPath("/media/clip.mp4?token=1"), false);
+
+  const okCap = L.checkMediaSizeCap(12 * 1024 * 1024, 50);
+  assert.equal(okCap.allowed, true);
+  assert.equal(okCap.known, true);
+  const overCap = L.checkMediaSizeCap(60 * 1024 * 1024, 50);
+  assert.equal(overCap.allowed, false);
+  assert.ok(overCap.message.includes("50 MB"));
+  const raisedCap = L.checkMediaSizeCap(60 * 1024 * 1024, 100);
+  assert.equal(raisedCap.allowed, true);
+});
+
+test("media: placeholder metadata, accessibility labels, and caption track selection", async () => {
+  const L = await import("./qml/logic.mjs");
+  const videoNode = {
+    kind: "media",
+    tag: "video",
+    src_path: "/media/demo.mp4",
+    aria_label: "Demo Video",
+    alt: "Your browser does not play this video.",
+    file_size: 12 * 1024 * 1024,
+    media_tracks: [
+      { src_path: "/media/fr.vtt", kind: "captions", srclang: "fr", label: "French", default: false },
+      { src_path: "/media/en.vtt", kind: "captions", srclang: "en", label: "English", default: true }
+    ]
+  };
+  const defTrack = L.selectDefaultCaptionTrack(videoNode.media_tracks);
+  assert.equal(defTrack.src_path, "/media/en.vtt");
+  assert.equal(L.selectDefaultCaptionTrack(videoNode).src_path, "/media/en.vtt");
+
+  const idleMeta = L.formatMediaPlaceholderA11y(videoNode, null, 50);
+  assert.equal(idleMeta.label, "Demo Video");
+  assert.equal(idleMeta.sizeText, "12.0 MB");
+  assert.equal(idleMeta.factsText, "12.0 MB");
+  assert.equal(idleMeta.canPlay, true);
+  assert.equal(idleMeta.blocked, false);
+  assert.equal(idleMeta.overCap, false);
+  assert.equal(idleMeta.playButtonName, "Play video Demo Video in your computer's player, 12.0 MB");
+  assert.equal(idleMeta.playButtonText, "▶ Play video");
+  assert.equal(idleMeta.statusDescription, "Play opens the verified file in your computer's player.");
+
+  // The fallback text inside <video> is not a title; the file name is.
+  const unnamed = L.formatMediaPlaceholderA11y({ kind: "media", tag: "video", src_path: "/app.mp4", alt: "Your browser does not play this video." }, null, 50);
+  assert.equal(unnamed.label, "app.mp4");
+  assert.equal(unnamed.factsText, "Size checked when you press Play (limit 50 MB)");
+
+  // States after Play: checking (button says so at once), opening, opened (with duration), error
+  const loading = L.formatMediaPlaceholderA11y(videoNode, { status: "loading" }, 50);
+  assert.equal(loading.playButtonText, "Checking…");
+  assert.ok(loading.statusDescription.includes("SHA-256"));
+  const opened = L.formatMediaPlaceholderA11y(videoNode, { status: "opened", size: 1195446, durationMs: 44000 }, 50);
+  assert.equal(opened.factsText, "0:44 · 1.1 MB");
+  assert.equal(opened.playButtonText, "▶ Play again");
+  assert.equal(opened.statusDescription, "Opened in your computer's player. The file matched its SHA-256 hash.");
+  const failed = L.formatMediaPlaceholderA11y(videoNode, { status: "error", error: "SHA-256 mismatch\u202e" }, 50);
+  assert.equal(failed.playButtonText, "Try again");
+  assert.ok(!failed.statusDescription.includes("\u202e"), "error text is cleaned");
+
+  const overMeta = L.formatMediaPlaceholderA11y(
+    Object.assign({}, videoNode, { file_size: 75 * 1024 * 1024 }),
+    null,
+    50
+  );
+  assert.equal(overMeta.overCap, true);
+  assert.equal(overMeta.canPlay, false);
+
+  const blockedMeta = L.formatMediaPlaceholderA11y({
+    kind: "media",
+    tag: "video",
+    src_path: "",
+    media_refusal_reason: "External URL refused"
+  }, null, 50);
+  assert.equal(blockedMeta.blocked, true);
+  assert.equal(blockedMeta.canPlay, false);
+  assert.equal(blockedMeta.statusDescription, "External URL refused");
+});
+
+test("media: WebVTT caption parsing, sanitization, and active cue lookup", async () => {
+  const L = await import("./qml/logic.mjs");
+  assert.equal(L.parseWebVttTimestamp("00:01:02.500"), 62500);
+  assert.equal(L.parseWebVttTimestamp("02:15.250"), 135250);
+  assert.equal(L.parseWebVttTimestamp("00:75.000"), -1);
+
+  const sampleVtt = "\uFEFFWEBVTT - Demo\r\n\r\n" +
+    "NOTE ignored comment\r\n\r\n" +
+    "STYLE\r\n::cue { color: red; }\r\n\r\n" +
+    "1\r\n00:00.500 --> 00:03.000 align:center\r\n<v Alice>Hello &amp; <b>welcome</b>!\r\n\r\n" +
+    "00:00:04.000 --> 00:00:07.500\r\nLine 1\u202e\r\nLine 2\r\n";
+
+  const parsed = L.parseWebVtt(sampleVtt);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.cues.length, 2);
+  assert.equal(parsed.cues[0].startMs, 500);
+  assert.equal(parsed.cues[0].endMs, 3000);
+  assert.equal(parsed.cues[0].text, "Hello & welcome!");
+  assert.equal(parsed.cues[1].text, "Line 1\nLine 2");
+
+  const asText = L.captionsAsText(sampleVtt);
+  assert.equal(asText.ok, true);
+  assert.equal(asText.cueCount, 2);
+  assert.equal(asText.text, "0:00 – 0:03  Hello & welcome!\n0:04 – 0:07  Line 1 Line 2");
+  assert.equal(L.captionsAsText("<html>not captions</html>").ok, false);
+
+  assert.equal(L.parseWebVtt("not a vtt file").ok, false);
+  assert.equal(L.parseWebVtt("WEBVTT\n\n" + "a".repeat(L.MAX_VTT_BYTES + 10)).ok, false);
+});
+
+test("media: static doc poster patching, manifest size enrichment, reading view, and fetch registry", async () => {
+  const L = await import("./qml/logic.mjs");
+  const doc = {
+    root: {
+      kind: "box",
+      tag: "main",
+      children: [
+        {
+          kind: "media",
+          tag: "video",
+          src_path: "/media/clip.mp4",
+          poster_path: "/media/poster.jpg",
+          aria_label: "Clip Title",
+          style: {}
+        }
+      ]
+    }
+  };
+  const enriched = L.enrichStaticDocMediaSizes(doc, {
+    files: {
+      "/media/clip.mp4": { cid: "z1", sha256: "a".repeat(64), size: 5242880 }
+    }
+  });
+  assert.equal(enriched.root.children[0].file_size, 5242880);
+
+  const patched = L.patchStaticDocAssets(enriched, { "/media/poster.jpg": { file_url: "file:///tmp/poster.jpg" } }, {});
+  assert.equal(patched.root.children[0].poster_file_url, "file:///tmp/poster.jpg");
+  assert.ok(L.extractNodePlainText(patched.root.children[0], 200).includes("Clip Title"));
+
+  const reg = L.createMediaFetchRegistry();
+  L.registerActiveMediaFetch(reg, { mediaId: "m1", sessionId: "s1", cid: "cid1", startedAt: 1000 });
+  assert.equal(L.hasActiveMediaFetches(reg), true);
+  const hit = L.takeMatchingActiveMediaFetch(reg, "s1");
+  assert.equal(hit.mediaId, "m1");
+  assert.equal(L.hasActiveMediaFetches(reg), false);
+
+  L.registerActiveMediaFetch(reg, { mediaId: "m2", sessionId: "s2", cid: "cid2", startedAt: 1000 });
+  const expired = L.sweepExpiredMediaFetches(reg, 1000 + L.STAGED_MEDIA_TIMEOUT_MS + 1, L.STAGED_MEDIA_TIMEOUT_MS);
+  assert.equal(expired.length, 1);
+  assert.equal(expired[0].mediaId, "m2");
+});
+
+test("media QML invariants: system player only, no autoplay, no animations, accessible controls, cleanup on exit", () => {
+  const qmlDir = path.join(__dirname, "qml");
+  const blockSrc = fs.readFileSync(path.join(qmlDir, "MediaBlock.qml"), "utf8");
+  const nodeSrc = fs.readFileSync(path.join(qmlDir, "StaticNode.qml"), "utf8");
+  const pageSrc = fs.readFileSync(path.join(qmlDir, "StaticPage.qml"), "utf8");
+  const mainSrc = fs.readFileSync(path.join(qmlDir, "Main.qml"), "utf8");
+
+  // Basecamp ships no Qt Multimedia: no QML file may use it; the system player plays the file.
+  assert.ok(!fs.existsSync(path.join(qmlDir, "MediaPlayerView.qml")), "no in-page player");
+  for (const f of fs.readdirSync(qmlDir)) {
+    if (!/\.(qml|mjs)$/.test(f)) continue;
+    const src = fs.readFileSync(path.join(qmlDir, f), "utf8");
+    assert.ok(!/QtMultimedia|MediaPlayer \{|VideoOutput|AudioOutput/.test(src), f + " uses no Qt Multimedia");
+    assert.ok(!src.includes("Qt.openUrlExternally"), f + " never opens URLs itself (the core does)");
+  }
+  assert.ok(mainSrc.includes('"open_verified_media", [token]'), "QML opens by token through the core");
+  assert.ok(!/(^|[^_])file_url|fileUrl/.test(blockSrc), "the card never sees a media file path (only the poster image)");
+
+  // Never starts by itself, no animations (Reduce motion), accessible buttons
+  assert.ok(!/Behavior on|Animation \{|autoplay|autoPlay/i.test(blockSrc.replace(/`autoplay` is\s+\/\/ ignored|`autoplay` is ignored/g, "")), "MediaBlock.qml: no autoplay, no animations");
+  assert.ok(blockSrc.includes("Accessible.name: mediaCard.meta.playButtonName"));
+  assert.ok(blockSrc.includes('Accessible.name: "Captions for " + mediaCard.meta.label'));
+  assert.ok(/Text \{[\s\S]*?textFormat: Text\.PlainText/.test(blockSrc));
+  assert.ok(!blockSrc.includes("Text.RichText") && !blockSrc.includes("Text.StyledText"), "site text is plain text only");
+
+  // Wiring; copies are deleted on exit, not on navigation (the player may still have one open)
+  assert.ok(nodeSrc.includes('nodeItem.kind === "media"') && nodeSrc.includes("MediaBlock.qml"));
+  assert.ok(pageSrc.includes("signal mediaPlayRequested(") && pageSrc.includes("signal mediaCaptionsRequested(") && pageSrc.includes("property int maxMediaMb"));
+  const destruction = mainSrc.slice(mainSrc.indexOf("Component.onDestruction: {"), mainSrc.indexOf("Component.onDestruction: {") + 200);
+  assert.ok(destruction.includes("cleanupMediaTempFiles()"), "Main.qml deletes checked copies when the browser closes");
+  const resetFn = mainSrc.slice(mainSrc.indexOf("function resetActiveNavigationState("), mainSrc.indexOf("function abortAllPendingSaves("));
+  assert.ok(!resetFn.includes("cleanupMediaTempFiles"), "navigation does not delete a copy the player may have open");
+  assert.ok(mainSrc.includes('text: "Media size limit"') && mainSrc.includes("max_media_mb"), "Settings exposes configurable media size cap");
+  assert.ok(mainSrc.includes("TextEdit {") && mainSrc.includes("textFormat: TextEdit.PlainText"), "captions are shown as plain text");
+});

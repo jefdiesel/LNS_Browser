@@ -11,13 +11,13 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 ## 1. Security Invariants
 
 1. **No page JavaScript ever.** `<script>`, `javascript:` URLs, inline event handlers (`on*=`), `expression()`, and all scripting APIs are stripped and never executed. There is no JavaScript engine for pages (Qt Quick's own runtime runs only the browser interface).
-2. **No external or unpinned subresources.** External `http://`, `https://`, and `//` URLs and `cid://` references are refused in `<link>`, `<img>`, `@font-face`, and CSS. CSS `url(...)` is accepted **only inside `@font-face`** (dropped in all other declarations, even for site-relative paths). Only verified site-relative paths that resolve to a SHA-256-pinned entry and safe inline `data:` assets are loaded.
+2. **No external or unpinned subresources.** External `http://`, `https://`, and `//` URLs and `cid://` references are refused in `<link>`, `<img>`, `<video>`, `<audio>`, `<source>`, `<track>`, `@font-face`, and CSS. CSS `url(...)` is accepted **only inside `@font-face`** (dropped in all other declarations, even for site-relative paths). Only verified site-relative paths that resolve to a SHA-256-pinned entry and safe inline `data:` assets are loaded.
 3. **Hyperlinks (`<a>`).**
    - `lns://...` and site-relative paths navigate inside the browser.
    - `cid://...` links are parsed in markup, but **direct `cid://` navigation is refused** because bare CIDs have no pinned SHA-256 hash and CID multihashes are never verified.
    - `https://...` (well-formed, no embedded credentials) opens a click-to-confirm bar (`Open in Browser` / `Copy Link`) and is never auto-fetched.
    - Same-page fragment-only anchors (`#top`) are kept only in the Names Browser's static renderer, where they scroll to and focus the element with that `id` (skip links, tables of contents); ids are ASCII letters, digits, `-`, `_`, `.`, `:`. `http://`, `javascript:`, `data:`, `file:`, `mailto:`, `basecamp:`, and credentialed URLs are stripped.
-4. **Content integrity.** Every root list, folder list, page, stylesheet, image, font, and binary download fetched from Logos Storage must have a pinned SHA-256 hash in the LNS record (or its folder list) returned by your LEZ RPC and is checked against that SHA-256 before being shown, cached, or saved (entries or roots without a pinned SHA-256 are refused). **Only SHA-256 is checked — the CID multihash is never verified** (CIDs are checked only for 8–128 ASCII alphanumeric syntax). Small on-chain pages and avatars come directly from the LNS record through the RPC.
+4. **Content integrity.** Every root list, folder list, page, stylesheet, image, font, video or audio file, captions file and binary download fetched from Logos Storage must have a pinned SHA-256 hash in the LNS record (or its folder list) returned by your LEZ RPC and is checked against that SHA-256 before being shown, cached, or saved (entries or roots without a pinned SHA-256 are refused). **Only SHA-256 is checked — the CID multihash is never verified** (CIDs are checked only for 8–128 ASCII alphanumeric syntax). Small on-chain pages and avatars come directly from the LNS record through the RPC.
 5. **Resource caps.** Inputs exceeding profile caps are safely truncated or rejected without crashing or stalling Basecamp.
 
 ### Resource Caps
@@ -40,6 +40,7 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 | `MAX_IMAGE_BYTES` | 4 MiB | Per verified raster image (`png`, `jpeg`, `gif`, `webp`; max 4,096 px per side, 16 MP per image, 64 MP per-page budget [note: cached images can bring counted pixels to ~128 MP, still capped at 16 MP/image and 2,048 px decode]; inline `data:image/*` capped at 256 KiB) |
 | `MAX_FONT_BYTES` | 4 MiB | Per verified site font (**raw `ttf` and `otf` only**; `woff` and `woff2` are rejected by the font cache; inline `data:` font capped at 512 KiB) |
 | Download buttons | 16 | Verified download buttons per page |
+| Media size limit | 50 MB (Settings, 1–500 MB) | Per `video`/`audio` file, checked before the download when the site lists the size and again on the downloaded file; up to 32 media elements, 8 `source` and 8 `track` per element; WebVTT captions ≤ 512 KiB |
 | Link / URL length | 1,024 B / 2,048 B | Max link target / address length |
 
 ---
@@ -74,13 +75,16 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 | `img` | `src`, `alt`, `width`, `height`, `class`, `id`, `style` | Verified site-relative path (`png`, `jpeg`, `gif`, `webp`, or `svg` ≤ 64 KiB) or inline `data:image/(png\|jpeg\|gif\|webp);base64,...` (≤ 256 KiB); `cid://` and external URLs are refused |
 | `figure`, `figcaption` | Global (`id`, `class`, `style`) | Block container + caption |
 | `details`, `summary` | `open` (on `details`), global | Native zero-JS collapsible disclosure widget |
+| `video`, `audio` | `src`, `poster` (on `video`), `width`, `height`, `title`, `aria-label`, global | Same-site files only (`cid://`, `data:` and outside URLs are refused). Drawn as a card: the poster (same-site, checked like any image), the title (`aria-label`, then `title`, then the file name), the file size when the site lists it, and a Play button. Play downloads the whole file (up to Settings > Media size limit, 50 MB by default), checks its SHA-256, and opens the checked copy in the computer's default player. `autoplay`, `preload`, `controls`, `loop` and `muted` are ignored: nothing starts until the user presses Play. The text inside the element (for browsers that cannot play) is not drawn. |
+| `source` | `src`, `type` (inside `video`/`audio`) | The first same-site source is the one played; others are ignored |
+| `track` | `kind="captions"`, `src`, `srclang`, `label`, `default` | Same-site WebVTT (≤ 512 KiB). A Captions button shows the checked file as text in the browser; the system player is not given the track. Other kinds are ignored |
 | `svg` | `viewBox`, `width`, `height`, `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `opacity`, `transform="translate(x,y)"`, `aria-label`, `class`, `id`, `style` | Safe geometric subset only: `svg`, `defs`, `g`, `path`, `use href="#id"`, `rect` (with `rx`/`ry`), `circle`, `polygon`. Rejected wholesale if text contains `<script`, `<foreignObject`, `<iframe`, `<embed`, `<object`, `<image`, `<animate`, `<set`, `<!ENTITY`, `<!DOCTYPE`, `javascript:`, `http://`, `https://`, `data:`, `file:`, `url(http`, `url(data`, or inline `on*=` (case-insensitive); standard `xmlns` and `xmlns:xlink` are allowed |
 
 ### Global Allowed Attributes
 `id`, `class`, `style`, `aria-label` (plus `href` and `download` on `a`).
 
 ### Stripped / Ignored Elements
-- **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `audio`, `video`, `source`, `track`, `input`, `select`, `button`.
+- **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `input`, `select`, `button`.
 - **Ignored safely (content kept):** Any other HTML element (e.g. `form`, `label`, `u`, unknown custom tags) has its tag ignored while its inner text is drawn as ordinary text, without executing scripts or triggering network fetches.
 - **Hidden content:** Boxes hidden by CSS with `display: none` or `visibility: hidden`/`collapse` (or an `absolute`/`fixed` box at `opacity: 0`) are dropped. Content hidden with the "visually hidden" patterns (`clip`, `clip-path: inset(50%)`, 1×1 `overflow: hidden`, offscreen `absolute`/`fixed`, `sr-only`/`visually-hidden` classes) is kept for screen readers but never drawn: a hidden link (such as a skip link) is in the Tab order and shows itself while focused.
 - **Refused images:** An `img` the client will not load (outside URL, unsupported or bad `data:`) keeps its `alt` text as a placeholder, drawn like an image that failed to load; with an empty or missing `alt` it is dropped.

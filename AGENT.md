@@ -275,6 +275,7 @@ By design, Basecamp's default LNS Browser renders pages **natively in Qt Quick**
 
 - **All JavaScript (`<script>`, `on*=` attributes, `javascript:` URLs):** Stripped and never executed. Embedded web engines carry a huge privacy and security attack surface (fingerprinting, JIT/renderer CVEs, covert network beacons). LNS sites are static documents by design; interactive disclosures work via native `<details>`/`<summary>` and multi-page navigation via plain `<a href>`.
 - **External subresources (`https://` stylesheets, images, fonts, CSS `url(https://...)`, `@import`):** Ignored and never fetched, preventing IP/tracking leaks to third-party servers. Bundle all CSS, images, and fonts inside your site CID (or inline `<style>`, `<svg>`, and `data:image/*`).
-- **Forms, embeds, and active media (`<form>`, `<input>`, `<iframe>`, `<object>`, `<embed>`, `<canvas>`, `<video>`, `<audio>`):** Ignored safely.
+- **Forms and embeds (`<form>`, `<input>`, `<iframe>`, `<object>`, `<embed>`, `<canvas>`):** Ignored safely.
+- **Video and audio (`<video>`, `<audio>`, `<source>`, `<track kind="captions">`):** Same-site files only. Basecamp shows a card with the poster, title and size; Play downloads the whole file, checks its SHA-256 and opens it in the computer's default player (nothing autoplays). Keep files under 50 MB (the default limit), give the element an `aria-label` or `title`, and add a WebVTT captions track and a transcript on the page.
 - **Unsupported CSS selectors/properties** (e.g. `position: fixed/absolute`, CSS animations/transforms, `::before`/`::after`, `:nth-child()`): Ignored gracefully without breaking surrounding layout.
 

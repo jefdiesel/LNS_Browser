@@ -246,6 +246,10 @@ Item {
             w = (svgCanvas.svgNode && svgCanvas.svgNode.natural_width > 0)
                 ? Number(svgCanvas.svgNode.natural_width) * zoom
                 : Math.round(100 * zoom)
+        } else if (kind === "media") {
+            w = (node && node.natural_width > 0)
+                ? Number(node.natural_width) * zoom
+                : Math.round(560 * zoom)
         }
         if (st.max_width !== null && st.max_width !== undefined && Number(st.max_width) > 0) {
             w = Math.min(w, Number(st.max_width) * zoom)
@@ -306,6 +310,7 @@ Item {
         if (kind === "hr") return hrRect.height
         if (kind === "details") return detailsCol.implicitHeight
         if (kind === "table") return tableCol.implicitHeight
+        if (kind === "media") return mediaLoader.height
         return 0
     }
     readonly property real naturalOuterH: mTop + mBottom + naturalVisualHeight
@@ -1828,6 +1833,32 @@ Item {
                     Accessible.ignored: true
                 }
             }
+        }
+    }
+
+    // ── 8. MEDIA NODE (<video> / <audio>) ────────────────────────────────
+    // Media card: Play checks the same-site file and opens it in the computer's own player.
+    Loader {
+        id: mediaLoader
+        visible: nodeItem.kind === "media"
+        active: nodeItem.kind === "media"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        height: (visible && item) ? item.implicitHeight : 0
+        source: nodeItem.kind === "media" ? "MediaBlock.qml" : ""
+        onLoaded: {
+            if (!item) return
+            item.node = Qt.binding(function() { return nodeItem.node })
+            item.pageController = nodeItem.pageController
+            item.resolvedBoxW = Qt.binding(function() { return nodeItem.resolvedBoxW })
+            item.zoom = Qt.binding(function() { return nodeItem.zoom })
+            item.textZoom = Qt.binding(function() { return nodeItem.textZoom })
+            item.isDark = Qt.binding(function() { return nodeItem.isDarkPageTheme })
+            item.focusRingColor = Qt.binding(function() { return nodeItem.focusRingColor })
+            item.focusRingHaloColor = Qt.binding(function() { return nodeItem.focusRingHaloColor })
+            item.sansFont = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next" })
+            item.monoFont = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo" })
         }
     }
 }

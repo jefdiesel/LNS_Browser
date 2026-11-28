@@ -47,6 +47,9 @@ pub const MAX_TOTAL_SELECTOR_CHECKS: usize = 2_000_000;
 pub const MAX_PAGE_DOWNLOADS: usize = 16;
 pub const MAX_PAGE_SVG_OPS: usize = 1024;
 pub const MAX_PAGE_SVG_PATH_BYTES: usize = 128 * 1024;
+pub const MAX_PAGE_MEDIA: usize = 32;
+pub const MAX_MEDIA_SOURCES: usize = 8;
+pub const MAX_MEDIA_TRACKS: usize = 8;
 const MAX_TITLE: usize = 200;
 const MAX_DATA_IMG_BYTES: usize = 256 * 1024;
 const MAX_DATA_FONT_BYTES: usize = 512 * 1024;
@@ -59,14 +62,15 @@ const ALLOWED_TAGS: [&str; 50] = [
     "caption",
 ];
 
-const EXTRA_ALLOWED_TAGS: [&str; 3] = ["details", "summary", "svg"];
+const EXTRA_ALLOWED_TAGS: [&str; 7] = [
+    "details", "summary", "svg", "video", "audio", "source", "track",
+];
 
-const VOID_TAGS: [&str; 5] = ["br", "hr", "img", "meta", "link"];
+const VOID_TAGS: [&str; 7] = ["br", "hr", "img", "meta", "link", "source", "track"];
 
-const STRIP_CONTENT_TAGS: [&str; 20] = [
+const STRIP_CONTENT_TAGS: [&str; 16] = [
     "script", "iframe", "object", "embed", "textarea", "xmp", "noembed", "noframes", "noscript",
-    "plaintext", "math", "template", "canvas", "audio", "video", "source", "track", "input",
-    "select", "button",
+    "plaintext", "math", "template", "canvas", "input", "select", "button",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +152,23 @@ impl Default for RenderOptions {
 pub struct SiteAssetRef {
     pub src_path: Option<String>,
     pub src_cid: Option<String>,
+}
+
+/// Same-site media source candidate from `<video src>` / `<audio src>` / `<source src>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSourceSpec {
+    pub src_path: String,
+    pub mime_type: Option<String>,
+}
+
+/// Same-site WebVTT caption track from `<track kind="captions" src="...">`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrackSpec {
+    pub kind: String,
+    pub src_path: String,
+    pub srclang: Option<String>,
+    pub label: Option<String>,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,7 +568,7 @@ impl TextRun {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderNode {
-    pub kind: String, // "box" | "text" | "image" | "svg" | "hr" | "details" | "table"
+    pub kind: String, // "box" | "text" | "image" | "svg" | "hr" | "details" | "table" | "media"
     pub tag: String,
     pub style: Box<ResolvedStyle>,
     pub href: Option<String>,
@@ -575,11 +596,27 @@ pub struct RenderNode {
     pub sr_only: bool,
     /// The element's id, so `#id` links on the same page can scroll and move focus to it.
     pub anchor_id: Option<String>,
-    /// An image the core refused (outside URL, bad data:): only its alt text is kept.
+    /// An image or media element the core refused (outside URL, cid://, bad data:).
     pub blocked: bool,
     /// The language of this part of the page (BCP 47 tag from the nearest `lang` attribute), only
     /// where it differs from the page's own `<html lang>` (see `apply_effective_lang`).
     pub lang: Option<String>,
+    /// Ordered same-site sources for `kind == "media"` (`<video>` / `<audio>`).
+    pub media_sources: Vec<MediaSourceSpec>,
+    /// Same-site `<track kind="captions">` WebVTT tracks for `kind == "media"`.
+    pub media_tracks: Vec<MediaTrackSpec>,
+    /// Same-site poster image path for `<video poster="...">` (never external/cid/data).
+    pub poster_path: Option<String>,
+    /// Verified local `file://` URL for the poster image, if materialized.
+    pub poster_file_url: Option<String>,
+    /// Known byte size of the primary media file (from site manifest when available).
+    pub file_size: Option<u64>,
+    /// Whether `<video>`/`<audio>` had `loop` attribute.
+    pub media_loop: bool,
+    /// Whether `<video>`/`<audio>` had `muted` attribute (NEVER enables autoplay).
+    pub media_muted: bool,
+    /// Human-readable reason media playback was refused (e.g., outside URL or cid://).
+    pub media_refusal_reason: Option<String>,
 }
 
 impl Drop for RenderNode {
@@ -627,6 +664,14 @@ impl RenderNode {
             anchor_id: None,
             blocked: false,
             lang: None,
+            media_sources: Vec::new(),
+            media_tracks: Vec::new(),
+            poster_path: None,
+            poster_file_url: None,
+            file_size: None,
+            media_loop: false,
+            media_muted: false,
+            media_refusal_reason: None,
         }
     }
 
@@ -699,6 +744,51 @@ impl RenderNode {
         if let Some(ref l) = self.lang {
             v["lang"] = Value::String(l.clone());
         }
+        if self.kind == "media" {
+            let sources_json: Vec<Value> = self
+                .media_sources
+                .iter()
+                .map(|s| {
+                    json!({
+                        "src_path": s.src_path,
+                        "type": s.mime_type,
+                    })
+                })
+                .collect();
+            let tracks_json: Vec<Value> = self
+                .media_tracks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "kind": t.kind,
+                        "src_path": t.src_path,
+                        "srclang": t.srclang,
+                        "label": t.label,
+                        "default": t.is_default,
+                    })
+                })
+                .collect();
+            v["media_sources"] = Value::Array(sources_json);
+            v["media_tracks"] = Value::Array(tracks_json);
+            if let Some(ref pp) = self.poster_path {
+                v["poster_path"] = Value::String(pp.clone());
+            }
+            if let Some(ref pfu) = self.poster_file_url {
+                v["poster_file_url"] = Value::String(pfu.clone());
+            }
+            if let Some(sz) = self.file_size {
+                v["file_size"] = Value::from(sz);
+            }
+            if self.media_loop {
+                v["media_loop"] = Value::Bool(true);
+            }
+            if self.media_muted {
+                v["media_muted"] = Value::Bool(true);
+            }
+            if let Some(ref reason) = self.media_refusal_reason {
+                v["media_refusal_reason"] = Value::String(reason.clone());
+            }
+        }
         v
     }
 
@@ -749,6 +839,7 @@ pub struct StaticDocument {
     pub stylesheets: Vec<SiteAssetRef>,
     pub fonts: Vec<FontFaceSpec>,
     pub images: Vec<SiteAssetRef>,
+    pub media: Vec<String>,
     pub downloads: Vec<DownloadLink>,
     pub skipped_unverified: usize,
     pub root: RenderNode,
@@ -818,6 +909,7 @@ impl StaticDocument {
             "stylesheets": stylesheets,
             "fonts": fonts,
             "images": images,
+            "media": self.media,
             "downloads": downloads,
             "skipped_unverified": self.skipped_unverified,
             "root": self.root.to_json(),
@@ -873,6 +965,7 @@ impl StaticDocument {
             stylesheets: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
+            media: Vec::new(),
             downloads: Vec::new(),
             skipped_unverified: 0,
             root,
@@ -1009,6 +1102,8 @@ fn render_static_html_inner(
 
     let mut images: Vec<SiteAssetRef> = Vec::new();
     let mut seen_images: HashSet<String> = HashSet::new();
+    let mut media: Vec<String> = Vec::new();
+    let mut seen_media: HashSet<String> = HashSet::new();
     let mut downloads: Vec<DownloadLink> = Vec::new();
 
     let mut build_ctx = BuildCtx {
@@ -1019,6 +1114,8 @@ fn render_static_html_inner(
         svg_class_fills: &svg_class_fills,
         images: &mut images,
         seen_images: &mut seen_images,
+        media: &mut media,
+        seen_media: &mut seen_media,
         downloads: &mut downloads,
         has_svg: parsed.has_svg,
         svg_ops_used: 0,
@@ -1041,6 +1138,7 @@ fn render_static_html_inner(
         stylesheets: parsed.stylesheet_refs,
         fonts,
         images,
+        media,
         downloads,
         skipped_unverified: 0,
         root,
@@ -1293,6 +1391,15 @@ fn apply_element_attrs(node: &mut DomNode, attrs: &str) {
         node.width_attr = extract_attr(attrs, "width").and_then(|v| parse_px_u32(&v));
         node.height_attr = extract_attr(attrs, "height").and_then(|v| parse_px_u32(&v));
     }
+    if matches!(node.tag.as_str(), "video" | "audio" | "source" | "track") {
+        if let Some(s) = extract_attr(attrs, "src") {
+            node.src = Some(decode_entities(s.trim()));
+        }
+        if node.tag == "video" {
+            node.width_attr = extract_attr(attrs, "width").and_then(|v| parse_px_u32(&v));
+            node.height_attr = extract_attr(attrs, "height").and_then(|v| parse_px_u32(&v));
+        }
+    }
     if node.tag == "details" {
         node.open_attr = has_attr_flag(attrs, "open");
     }
@@ -1340,6 +1447,37 @@ fn resolve_site_asset_ref(raw: &str, site_base: &str, current_path: &str) -> Opt
         src_path: Some(resolved),
         src_cid: None,
     })
+}
+
+/// Resolves a media, poster, or caption `src` strictly to a same-site normalized path.
+/// Refuses outside URLs (`http://`, `https://`, `//`), direct `cid://`, `data:`, `file:`,
+/// `javascript:`, `blob:`, fragments, and BiDi/control characters.
+pub(crate) fn resolve_same_site_path(raw: &str, current_path: &str) -> Option<String> {
+    let clean = decode_entities(raw.trim());
+    if clean.is_empty()
+        || clean.len() > 1024
+        || clean.chars().any(crate::links::is_bidi_or_control)
+    {
+        return None;
+    }
+    if clean.contains(':') || clean.starts_with("//") || clean.starts_with('#') {
+        return None;
+    }
+    let path_only = clean.split(['?', '#']).next().unwrap_or("");
+    if path_only.is_empty() {
+        return None;
+    }
+    let resolved = if path_only.starts_with('/') {
+        normalize_site_path(path_only)
+    } else {
+        let clean_cur = current_path.split(['?', '#']).next().unwrap_or("/");
+        let dir = clean_cur.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        normalize_site_path(&format!("{dir}/{path_only}"))
+    };
+    if resolved == "/" || resolved.ends_with('/') {
+        return None;
+    }
+    Some(resolved)
 }
 
 fn parse_html_dom(
@@ -1471,7 +1609,7 @@ fn parse_html_dom(
 
         // Strip forbidden / raw scriptable elements with content
         if !is_close && STRIP_CONTENT_TAGS.contains(&tag_name.as_str()) {
-            if !is_self_closing && tag_name != "input" && tag_name != "source" && tag_name != "track" {
+            if !is_self_closing && tag_name != "input" {
                 let (_, next_i) = find_raw_close(input, i, &tag_name);
                 i = next_i;
             }
@@ -2661,6 +2799,11 @@ fn ua_defaults_for_tag(tag: &str, scheme: ColorScheme) -> Vec<(&'static str, &'s
         "figure" => vec![
             ("display", "block"),
             ("margin-top", "12px"),
+            ("margin-bottom", "12px"),
+        ],
+        "video" | "audio" => vec![
+            ("display", "block"),
+            ("margin-top", "8px"),
             ("margin-bottom", "12px"),
         ],
         "figcaption" => vec![
@@ -4503,6 +4646,8 @@ struct BuildCtx<'a> {
     svg_class_fills: &'a HashMap<String, String>,
     images: &'a mut Vec<SiteAssetRef>,
     seen_images: &'a mut HashSet<String>,
+    media: &'a mut Vec<String>,
+    seen_media: &'a mut HashSet<String>,
     downloads: &'a mut Vec<DownloadLink>,
     has_svg: bool,
     svg_ops_used: usize,
@@ -4741,6 +4886,217 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     rn.natural_width = node.width_attr;
     rn.natural_height = node.height_attr;
     Some(rn)
+}
+
+fn collect_dom_plain_text(node_idx: usize, nodes: &[DomNode], max_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut stack: Vec<usize> = nodes[node_idx].children.iter().rev().copied().collect();
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 256 {
+            break;
+        }
+        visited += 1;
+        let n = &nodes[idx];
+        if n.kind == DomNodeKind::Text {
+            let trimmed = n.text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        } else if !matches!(n.tag.as_str(), "source" | "track") {
+            for &ch in n.children.iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+    crate::links::clean_display_text(&parts.join(" "), max_chars)
+}
+
+fn sanitize_mime_hint(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 128 {
+        return None;
+    }
+    if clean.chars().any(crate::links::is_bidi_or_control) {
+        return None;
+    }
+    // Keep only safe MIME type + optional codec parameter characters
+    if !clean.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-' | b'+' | b'.' | b';' | b' ' | b'=' | b'"' | b',' | b'_'
+            )
+    }) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Builds a `kind: "media"` render node for `<video>` / `<audio>`:
+/// - Same-site files only (rejects `http://`, `https://`, `//`, `cid://`, `data:`, etc.).
+/// - Tap-to-play only: `autoplay` (even when `muted`) and `preload` are strictly ignored.
+/// - Parses `<source src="..." type="...">` children and `<track kind="captions" src="..." ...>` WebVTT tracks.
+/// - Same-site `<video poster="...">` is queued via `ctx.images` (never external/`cid://`/`data:`).
+fn resolve_media_node(node_idx: usize, ctx: &mut BuildCtx) -> Option<RenderNode> {
+    let node = &ctx.nodes[node_idx];
+    let is_video = node.tag == "video";
+    let is_audio = node.tag == "audio";
+    if !is_video && !is_audio {
+        return None;
+    }
+    let style = ctx.styles[node_idx].clone();
+    if is_visually_hidden_or_offscreen(&style) {
+        return None;
+    }
+
+    let mut sources: Vec<MediaSourceSpec> = Vec::new();
+    let mut seen_src: HashSet<String> = HashSet::new();
+    let mut rejected_external_or_invalid = false;
+
+    // Direct `src` attribute on `<video>` / `<audio>`
+    if let Some(ref raw_src) = node.src {
+        let trimmed = raw_src.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = resolve_same_site_path(trimmed, ctx.current_path) {
+                if seen_src.insert(path.clone()) {
+                    sources.push(MediaSourceSpec {
+                        src_path: path,
+                        mime_type: None,
+                    });
+                }
+            } else {
+                rejected_external_or_invalid = true;
+            }
+        }
+    }
+
+    // Child `<source>` and `<track>` elements
+    let mut tracks: Vec<MediaTrackSpec> = Vec::new();
+    let mut seen_tracks: HashSet<String> = HashSet::new();
+    let children = node.children.clone();
+    for ch_idx in children {
+        let ch = &ctx.nodes[ch_idx];
+        if ch.tag == "source" {
+            if sources.len() >= MAX_MEDIA_SOURCES {
+                continue;
+            }
+            if let Some(ref raw_src) = ch.src {
+                let trimmed = raw_src.trim();
+                if !trimmed.is_empty() {
+                    if let Some(path) = resolve_same_site_path(trimmed, ctx.current_path) {
+                        if seen_src.insert(path.clone()) {
+                            let mime = extract_attr(&ch.raw_attrs, "type")
+                                .and_then(|t| sanitize_mime_hint(&decode_entities(&t)));
+                            sources.push(MediaSourceSpec {
+                                src_path: path,
+                                mime_type: mime,
+                            });
+                        }
+                    } else {
+                        rejected_external_or_invalid = true;
+                    }
+                }
+            }
+        } else if ch.tag == "track" {
+            if tracks.len() >= MAX_MEDIA_TRACKS {
+                continue;
+            }
+            let kind_attr = extract_attr(&ch.raw_attrs, "kind")
+                .map(|k| decode_entities(k.trim()).to_ascii_lowercase())
+                .unwrap_or_else(|| "subtitles".to_owned());
+            if kind_attr != "captions" {
+                continue;
+            }
+            let Some(raw_src) = ch.src.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(path) = resolve_same_site_path(raw_src, ctx.current_path) else {
+                continue;
+            };
+            if !seen_tracks.insert(path.clone()) {
+                continue;
+            }
+            let srclang = extract_attr(&ch.raw_attrs, "srclang")
+                .and_then(|l| sanitize_lang_tag(&decode_entities(&l)));
+            let label = extract_attr(&ch.raw_attrs, "label")
+                .map(|l| crate::links::clean_display_text(&decode_entities(&l), 80))
+                .filter(|s| !s.is_empty());
+            let is_default = has_attr_flag(&ch.raw_attrs, "default");
+            tracks.push(MediaTrackSpec {
+                kind: "captions".to_owned(),
+                src_path: path,
+                srclang,
+                label,
+                is_default,
+            });
+        }
+    }
+
+    // Same-site poster image (`<video poster="...">` only; never external, `cid://`, or `data:`)
+    let mut poster_path: Option<String> = None;
+    if is_video {
+        if let Some(raw_poster) = extract_attr(&node.raw_attrs, "poster") {
+            if let Some(p) = resolve_same_site_path(&raw_poster, ctx.current_path) {
+                if ctx.seen_images.insert(p.clone()) {
+                    ctx.images.push(SiteAssetRef {
+                        src_path: Some(p.clone()),
+                        src_cid: None,
+                    });
+                }
+                poster_path = Some(p);
+            }
+        }
+    }
+
+    let title_attr = extract_attr(&node.raw_attrs, "title")
+        .map(|t| crate::links::clean_display_text(&decode_entities(&t), MAX_TITLE))
+        .filter(|s| !s.is_empty());
+    let fallback_text = {
+        let t = collect_dom_plain_text(node_idx, ctx.nodes, MAX_TITLE);
+        if t.is_empty() { None } else { Some(t) }
+    };
+
+    // Intentionally ignore `autoplay` (even when `muted`) and `preload` — always tap-to-play.
+    let media_loop = has_attr_flag(&node.raw_attrs, "loop");
+    let media_muted = has_attr_flag(&node.raw_attrs, "muted");
+
+    let mut rn = RenderNode::empty_box(&node.tag, style);
+    rn.kind = "media".to_owned();
+    rn.aria_label = node.aria_label.clone().or(title_attr);
+    rn.alt = fallback_text;
+    rn.lang = element_lang(node);
+    rn.anchor_id = clean_anchor_id(node.id_attr.as_ref());
+    rn.natural_width = node.width_attr;
+    rn.natural_height = node.height_attr;
+    rn.poster_path = poster_path;
+    rn.media_loop = media_loop;
+    rn.media_muted = media_muted;
+
+    if let Some(primary) = sources.first() {
+        let primary_path = primary.src_path.clone();
+        if ctx.media.len() < MAX_PAGE_MEDIA && ctx.seen_media.insert(primary_path.clone()) {
+            ctx.media.push(primary_path.clone());
+        }
+        rn.src_path = Some(primary_path);
+        rn.media_sources = sources;
+        rn.media_tracks = tracks;
+        rn.blocked = false;
+        Some(rn)
+    } else if rejected_external_or_invalid {
+        rn.blocked = true;
+        rn.media_refusal_reason = Some(
+            "Media refused: only same-site files are allowed (outside URLs and direct cid:// sources are blocked)."
+                .to_owned(),
+        );
+        Some(rn)
+    } else if rn.aria_label.is_some() || rn.alt.is_some() {
+        rn.blocked = true;
+        rn.media_refusal_reason = Some("No playable same-site media source.".to_owned());
+        Some(rn)
+    } else {
+        None
+    }
 }
 
 fn resolve_svg_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut BuildCtx) -> Option<RenderNode> {
@@ -5096,7 +5452,14 @@ fn contains_block_or_media_child(node_idx: usize, ctx: &BuildCtx) -> bool {
         if is_visually_hidden_or_offscreen(st) {
             continue;
         }
-        if n.kind == DomNodeKind::Svg || n.tag == "img" || n.tag == "hr" || n.tag == "details" || n.tag == "table" {
+        if n.kind == DomNodeKind::Svg
+            || n.tag == "img"
+            || n.tag == "video"
+            || n.tag == "audio"
+            || n.tag == "hr"
+            || n.tag == "details"
+            || n.tag == "table"
+        {
             return true;
         }
         if !is_inline_tag(&n.tag)
@@ -5170,7 +5533,13 @@ fn build_box_node(
             HiddenMode::VisuallyHidden if ch.kind != DomNodeKind::Text => {
                 // Kept for screen readers, never drawn: inline text joins the runs (marked
                 // sr_only), a block becomes an sr_only node. Hidden media stays dropped.
-                if ch.kind == DomNodeKind::Svg || ch.tag == "img" {
+                if ch.kind == DomNodeKind::Svg
+                    || ch.tag == "img"
+                    || ch.tag == "video"
+                    || ch.tag == "audio"
+                    || ch.tag == "source"
+                    || ch.tag == "track"
+                {
                     continue;
                 }
                 let pending_has_visible_text = pending_runs.iter().any(|r| !r.sr_only && !r.is_br && !r.text.trim().is_empty());
@@ -5241,6 +5610,20 @@ fn build_box_node(
             if let Some(img_rn) = resolve_img_node(ch_idx, active_href.as_deref(), ctx) {
                 out_children.push(img_rn);
             }
+            continue;
+        }
+
+        if ch.tag == "video" || ch.tag == "audio" {
+            if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), preserve_ws, box_handles_href) {
+                out_children.push(tn);
+            }
+            if let Some(media_rn) = resolve_media_node(ch_idx, ctx) {
+                out_children.push(media_rn);
+            }
+            continue;
+        }
+
+        if ch.tag == "source" || ch.tag == "track" {
             continue;
         }
 
@@ -5371,6 +5754,18 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
         }
         if ch.tag == "summary" && summary_node.is_none() {
             summary_node = Some(build_box_node(ch_idx, inherited_href, false, ctx));
+            continue;
+        }
+        if ch.tag == "video" || ch.tag == "audio" {
+            if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), false, None) {
+                body_children.push(tn);
+            }
+            if let Some(media_rn) = resolve_media_node(ch_idx, ctx) {
+                body_children.push(media_rn);
+            }
+            continue;
+        }
+        if ch.tag == "source" || ch.tag == "track" {
             continue;
         }
         let treat_as_inline = ch.kind == DomNodeKind::Text
@@ -6583,5 +6978,107 @@ mod tests {
         assert_eq!(svg.kind, "svg");
         assert_eq!(svg.alt.as_deref(), Some("Site logo"));
         assert_eq!(svg.aria_label.as_deref(), Some("Site logo"));
+    }
+
+    #[test]
+    fn media_parses_same_site_video_audio_sources_tracks_and_posters_without_autoplay() {
+        let html = r##"<!doctype html>
+        <html lang="en">
+        <body>
+          <video id="demo-vid" autoplay muted loop preload="auto" poster="./thumb.png" width="640" height="360" aria-label="Launch talk">
+            <source src="https://evil.example/tracker.mp4" type="video/mp4">
+            <source src="./media/talk.mp4" type="video/mp4">
+            <source src="media/talk.webm" type="video/webm">
+            <track kind="captions" src="./media/talk.vtt" srclang="en" label="English" default>
+            <track kind="captions" src="https://evil.example/sub.vtt" srclang="fr" label="Evil">
+            <track kind="metadata" src="./media/meta.vtt">
+            Fallback description
+          </video>
+          <audio src="../clips/theme.ogg" autoplay muted title="Theme song"></audio>
+        </body>
+        </html>"##;
+
+        let mut o = opts(960.0, ColorScheme::Light);
+        o.current_path = "/posts/hello.html".to_owned();
+        let doc = render_static_html(html, &HashMap::new(), &o);
+
+        // Video node
+        let vid = &doc.root.children[0];
+        assert_eq!(vid.kind, "media");
+        assert_eq!(vid.tag, "video");
+        assert!(!vid.blocked);
+        assert_eq!(vid.anchor_id.as_deref(), Some("demo-vid"));
+        assert_eq!(vid.aria_label.as_deref(), Some("Launch talk"));
+        assert_eq!(vid.alt.as_deref(), Some("Fallback description"));
+        assert_eq!(vid.src_path.as_deref(), Some("/posts/media/talk.mp4"));
+        assert_eq!(vid.media_sources.len(), 2, "external source dropped, 2 same-site kept");
+        assert_eq!(vid.media_sources[0].src_path, "/posts/media/talk.mp4");
+        assert_eq!(vid.media_sources[0].mime_type.as_deref(), Some("video/mp4"));
+        assert_eq!(vid.media_sources[1].src_path, "/posts/media/talk.webm");
+        assert_eq!(vid.poster_path.as_deref(), Some("/posts/thumb.png"));
+        assert_eq!(vid.natural_width, Some(640));
+        assert_eq!(vid.natural_height, Some(360));
+        assert!(vid.media_loop);
+        assert!(vid.media_muted);
+
+        // Captions track: only same-site kind="captions" kept; external and metadata tracks dropped
+        assert_eq!(vid.media_tracks.len(), 1);
+        assert_eq!(vid.media_tracks[0].kind, "captions");
+        assert_eq!(vid.media_tracks[0].src_path, "/posts/media/talk.vtt");
+        assert_eq!(vid.media_tracks[0].srclang.as_deref(), Some("en"));
+        assert_eq!(vid.media_tracks[0].label.as_deref(), Some("English"));
+        assert!(vid.media_tracks[0].is_default);
+
+        // Poster is queued through doc.images (same-site verified image pipeline)
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].src_path.as_deref(), Some("/posts/thumb.png"));
+
+        // Audio node resolves ../ relative path cleanly
+        let aud = &doc.root.children[1];
+        assert_eq!(aud.kind, "media");
+        assert_eq!(aud.tag, "audio");
+        assert!(!aud.blocked);
+        assert_eq!(aud.src_path.as_deref(), Some("/clips/theme.ogg"));
+        assert_eq!(aud.aria_label.as_deref(), Some("Theme song"));
+
+        // doc.media lists unique same-site media paths
+        assert_eq!(doc.media, vec!["/posts/media/talk.mp4", "/clips/theme.ogg"]);
+
+        // JSON never leaks external URLs and never emits autoplay
+        let j = doc.to_json();
+        let j_str = j.to_string();
+        assert!(!j_str.contains("evil.example"));
+        assert!(!j_str.contains("autoplay"));
+        assert!(!j_str.contains("preload"));
+    }
+
+    #[test]
+    fn media_refuses_external_cid_data_and_protocol_relative_sources() {
+        let html = r##"<!doctype html>
+        <html><body>
+          <video src="https://cdn.example/video.mp4" poster="https://cdn.example/p.jpg" aria-label="Outside video"></video>
+          <audio src="http://insecure.example/song.mp3"></audio>
+          <video><source src="cid://z4W2jMediaCid0000000000000000000000000000000000"></video>
+          <audio src="data:audio/mpeg;base64,SUQz"></audio>
+          <video src="//cdn.example/proto.webm"></video>
+        </body></html>"##;
+
+        let doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert!(doc.media.is_empty(), "no non-same-site media path may be queued");
+        assert!(doc.images.is_empty(), "outside poster must never be queued");
+        assert_eq!(doc.root.children.len(), 5, "refused media stays as blocked placeholder");
+        for node in &doc.root.children {
+            assert_eq!(node.kind, "media");
+            assert!(node.blocked, "every non-same-site media element must be marked blocked");
+            assert!(node.src_path.is_none());
+            assert!(node.media_sources.is_empty());
+            assert!(node.poster_path.is_none());
+            assert!(node.media_refusal_reason.is_some());
+        }
+        let j_str = doc.to_json().to_string();
+        assert!(!j_str.contains("cdn.example"));
+        assert!(!j_str.contains("insecure.example"));
+        assert!(!j_str.contains("z4W2jMediaCid"));
+        assert!(!j_str.contains("data:audio"));
     }
 }

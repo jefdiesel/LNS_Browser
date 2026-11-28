@@ -84,6 +84,17 @@ pub fn mime_for_path(path: &str) -> &'static str {
         "otf" => "font/otf",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "vtt" => "text/vtt; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -245,9 +256,31 @@ impl StorageClient {
         expected_sha256: Option<&str>,
         expected_size: Option<usize>,
     ) -> Result<Downloaded, String> {
+        self.download_capped(cid, expected_sha256, expected_size, MAX_DOWNLOAD_BYTES)
+    }
+
+    /// Downloads a CID from Logos Storage with an explicit byte limit (`max_bytes`),
+    /// verifying `expected_size` (before and after reading) and `expected_sha256`.
+    pub fn download_capped(
+        &self,
+        cid: &str,
+        expected_sha256: Option<&str>,
+        expected_size: Option<usize>,
+        max_bytes: usize,
+    ) -> Result<Downloaded, String> {
         self.require_configured()?;
         if !is_valid_cid(cid) {
             return Err(format!("invalid CID: {cid}"));
+        }
+        if max_bytes == 0 {
+            return Err("download size cap must be greater than zero".to_owned());
+        }
+        if let Some(exp_sz) = expected_size {
+            if exp_sz > max_bytes {
+                return Err(format!(
+                    "CID {cid} declared size ({exp_sz} bytes) exceeds limit of {max_bytes} bytes"
+                ));
+            }
         }
         let endpoints = [
             format!("{}/data/{cid}/network/stream", self.base),
@@ -264,11 +297,11 @@ impl StorageClient {
                         .to_owned();
                     let mut bytes = Vec::new();
                     resp.into_reader()
-                        .take((MAX_DOWNLOAD_BYTES + 1) as u64)
+                        .take((max_bytes as u64).saturating_add(1))
                         .read_to_end(&mut bytes)
                         .map_err(|e| format!("Storage read failed: {e}"))?;
-                    if bytes.len() > MAX_DOWNLOAD_BYTES {
-                        return Err(format!("CID {cid} exceeds {MAX_DOWNLOAD_BYTES} byte limit"));
+                    if bytes.len() > max_bytes {
+                        return Err(format!("CID {cid} exceeds {max_bytes} byte limit"));
                     }
                     if let Some(exp_sz) = expected_size {
                         if bytes.len() != exp_sz {
