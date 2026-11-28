@@ -262,6 +262,11 @@ export function resolveEffectiveStoragePeers(rawText, useDefaultSeed) {
 // Only fetch privately (Mix) is on, in which case it shows "Private route unavailable".
 export const MIX_PROBE_TIMEOUT_MS = 8000;
 export const MIX_DOWN_REMEMBER_MS = 120000;
+// A direct fetch first asks Storage for the file's manifest asynchronously and waits for it. With
+// Basecamp's stock Storage library a direct lookup takes about 3 minutes (Storage issue #1556:
+// the provider lookup waits for 20 providers and drops the ones it found), far longer than the
+// 30 s a synchronous download start allows or the 20 s Basecamp's QML bridge allows a call.
+export const DIRECT_MANIFEST_TIMEOUT_MS = 240000;
 export const FETCHED_DIRECTLY_TEXT = "Fetched directly: connected peers can see which site you opened";
 export const FETCHED_PRIVATELY_TEXT = "Fetched privately: through Mix, or from this computer's own Storage node";
 export const PRIVATE_ROUTE_UNAVAILABLE_TEXT = "Private route unavailable";

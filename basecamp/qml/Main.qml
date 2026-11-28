@@ -132,6 +132,8 @@ Item {
     property var mixRouteState: ({ downUntil: 0, lastOkAt: 0 })
     property var mixProbes: ({})
     property var ignoredDoneFailures: ({})
+    property var directManifestWaits: ({})
+    property var abandonedProbeFailures: ({})
     readonly property var activeFetchRoute: Logic.formatFetchRouteDetails(activeTab)
 
     // Active storage_module async upload / navigation / retry / background-update state
@@ -3040,13 +3042,10 @@ Item {
         }
         if (Logic.isNonRetryableStorageError(detail)) {
             activeWalk = null
-            dispatchStorageError(
-                dl.tabId,
-                dl.navSeq,
-                dl.cid,
-                dl.requestedPath || dl.path || "/",
-                Logic.formatStorageFetchError(dl.cid, dl.requestedPath || dl.path || "/", detail)
-            )
+            var shown = detail.toLowerCase().indexOf("private route unavailable") === 0
+                ? detail
+                : Logic.formatStorageFetchError(dl.cid, dl.requestedPath || dl.path || "/", detail)
+            dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/", shown)
             return
         }
         var curAttempt = Number(dl.attempt || 0)
@@ -3295,6 +3294,23 @@ Item {
             settlePrivateProbe(cid, ok, detail)
             return
         }
+        if (directManifestWaits[cid]) {
+            // A late failure of a private probe we stopped waiting for is not the direct answer.
+            if (!ok && Number(abandonedProbeFailures[cid] || 0) > 0) {
+                var n = Number(abandonedProbeFailures[cid]) - 1
+                if (n <= 0) delete abandonedProbeFailures[cid]
+                else abandonedProbeFailures[cid] = n
+                return
+            }
+            settleDirectManifest(cid, ok, detail)
+            return
+        }
+        if (!ok && Number(abandonedProbeFailures[cid] || 0) > 0) {
+            var m = Number(abandonedProbeFailures[cid]) - 1
+            if (m <= 0) delete abandonedProbeFailures[cid]
+            else abandonedProbeFailures[cid] = m
+            return
+        }
         // A late success after a timeout: Mix works again, so stop skipping it.
         if (ok) mixRouteState = Logic.nextMixState(mixRouteState, true, Date.now())
     }
@@ -3305,10 +3321,43 @@ Item {
         for (var i = 0; i < keys.length; i++) {
             var p = mixProbes[keys[i]]
             if (p && now - p.startedAt >= Logic.MIX_PROBE_TIMEOUT_MS) {
+                // Its own failure event still comes later (Storage keeps trying Mix for ~30 s).
+                abandonedProbeFailures[keys[i]] = Number(abandonedProbeFailures[keys[i]] || 0) + 1
                 settlePrivateProbe(keys[i], false, "no answer within " + Math.round(Logic.MIX_PROBE_TIMEOUT_MS / 1000) + " s")
             }
         }
-        if (Object.keys(mixProbes).length === 0) mixProbeSweepTimer.stop()
+        var dkeys = Object.keys(directManifestWaits)
+        for (var j = 0; j < dkeys.length; j++) {
+            var w = directManifestWaits[dkeys[j]]
+            if (w && now - w.startedAt >= Logic.DIRECT_MANIFEST_TIMEOUT_MS) {
+                settleDirectManifest(dkeys[j], false, "Storage found no peer with this file within " + Math.round(Logic.DIRECT_MANIFEST_TIMEOUT_MS / 1000) + " s")
+            }
+        }
+        if (Object.keys(mixProbes).length === 0 && Object.keys(directManifestWaits).length === 0) mixProbeSweepTimer.stop()
+    }
+
+    // Direct route: an asynchronous direct manifest lookup first (coalesced per CID), so a slow
+    // Storage lookup is not cut off by the 30 s download start or the 20 s bridge limit.
+    function fetchDirectManifest(cid, onDone) {
+        var key = String(cid || "")
+        var existing = directManifestWaits[key]
+        if (existing) {
+            existing.waiters.push(onDone)
+            return
+        }
+        directManifestWaits[key] = { cid: key, startedAt: Date.now(), waiters: [onDone] }
+        if (!mixProbeSweepTimer.running) mixProbeSweepTimer.start()
+        callCore("lns_browser_core", "storage_download_manifest", [key, "false", "false"], function() {}, function(err) {
+            settleDirectManifest(key, false, String(err || "the direct manifest fetch was refused"))
+        }, 15000)
+    }
+
+    function settleDirectManifest(cid, ok, detail) {
+        var w = directManifestWaits[cid]
+        if (!w) return
+        delete directManifestWaits[cid]
+        console.log("lns_browser: direct manifest " + (ok ? "found" : ("not found: " + detail)) + " for " + Logic.shortHash(cid) + " after " + Math.round((Date.now() - w.startedAt) / 1000) + " s")
+        for (var i = 0; i < w.waiters.length; i++) w.waiters[i](ok, detail)
     }
 
     function markMixDown(why) {
@@ -3325,14 +3374,28 @@ Item {
             onRefuse(Logic.formatPrivateRouteUnavailable())
             return
         }
+        var goDirect = function() {
+            if (backend === "http") {
+                onRoute("direct")
+                return
+            }
+            fetchDirectManifest(cid, function(ok, detail) {
+                if (ok) onRoute("direct")
+                else onRefuse(String(detail || "Storage found no peer with this file"))
+            })
+        }
         if (decision === "direct") {
-            onRoute("direct")
+            goDirect()
             return
         }
         runPrivateProbe(cid, function(ok) {
             var route = Logic.routeAfterProbe(ok, privateOnlyFetch)
             if (route === "refuse") {
                 onRefuse(Logic.formatPrivateRouteUnavailable())
+                return
+            }
+            if (route === "direct") {
+                goDirect()
                 return
             }
             onRoute(route)

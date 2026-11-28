@@ -14,6 +14,7 @@ import {
   privateOnlyFromConfig,
   MIX_PROBE_TIMEOUT_MS,
   MIX_DOWN_REMEMBER_MS,
+  DIRECT_MANIFEST_TIMEOUT_MS,
   FETCHED_DIRECTLY_TEXT,
   addOrUpdateBookmark,
   answer,
@@ -4290,6 +4291,7 @@ test("0.4.11 fetch route: private (Mix) first, labelled direct fallback, Only fe
   assert.equal(down.downUntil, now + MIX_DOWN_REMEMBER_MS);
   assert.equal(nextMixState(down, true, now + 10).downUntil, 0);
   assert.ok(MIX_PROBE_TIMEOUT_MS >= 3000 && MIX_PROBE_TIMEOUT_MS <= 15000, "a short probe");
+  assert.ok(DIRECT_MANIFEST_TIMEOUT_MS >= 200000, "long enough for stock Storage's ~3 min direct lookup");
 
   // Sticky per navigation: one direct file makes the page direct.
   assert.equal(mergeFetchRoute("", "private"), "private");
@@ -4359,6 +4361,11 @@ test("0.4.11 fetch route wiring in Main.qml", () => {
   // The inspector line and the badge width for the DIRECT label.
   assert.ok(mainQml.includes("text: root.activeFetchRoute.text"));
   assert.ok(mainQml.includes("!root.activeBadge.direct) ? px(20)"));
+  // Direct: an asynchronous direct manifest lookup first (stock Storage takes ~3 min), coalesced per CID,
+  // and a late failure of an abandoned private probe is not taken for the direct answer.
+  assert.ok(mainQml.includes('"storage_download_manifest", [key, "false", "false"]'));
+  assert.ok(mainQml.includes("abandonedProbeFailures[keys[i]] = Number(abandonedProbeFailures[keys[i]] || 0) + 1"));
+  assert.ok(mainQml.includes("fetchDirectManifest(cid, function(ok, detail) {"));
   // A background update carries its route into the fresh navigation.
   assert.ok(mainQml.includes('fetchRoute: String(bg.fetchRoute || "")'));
 });
