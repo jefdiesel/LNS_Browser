@@ -49,7 +49,7 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 ### Document & Metadata
 | Element | Supported Attributes | Notes |
 | --- | --- | --- |
-| `html` | `lang`, `class`, `id` | Root container (`:root` matches `html`) |
+| `html` | `lang`, `class`, `id` | Root container (`:root` matches `html`). `lang` (a plain BCP 47 tag) on `html` or any other element is kept: parts in another language than the page carry it in the render tree and say so in their accessible description ("Language: fr"); Qt 6.9 has no per-item language for screen readers |
 | `head` | — | Parsed for `title`, `meta`, `link`, `style` |
 | `title` | — | Page/tab title (capped at 200 chars) |
 | `meta` | `charset` | UTF-8 declaration (other `meta` tags ignored; `http-equiv="refresh"` stripped) |
@@ -119,8 +119,9 @@ Unsupported pseudo-classes/pseudo-elements (e.g. `::before`, `::after`, `:nth-ch
   - `(max-width: <length>)` (`px`, `rem`, `em`)
   - `(min-width: <length>)` (`px`, `rem`, `em`)
   - `(prefers-color-scheme: dark)` and `(prefers-color-scheme: light)`
-  - `(prefers-contrast: more | no-preference)`: `more` when the system asks for more contrast (macOS "Increase contrast", read through Qt 6.10+) or Basecamp's high-contrast theme is on
-  - `(prefers-reduced-motion: reduce | no-preference)` and `(forced-colors: active | none)`: Qt exposes no setting for these, so they are always `no-preference` and `none`
+  - `(prefers-contrast: more | no-preference)`: `more` when the system asks for more contrast (macOS "Increase contrast", read through Qt 6.10+), Basecamp's high-contrast theme is on, or the browser's Settings > More contrast is on
+  - `(prefers-reduced-motion: reduce | no-preference)`: `reduce` when the browser's Settings > Reduce motion is on (Basecamp's Qt 6.9 cannot read the system setting), else `no-preference`; the setting also stops the browser's own animations
+  - `(forced-colors: active | none)`: always `none` (the browser never forces colours)
 - Conditions may be combined with `and` (and comma-separated OR lists), with optional `screen` / `all` media types.
 - Basecamp re-evaluates `@media` rules automatically when the viewport resizes, Basecamp's theme changes, or the system contrast setting changes.
 
