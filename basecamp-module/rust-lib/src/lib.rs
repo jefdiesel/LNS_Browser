@@ -9,6 +9,7 @@
 mod cache;
 mod links;
 mod media;
+mod network;
 mod sanitize;
 mod static_render;
 mod storage;
@@ -272,6 +273,13 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// Persists browser window geometry and preferences to `~/.config/lns-browser/state.json`.
     fn browser_state_set(&mut self, state_json: String) -> String;
 
+    /// The network profile in use (`networks/*.json`, or the user's own file in
+    /// `~/.config/lns-browser/networks/`): `{name, label, rpc, registry, zone_id, channel_id,
+    /// lez_version, source, ready, problem, networks: [{name, label, ready, source}], user_dir,
+    /// skipped}`. `ready` is false when the profile names no Names registry; `problem` then says
+    /// so in plain words. Pick another profile with `config_set({"network": "<name>"})`.
+    fn network_get(&mut self) -> String;
+
     /// Called once the module is wired to the Basecamp host.
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
 }
@@ -332,6 +340,8 @@ struct LnsBrowser {
     /// Settings > Only fetch privately (Mix). Off by default. When on, the core refuses every
     /// direct (non-Mix) Storage fetch, including the HTTP Storage backend, which is always direct.
     private_only: bool,
+    /// The network profile chosen in Settings ("" = the default one, see network.rs).
+    network: String,
     config_path: Option<PathBuf>,
     folder_cache: HashMap<String, CachedLinksList>,
     disk_cache: VerifiedDiskCache,
@@ -420,6 +430,7 @@ impl Default for LnsBrowser {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path,
             folder_cache: HashMap::new(),
             disk_cache,
@@ -1261,6 +1272,28 @@ impl LnsBrowser {
         if let Some(b) = val["private_only"].as_bool() {
             self.private_only = b;
         }
+        if let Some(n) = val["network"].as_str() {
+            self.network = n.trim().chars().take(48).collect();
+        }
+    }
+
+    /// Where the user's own network profiles live: `<config dir>/networks`.
+    fn network_dir(&self) -> Option<PathBuf> {
+        self.config_dir().map(|d| d.join("networks"))
+    }
+
+    fn network_json(&self) -> Value {
+        let dir = self.network_dir();
+        let (active, all, skipped) = network::select(&self.network, dir.as_deref());
+        let mut v = active.to_json();
+        v["networks"] = Value::Array(
+            all.iter()
+                .map(|p| json!({ "name": p.name, "label": p.label, "ready": p.ready(), "source": p.source }))
+                .collect(),
+        );
+        v["user_dir"] = json!(dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
+        v["skipped"] = json!(skipped);
+        v
     }
 
     fn max_media_bytes(&self) -> u64 {
@@ -1280,6 +1313,7 @@ impl LnsBrowser {
             "more_contrast": self.more_contrast,
             "max_media_mb": self.max_media_mb,
             "private_only": self.private_only,
+            "network": self.network,
         }))
         .map_err(|e| format!("cannot serialize config: {e}"))?;
         let dir = path.parent().ok_or_else(|| "config path has no parent".to_owned())?;
@@ -3334,7 +3368,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
             "private_only": self.private_only,
             "default_seed_peer_note": DEFAULT_SEED_PEER_PRIVACY_NOTE,
             "downloads_dir": downloads_dir,
+            "network": network::select(&self.network, self.network_dir().as_deref()).0.name,
         }))
+    }
+
+    fn network_get(&mut self) -> String {
+        ok(self.network_json())
     }
 
     fn config_set(&mut self, settings_json: String) -> String {
@@ -3396,6 +3435,14 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         if let Some(b) = parsed["private_only"].as_bool() {
             self.private_only = b;
+        }
+        if let Some(n) = parsed["network"].as_str() {
+            let wanted = n.trim();
+            let (all, _) = network::list(self.network_dir().as_deref());
+            if !wanted.is_empty() && !all.iter().any(|p| p.name == wanted) {
+                return err(format!("There is no network called {wanted}."));
+            }
+            self.network = wanted.to_owned();
         }
         if let Err(e) = self.save_config_to_disk() {
             return err(e);
@@ -4770,6 +4817,91 @@ mod tests {
     }
 
     #[test]
+    fn network_profile_default_switch_persist_and_user_file() {
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "lns-net-core-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let fresh = |dir: &PathBuf| {
+            let mut m = LnsBrowser {
+                storage_api: String::new(),
+                storage_peers: Vec::new(),
+                use_default_seed_peer: true,
+                page_text_percent: 100,
+                reduce_motion: false,
+                more_contrast: false,
+                private_only: false,
+                network: String::new(),
+                config_path: Some(dir.join("config.json")),
+                folder_cache: HashMap::new(),
+                disk_cache: VerifiedDiskCache::unconfigured(),
+                allowed_cache_roots: vec![dir.clone()],
+                max_media_mb: DEFAULT_MAX_MEDIA_MB,
+                pending_saves: HashMap::new(),
+                pending_media: HashMap::new(),
+                media_seq: 0,
+                media_tmp: media::MediaTemp::unconfigured(),
+                save_seq: 0,
+            };
+            m.load_config_from_disk();
+            m
+        };
+        let mut m = fresh(&cfg_dir);
+        // Default: our test network, ready, both networks listed.
+        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(v["success"], true);
+        assert_eq!(v["value"]["name"], "nameswallet-test");
+        assert_eq!(v["value"]["rpc"], "https://lez.nameswallet.app/");
+        assert_eq!(v["value"]["ready"], true);
+        assert_eq!(v["value"]["networks"].as_array().unwrap().len(), 2);
+        assert!(v["value"]["user_dir"].as_str().unwrap().ends_with("networks"));
+        // config_get names the network but still carries no RPC URL (Finding 14).
+        let cfg: Value = serde_json::from_str(&m.config_get()).unwrap();
+        assert_eq!(cfg["value"]["network"], "nameswallet-test");
+        assert!(cfg["value"].get("rpc_url").is_none() && cfg["value"].get("rpc").is_none());
+
+        // An unknown network is refused and changes nothing.
+        let bad: Value = serde_json::from_str(&m.config_set(json!({ "network": "nope" }).to_string())).unwrap();
+        assert_eq!(bad["success"], false);
+        assert!(bad["error"].as_str().unwrap().contains("no network called nope"));
+
+        // The official testnet: no registry yet, so not ready, with the plain reason.
+        let set: Value = serde_json::from_str(&m.config_set(json!({ "network": "lez-testnet" }).to_string())).unwrap();
+        assert_eq!(set["success"], true);
+        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(v["value"]["name"], "lez-testnet");
+        assert_eq!(v["value"]["ready"], false);
+        assert_eq!(v["value"]["registry"], "");
+        assert_eq!(v["value"]["zone_id"], "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
+        assert!(v["value"]["problem"].as_str().unwrap().contains("has no Names registry set yet"));
+
+        // The choice is saved: a new module instance starts on it.
+        let m2 = fresh(&cfg_dir);
+        assert_eq!(m2.network, "lez-testnet");
+
+        // Filling in the registry is a file edit, no rebuild.
+        fs::create_dir_all(cfg_dir.join("networks")).unwrap();
+        fs::write(
+            cfg_dir.join("networks").join("lez-testnet.json"),
+            json!({ "name": "lez-testnet", "rpc": "https://testnet.lez.logos.co/",
+                    "zone_id": "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
+                    "programs": { "registry": "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA" } }).to_string(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(v["value"]["ready"], true);
+        assert!(v["value"]["source"].as_str().unwrap().ends_with("lez-testnet.json"));
+
+        // Back to the default with an empty name.
+        let _ = m.config_set(json!({ "network": "" }).to_string());
+        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(v["value"]["name"], "nameswallet-test");
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
     fn persistence_bookmarks_history_window_state() {
         let unique = format!(
             "lns-r6-core-test-{}-{}",
@@ -4788,6 +4920,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4870,6 +5003,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(cfg_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cfg_dir.join("asset-cache")).unwrap(),
@@ -4952,6 +5086,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(plugin_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5111,6 +5246,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5233,6 +5369,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: None,
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5290,6 +5427,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
@@ -5347,6 +5485,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5455,6 +5594,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5543,6 +5683,7 @@ mod tests {
                     reduce_motion: false,
                     more_contrast: false,
                     private_only: false,
+                    network: String::new(),
                     config_path: Some(base2.join("config.json")),
                     folder_cache: HashMap::new(),
                     disk_cache: VerifiedDiskCache::new(&cache_dir2).unwrap(),
@@ -5616,6 +5757,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5729,6 +5871,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),
@@ -5840,6 +5983,7 @@ mod tests {
             reduce_motion: false,
             more_contrast: false,
             private_only: false,
+            network: String::new(),
             config_path: Some(base.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::new(&cache_dir).unwrap(),

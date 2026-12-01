@@ -26,6 +26,9 @@ Item {
             else if (mod === "storage_module" && method === "start") r = top.nodeUp
             else if (mod === "storage_module" && method === "peerId") r = { success: true, value: top.nodeUp ? "16Ufakepeer" : "" }
             else if (mod === "storage_module" && method === "network") r = { success: true, value: "logos.test" }
+            // 0.5.0: the network profile names are looked up on, and Names on the same registry.
+            else if (mod === "lns_browser_core" && method === "network_get") r = { success: true, value: { name: "nameswallet-test", rpc: "https://lez.nameswallet.app/", registry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA", networks: [] } }
+            else if (mod === "names" && method === "get_config") r = { registry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA" }
             else if (mod === "names" && method === "resolve") r = { success: true, value: { name: "web", texts: { cid: "zDvZRwzmFakeCid0001", "cid.sha256": "aa".repeat(32), "cid.type": "links" } } }
             var s = typeof r === "string" ? r : JSON.stringify(r)
             Qt.callLater(function() { cb(s) })

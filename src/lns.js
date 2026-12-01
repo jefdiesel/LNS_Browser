@@ -2,6 +2,7 @@
 // Uses Argon2id (logos-names/v5) + AES-GCM sealed records matching logos-names-rc3/resolver/names.js.
 
 import { argon2idAsync } from "@noble/hashes/argon2.js";
+import { assertRegistry, selectNetwork } from "./network.js";
 
 const utf8 = new TextEncoder();
 
@@ -22,12 +23,17 @@ const CID_PATTERN = /^[A-Za-z0-9]{8,128}$/;
 
 export const GRACE_MS = 2_592_000_000;
 
+// The built-in default network profile (networks/index.json); the CLI's --network picks another,
+// including the user's own profiles in ~/.config/lns-browser/networks/.
+const DEFAULT_NETWORK = selectNetwork("", { userDir: null });
+
 export const DEFAULT_CONFIG = Object.freeze({
-  sequencer: "https://lez.nameswallet.app/",
-  registry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA",
+  sequencer: DEFAULT_NETWORK.rpc,
+  registry: DEFAULT_NETWORK.registry,
   // Never default to port 8080 (Logos Blockchain node's port); user picks their real Logos Storage URL.
   storageApi: process.env.LOGOS_STORAGE_API || "",
-  network: "lez-0.4-rc3",
+  network: DEFAULT_NETWORK.name,
+  zoneId: DEFAULT_NETWORK.zoneId,
 });
 
 // Cache Argon2id derivations in memory so browsing multiple assets on the same name is instant.
@@ -415,6 +421,7 @@ export async function resolveName(
   rawName,
   { now = Date.now(), fetchImpl = fetch } = {},
 ) {
+  assertRegistry(program);
   const name = normalizeName(rawName);
   if (!isValidName(name)) throw new Error(`invalid LNS name: ${rawName}`);
   const { id, key } = await deriveName(name);
@@ -473,6 +480,7 @@ export async function resolveOnChainPage(
   rawName,
   { now = Date.now(), fetchImpl = fetch } = {},
 ) {
+  assertRegistry(program);
   const name = normalizeName(rawName);
   const { id, key } = await deriveName(name);
   const { record } = await readRecord(rpcUrl, program, id, now, fetchImpl);

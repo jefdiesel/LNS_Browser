@@ -1,0 +1,12 @@
+{
+  "name": "nameswallet-test",
+  "label": "Names test network (lez.nameswallet.app)",
+  "about": "Our own LEZ 0.4 chain behind https://lez.nameswallet.app/, with the Names registry deployed 2026-11-13 (checked 2026-12-01: lns://web, lns://nameswallet and lns://jef resolve). Its sequencer does not sign zones, so zone_id stays empty.",
+  "lez_version": "0.4.0",
+  "rpc": "https://lez.nameswallet.app/",
+  "channel_id": "2da7f7dfb6e51a28c942ea80391aa518253ec515e98d28cb4d83cc9e16ff5374",
+  "zone_id": "",
+  "programs": {
+    "registry": "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"
+  }
+}

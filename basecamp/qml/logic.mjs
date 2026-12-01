@@ -8684,3 +8684,143 @@ export function sweepExpiredMediaFetches(registry, nowMs, timeoutMs) {
   }
   return expired;
 }
+
+// ── Network profile + Basecamp 0.4 intents (Names Browser 0.5.0) ─────────────────────────
+// The browser's network profile comes from lns_browser_core.network_get (networks/*.json, or the
+// user's own file in ~/.config/lns-browser/networks/). In Basecamp the lookup itself runs in the
+// Names module on Names' own network; the profile refuses a lookup when it names no registry, and
+// when Names reads a different registry than the profile names.
+
+/** The Basecamp module that resolves LNS names (`names.resolve`, `names.page`, `names.get_config`). */
+export const NAMES_MODULE = "names";
+/** How long a check of Names' registry counts before a lookup checks again. */
+export const NAMES_CHECK_MAX_AGE_MS = 30 * 1000;
+/** Basecamp's intent payload rules: any single string is at most 65,536 UTF-16 units (LogosIntent.h). */
+export const INTENT_MAX_STRING_CHARS = 65536;
+
+const PROGRAM_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+function shortId(id) {
+  const s = String(id || "");
+  return s.length > 12 ? s.slice(0, 6) + "…" + s.slice(-4) : s;
+}
+
+/** The profile from network_get's value, or null when it isn't one. Never throws. */
+export function networkFromCore(value) {
+  if (!value || typeof value !== "object") return null;
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  const rpc = typeof value.rpc === "string" ? value.rpc.trim() : "";
+  if (!name || !rpc) return null;
+  let registry = typeof value.registry === "string" ? value.registry.trim() : "";
+  if (registry && !PROGRAM_ID_RE.test(registry)) registry = "";
+  const label = typeof value.label === "string" && value.label.trim() ? value.label.trim() : name;
+  const list = [];
+  const raw = value.networks;
+  const n = raw && typeof raw.length === "number" ? Math.min(raw.length, 64) : 0;
+  for (let i = 0; i < n; i++) {
+    const e = raw[i];
+    if (!e || typeof e.name !== "string" || !e.name) continue;
+    list.push({ name: e.name, label: typeof e.label === "string" && e.label ? e.label : e.name, ready: e.ready === true, source: String(e.source || "") });
+  }
+  return {
+    name,
+    label,
+    rpc,
+    registry,
+    zone_id: typeof value.zone_id === "string" ? value.zone_id : "",
+    lez_version: typeof value.lez_version === "string" ? value.lez_version : "",
+    source: String(value.source || ""),
+    user_dir: String(value.user_dir || ""),
+    ready: registry !== "",
+    problem: registry
+      ? ""
+      : (typeof value.problem === "string" && value.problem
+        ? value.problem
+        : label + " has no Names registry set yet, so lns:// names can't be looked up on it. Pick another network in Settings, or put the registry's program id in this network's profile."),
+    networks: list,
+  };
+}
+
+/** What Names reads names from, compared with the profile: {state: match|mismatch|unknown, message}. */
+export function namesNetworkCheck(net, namesConfig) {
+  if (!net || !net.registry) return { state: "unknown", message: "", namesRegistry: "", namesRpc: "" };
+  const cfg = namesConfig && typeof namesConfig === "object" ? namesConfig : null;
+  const reg = cfg && typeof cfg.registry === "string" ? cfg.registry.trim().replace(/^Public\//, "") : "";
+  const rpc = cfg ? String(cfg.names_sequencer || cfg.sequencer || "").trim() : "";
+  if (!reg) {
+    return {
+      state: "unknown",
+      message: "Couldn't read which registry Names uses, so names are looked up on Names' own network unchecked.",
+      namesRegistry: "",
+      namesRpc: rpc,
+    };
+  }
+  if (reg === net.registry) return { state: "match", message: "", namesRegistry: reg, namesRpc: rpc };
+  return {
+    state: "mismatch",
+    message:
+      "Names looks names up in registry " + shortId(reg) + (rpc ? " on " + rpc : "") +
+      ", but this browser is set to " + net.label + " (registry " + shortId(net.registry) + ")," +
+      " so nothing was looked up. Pick the same network in Names and in this browser's Settings.",
+    namesRegistry: reg,
+    namesRpc: rpc,
+  };
+}
+
+/** May a name be looked up now? {ok, message}: refused with a plain message when it may not. */
+export function networkLookupGate(net, check) {
+  if (!net) {
+    return {
+      ok: false,
+      message: "The browser's network settings could not be read, so no name was looked up. Check that LNS Browser Core is installed and up to date.",
+    };
+  }
+  if (!net.registry) return { ok: false, message: net.problem };
+  if (check && check.state === "mismatch") return { ok: false, message: check.message };
+  return { ok: true, message: "" };
+}
+
+/** One line for Settings: which network, which registry, and what Names says. */
+export function networkSummary(net, check) {
+  if (!net) return "Network: could not be read.";
+  let s = "Network: " + net.label + " — RPC " + net.rpc + ", registry " + (net.registry || "(none yet)");
+  if (net.zone_id) s += ", zone " + net.zone_id.slice(0, 8) + "…";
+  s += s.endsWith("…") ? " " : ". ";
+  if (!net.registry) s += "Names can't be looked up on it until its registry is filled in.";
+  else if (check && check.state === "match") s += "Names reads the same registry.";
+  else if (check && check.message) s += check.message;
+  return s.trim();
+}
+
+/**
+ * The result of logos.request in one shape. Basecamp 0.4 calls back with one envelope
+ * {ok, data, error}; older bridges passed (ok, data, error).
+ */
+export function intentResult(a, b, c) {
+  if (a && typeof a === "object" && Object.prototype.hasOwnProperty.call(a, "ok")) {
+    return { ok: a.ok === true, data: a.data, error: a.ok === true ? "" : String(a.error || "failed") };
+  }
+  return { ok: a === true, data: b, error: a === true ? "" : String(c || "failed") };
+}
+
+/** Plain words for the six intent error codes (Basecamp 0.4 app-to-app intents). */
+export function intentErrorText(code, what) {
+  const thing = what || "Names";
+  switch (String(code || "")) {
+    case "not_declared": return "This browser did not declare that request, so Basecamp refused it. Update the LNS Browser.";
+    case "unavailable": return "No app that can do this is installed (or it may not be asked). Install or update " + thing + " and try again.";
+    case "bad_request": return thing + " refused the request as malformed.";
+    case "cancelled": return "Cancelled in " + thing + ". Nothing was published.";
+    case "timeout": return thing + " did not answer in time. Check " + thing + " before trying again.";
+    case "failed": return thing + " could not finish it.";
+    default: return thing + " could not finish it (" + String(code || "no reason given") + ").";
+  }
+}
+
+/** Why an on-chain page can't go to Names through an intent, or "" when it can. */
+export function onChainPageIntentProblem(html) {
+  const n = String(html || "").length;
+  if (n <= INTENT_MAX_STRING_CHARS) return "";
+  return "This page is " + n + " characters long; Basecamp hands at most " + INTENT_MAX_STRING_CHARS +
+    " characters to Names in one request. Make it shorter, or publish it to Logos Storage instead.";
+}

@@ -1,0 +1,4 @@
+{
+  "default": "nameswallet-test",
+  "networks": ["nameswallet-test", "lez-testnet"]
+}

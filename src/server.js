@@ -21,6 +21,7 @@ import {
   resolveOnChainPage,
 } from "./lns.js";
 import { StorageClient } from "./storage.js";
+import { assertRegistry, assertZone } from "./network.js";
 import {
   buildNamesProfileCommand,
   buildPublishDeepLink,
@@ -136,6 +137,8 @@ export function createBrowserServer(options = {}) {
     registry: options.registry ?? DEFAULT_CONFIG.registry,
     storageApi: options.storageApi ?? DEFAULT_CONFIG.storageApi,
     network: options.network ?? DEFAULT_CONFIG.network,
+    networkLabel: options.networkLabel ?? options.network ?? DEFAULT_CONFIG.network,
+    zoneId: options.zoneId ?? DEFAULT_CONFIG.zoneId,
   };
   const fetchImpl = options.fetchImpl ?? fetch;
   let storage = options.storageClient ?? new StorageClient(config.storageApi, { fetchImpl });
@@ -151,6 +154,8 @@ export function createBrowserServer(options = {}) {
       return cached;
     }
 
+    assertRegistry(config.registry, config.networkLabel);
+    await assertZone(config.sequencer, config.zoneId, fetchImpl);
     const record = await resolveName(config.sequencer, config.registry, name, { fetchImpl });
     if (!record) return null;
 

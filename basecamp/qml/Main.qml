@@ -148,6 +148,17 @@ Item {
     // Active storage_module async upload / navigation / retry / background-update state
     property var activeUpload: null
     property var pendingResolve: null
+    // 0.5.0: the network profile names are looked up on (lns_browser_core.network_get) and what
+    // Names says it reads (names.get_config). A profile with no registry, or a Names module on
+    // another registry, refuses the lookup with a plain message.
+    property var networkProfile: null
+    property string networkLoadError: ""
+    property bool networkLoading: false
+    property var networkWaiters: []
+    property var namesCheck: ({ state: "unknown", message: "" })
+    property double namesCheckAt: 0
+    property int networkGen: 0
+    readonly property string networkSummaryText: Logic.networkSummary(networkProfile, namesCheck)
     property var pendingStorageRetry: null
     property var activeBgUpdate: null
     property int resolveSeq: 0
@@ -257,6 +268,7 @@ Item {
         openNewTab("", false)
         initStorage()
         loadPersistedBrowserData()
+        if (bridgeReady) loadNetwork(function() { refreshNamesCheck(null) })
     }
 
     function initDiskCache() {
@@ -1900,15 +1912,107 @@ Item {
     function callNamesWithRetry(method, name, onResult, onError) {
         resolveRetryTimer.stop()
         resolveSeq += 1
+        var seq = resolveSeq
         pendingResolve = {
-            seq: resolveSeq,
+            seq: seq,
             method: method,
             name: name,
             attempt: 0,
             onResult: onResult,
             onError: onError
         }
-        runPendingResolve()
+        ensureLookupNetwork(function() {
+            if (pendingResolve === null || pendingResolve.seq !== seq) return
+            runPendingResolve()
+        }, function(message) {
+            if (pendingResolve === null || pendingResolve.seq !== seq) return
+            pendingResolve = null
+            onError(message)
+        })
+    }
+
+    // ── Network profile (0.5.0) ──────────────────────────────────────────
+    function loadNetwork(done) {
+        if (done) networkWaiters = networkWaiters.concat([done])
+        if (networkLoading) return
+        networkLoading = true
+        var gen = networkGen
+        callCore("lns_browser_core", "network_get", [], function(v) {
+            // The network was switched while this read was on the way: read it again.
+            if (gen !== networkGen) { networkLoading = false; loadNetwork(null); return }
+            networkProfile = Logic.networkFromCore(v)
+            networkLoadError = networkProfile ? "" : "LNS Browser Core sent no usable network profile."
+            finishNetworkLoad()
+        }, function(err) {
+            if (gen !== networkGen) { networkLoading = false; loadNetwork(null); return }
+            networkProfile = null
+            networkLoadError = String(err || "network_get failed")
+            console.log("lns_browser: network profile unreadable: " + networkLoadError)
+            finishNetworkLoad()
+        }, 10000)
+    }
+
+    function finishNetworkLoad() {
+        networkLoading = false
+        namesCheckAt = 0
+        namesCheck = ({ state: "unknown", message: "" })
+        var waiters = networkWaiters
+        networkWaiters = []
+        for (var i = 0; i < waiters.length; i++) waiters[i]()
+    }
+
+    // Asks Names which registry it reads (another app gets Names' public config only).
+    function refreshNamesCheck(done) {
+        var net = networkProfile
+        if (!net || !net.registry) { if (done) done(); return }
+        callCore(Logic.NAMES_MODULE, "get_config", [], function(cfg) {
+            if (networkProfile !== net) { if (done) done(); return }
+            namesCheck = Logic.namesNetworkCheck(net, cfg)
+            namesCheckAt = Date.now()
+            if (namesCheck.state === "mismatch") console.log("lns_browser: " + namesCheck.message)
+            if (done) done()
+        }, function(err) {
+            if (networkProfile === net) {
+                namesCheck = Logic.namesNetworkCheck(net, null)
+                namesCheckAt = Date.now()
+            }
+            if (done) done()
+        }, 5000)
+    }
+
+    function ensureLookupNetwork(onOk, onRefused) {
+        var decide = function() {
+            var gate = Logic.networkLookupGate(networkProfile, namesCheck)
+            if (gate.ok) onOk()
+            else onRefused(gate.message)
+        }
+        // Outside Basecamp, runPendingResolve answers with its own "Run inside Basecamp" message.
+        if (!bridgeReady) { onOk(); return }
+        if (networkProfile === null) {
+            loadNetwork(function() { refreshNamesCheck(decide) })
+            return
+        }
+        if (networkProfile.registry && Date.now() - namesCheckAt > Logic.NAMES_CHECK_MAX_AGE_MS) {
+            refreshNamesCheck(decide)
+            return
+        }
+        decide()
+    }
+
+    function useNetwork(name) {
+        callCore("lns_browser_core", "config_set", [JSON.stringify({ network: String(name || "") })], function() {
+            networkGen += 1
+            networkProfile = null
+            loadNetwork(function() {
+                refreshNamesCheck(function() {
+                    if (!networkProfile) { problem = "Could not read the network profile: " + networkLoadError; return }
+                    problem = networkProfile.registry ? "" : networkProfile.problem
+                    notice = networkProfile.registry ? ("Names are now looked up on " + networkProfile.label + ".") : ""
+                })
+            })
+        }, function(err) {
+            problem = "Could not switch the network: " + err
+        }, 5000)
     }
 
     function resolveNameWithRetry(name, onResult, onError) {
@@ -1924,11 +2028,11 @@ Item {
         if (req === null) return
         if (!bridgeReady) {
             pendingResolve = null
-            req.onError("Run inside Basecamp with `names` loaded.")
+            req.onError("Run inside Basecamp with `" + Logic.NAMES_MODULE + "` loaded.")
             return
         }
         var seq = req.seq
-        logos.callModuleAsync("names", req.method, [req.name], function(reply) {
+        logos.callModuleAsync(Logic.NAMES_MODULE, req.method, [req.name], function(reply) {
             if (pendingResolve === null || pendingResolve.seq !== seq) return
             var res = Logic.answer(reply)
             if (Logic.isBusyReply(reply, res.ok ? "" : res.error)) {
@@ -5133,15 +5237,17 @@ Item {
             return
         }
         notice = summaryLabel + " Opening Names to verify ownership & approve..."
-        logos.request("names.publish_site", intentParams, function(ok, data, err) {
+        logos.request("names.publish_site", intentParams, function(a, b, c) {
+            var res = Logic.intentResult(a, b, c)
             loading = false
-            if (ok) {
+            if (res.ok) {
                 problem = ""
                 notice = "Published on-chain to lns://" + intentParams.name + "!"
                 publishOpen = false
                 openUrlInNativeTab("lns://" + intentParams.name)
             } else {
-                problem = err ? String(err) : "Publish was cancelled or refused in Names."
+                notice = ""
+                problem = Logic.intentErrorText(res.error, "Names")
             }
         })
     }
@@ -5172,6 +5278,8 @@ Item {
                     problem = "HTML exceeds the 78 KB on-chain SetPage limit. Switch to Logos Storage CID mode."
                     return
                 }
+                var intentProblem = Logic.onChainPageIntentProblem(pubHtml)
+                if (intentProblem) { loading = false; problem = intentProblem; return }
                 handoffToNames({ name: name, html: pubHtml, return_app: "lns_browser" }, "Prepared on-chain HTML page.")
                 return
             }
@@ -6724,6 +6832,51 @@ Item {
                         width: parent.width; spacing: px(8)
 
                         Text { textFormat: Text.PlainText; text: "Browser & Logos Storage Settings"; color: root.ink; font.bold: true; font.pixelSize: px(13); Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 2" }
+                        // 0.5.0: the network names are looked up on (networks/*.json or the user's own profile).
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.ink; font.pixelSize: px(12)
+                            textFormat: Text.PlainText
+                            text: root.networkSummaryText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
+                        }
+                        Flow {
+                            Layout.fillWidth: true; spacing: px(6)
+                            visible: root.networkProfile !== null && root.networkProfile.networks.length > 1
+                            Repeater {
+                                model: root.networkProfile ? root.networkProfile.networks : []
+                                delegate: Rectangle {
+                                    id: netBtn
+                                    required property var modelData
+                                    readonly property bool current: root.networkProfile !== null && root.networkProfile.name === modelData.name
+                                    implicitWidth: netBtnTxt.implicitWidth + px(18); height: px(28); radius: px(6)
+                                    color: current ? root.brass : root.raised
+                                    border.width: activeFocus ? 2 : 1
+                                    border.color: activeFocus ? root.focusRing : root.line
+                                    activeFocusOnTab: true
+                                    Keys.onReturnPressed: function(event) { if (!netBtn.current) root.useNetwork(netBtn.modelData.name); event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { if (!netBtn.current) root.useNetwork(netBtn.modelData.name); event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { if (!netBtn.current) root.useNetwork(netBtn.modelData.name); event.accepted = true }
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.checkable: true
+                                    Accessible.checked: current
+                                    Accessible.name: "Network: " + modelData.label + (modelData.ready ? "" : " (no Names registry yet)")
+                                    Accessible.focusable: root.settingsOpen
+                                    Accessible.focused: activeFocus
+                                    Accessible.onPressAction: if (!netBtn.current) root.useNetwork(netBtn.modelData.name)
+                                    Text { id: netBtnTxt; anchors.centerIn: parent; textFormat: Text.PlainText; text: netBtn.modelData.label + (netBtn.modelData.ready ? "" : " (no registry yet)"); color: netBtn.current ? root.slate : root.ink; font.bold: netBtn.current; font.pixelSize: px(11); Accessible.ignored: true }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (!netBtn.current) root.useNetwork(netBtn.modelData.name) }
+                                }
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(10)
+                            textFormat: Text.PlainText
+                            visible: root.networkProfile !== null && root.networkProfile.user_dir !== ""
+                            text: root.networkProfile ? ("Names are looked up through the Names app, on the network Names is set to; this browser refuses a lookup when its network has no registry or Names reads another one. To fill in or change a network (for example the official testnet's registry once it is deployed), put <name>.json in " + root.networkProfile.user_dir + "; it replaces the built-in profile of that name.") : ""
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
+                        }
                         // Page text size: page text only (boxes keep their size), on top of zoom; saved
                         RowLayout {
                             Layout.fillWidth: true; spacing: px(8)

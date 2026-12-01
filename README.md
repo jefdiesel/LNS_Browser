@@ -1,6 +1,6 @@
 # LNS Browser (`lns-browser`)
 
-A local web browser, publisher, and Basecamp `ui_qml` app for **Logos Names (LNS)** + **Logos Storage CID** sites on **LEZ 0.4 rc3**.
+A local web browser, publisher, and Basecamp `ui_qml` app for **Logos Names (LNS)** + **Logos Storage CID** sites on **LEZ 0.4**, for **Basecamp 0.4.0**.
 
 ## How It Works
 
@@ -12,7 +12,7 @@ A local web browser, publisher, and Basecamp `ui_qml` app for **Logos Names (LNS
      - `cid` — root Logos Storage CID
      - `cid.sha256` — SHA-256 hex digest of the root CID bytes (verified before rendering)
      - `cid.type` — `manifest` or `single`
-   - Works immediately on the live LEZ 0.4 rc3 LNS registry (`6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA`) via `https://lez.nameswallet.app/` with no new program deployment.
+   - Looked up on the network chosen in a **network profile** (see below); the default is our test network, `https://lez.nameswallet.app/` with registry `6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA`.
 3. **Browse via LNS URLs**:
    - Type `lns://jef`, `jef.lez/about.html`, or `cid://<cid>` in the address bar.
    - The loopback gateway (`127.0.0.1`) resolves the LNS name privately (Argon2id + AES-GCM), streams bytes from your local Logos Storage node, verifies SHA-256, and renders the page inside a sandboxed `<iframe sandbox="allow-scripts">` with strict CSP (`connect-src 'none'`, `Referrer-Policy: no-referrer`) and Host-header DNS-rebinding protection.
@@ -26,17 +26,65 @@ node src/cli.js serve
 # Publish a multi-file site directory to your local Logos Storage node
 node src/cli.js publish examples/demo-site --name jef --title "Demo Site"
 
-# Resolve an LNS URL from the CLI
+# Resolve an LNS URL from the CLI (--network lez-testnet once its registry is filled in)
 node src/cli.js resolve lns://jef
+
+# List the network profiles
+node src/cli.js networks
 
 # Run tests
 npm test
 ```
 
-## Basecamp App (`basecamp/` v0.2.6 + `basecamp-module/` v0.1.6)
+## Network profiles
+
+Names are looked up on one network, described by a profile in the format of the Names repo's
+`networks/*.json`: `name`, `label`, `rpc`, `lez_version`, `channel_id`, `zone_id` and
+`programs.registry`. The built-in ones are in [`networks/`](./networks/) (the Basecamp core embeds
+copies in `basecamp-module/rust-lib/networks/`; a test checks they match):
+
+| Profile | RPC | Registry | Zone |
+| --- | --- | --- | --- |
+| `nameswallet-test` (default) | `https://lez.nameswallet.app/` | `6Yxj5k8…N3gA` | none (LEZ 0.4.0, the sequencer doesn't sign zones) |
+| `lez-testnet` | `https://testnet.lez.logos.co/` | **none yet** | `52a0e231…bcb` (LEZ v0.4.1, zone-bound signatures) |
+
+- **Fill in or change a network without a rebuild:** put `<name>.json` in `~/.config/lns-browser/networks/`;
+  it replaces the built-in profile of that name (for example the official testnet's registry once
+  it is deployed) or adds a new one. Basecamp: Settings shows the network in use and switches
+  between them. CLI: `--network <name>` or `LNS_BROWSER_NETWORK`; `--sequencer` / `--registry`
+  still override one command.
+- **A profile with no registry is refused** with a plain message, before anything is fetched.
+- **A pinned zone is checked** (localhost browser): the RPC's `getZoneId` must name the profile's
+  zone, else nothing is looked up.
+- **In Basecamp the lookup runs in the Names app** (`names.resolve` / `names.page`), on the network
+  Names is set to. The browser asks Names which registry it reads (`names.get_config`) and refuses
+  a lookup when it differs from the profile's, with a message saying to pick the same network in
+  both. A Names that doesn't answer `get_config` is not checked.
+- **The browser signs nothing.** Publishing hands off to Names through the `names.publish_site`
+  intent; Names checks ownership, signs for its own network and zone, and asks for approval.
+
+## Basecamp 0.4.0
+
+- No `package_manager` / `package_downloader` calls (Basecamp 0.4.0 refuses them); `uses` and
+  `provides` in `basecamp/metadata.json` are objects, as app-to-app intents require.
+- `logos.request` answers with one envelope `{ok, data, error}` in 0.4.0; the browser reads that
+  (and the older three-argument form) and shows the six error codes in plain words, so a cancelled
+  publish is no longer reported as published. On-chain pages over 65,536 characters (Basecamp's
+  limit for one intent string) are refused before the hand-off.
+- Logos Storage module 3.1.0 (storage v0.6.0): every `storage_module` method the browser calls
+  (`isRunning`, `peerId`, `network`, `loadConfigOrDefault`, `init`, `start`, `connect`,
+  `downloadManifest`, `downloadChunks`, `downloadToUrl`, `downloadCancel`, `uploadInit`,
+  `uploadUrl`, `uploadChunk`, `uploadFinalize`) and event keeps its name and arguments. Mix relays
+  and DHT proxies are now found by Storage itself; the browser never set a Mix relay list. Storage
+  #1556 (provider discovery drops providers on a 1-minute timeout) is not fixed in v0.6.0, so
+  direct lookups can still be slow. Remove any patched `storage_module` override from Basecamp's
+  user `modules/` folder before running 0.4.0.
+- Packages are unsigned: Basecamp 0.4.0 warns when installing them.
+
+## Basecamp App (`basecamp/` v0.5.0 + `basecamp-module/` v0.4.0)
 
 - `lns_browser` (`ui_qml`) + `lns_browser_core` (Rust core module) built with `logos-module-builder`.
-- Resolves `lns://` URLs via `names.resolve` (with automatic retry on `busy: true`) and on-chain `SetPage` HTML (`names.page`, ≤ 78 KB) on LEZ 0.4.
+- Resolves `lns://` URLs via `names.resolve` (with automatic retry on `busy: true`) and on-chain `SetPage` HTML (`names.page`, ≤ 78 KB) on LEZ 0.4, gated by the network profile above.
 - Uses Basecamp's built-in `storage_module` when installed (never defaults to port `8080`, which belongs to the Logos Blockchain node), routing all `int`/`bool`/`[tstr]` `storage_module` calls (`connect`, `downloadChunks`, `downloadToUrl`, `uploadUrl`, `uploadInit`) through `lns_browser_core` via `logos-rust-sdk` with real Rust types, plus a local **Storage peers** setting (`~/.config/lns-browser/config.json`) as a workaround for upstream Logos Storage discovery (#1556). When no Storage module is installed, says so plainly and defaults Publish to **On-Chain HTML (≤ 78 KB)**.
 - Renders pages natively with zero JS and zero external subresources: safe colors, **SVG-as-Canvas** (`Canvas` + structured ops, zero QtSvg dependency), click-to-confirm `https://` links (**Open in Browser** via `lns_browser_core.open_external_url` + **Copy Link**).
 - Publishes via Basecamp's `names.publish_site` intent so Names verifies ownership and asks for a single-click approval before signing.
