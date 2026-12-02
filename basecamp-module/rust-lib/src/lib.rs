@@ -4836,17 +4836,20 @@ mod tests {
             m
         };
         let mut m = fresh(&cfg_dir);
-        // Default: our test network, ready, both networks listed.
+        // Default: official LEZ testnet, ready, both networks listed.
         let v: Value = serde_json::from_str(&m.network_get()).unwrap();
         assert_eq!(v["success"], true);
-        assert_eq!(v["value"]["name"], "nameswallet-test");
-        assert_eq!(v["value"]["rpc"], "https://lez.nameswallet.app/");
+        assert_eq!(v["value"]["name"], "lez-testnet");
+        assert_eq!(v["value"]["rpc"], "https://testnet.lez.logos.co/");
+        assert_eq!(v["value"]["registry"], "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
+        assert_eq!(v["value"]["channel_id"], "0404040404040404040404040404040404040404040404040404040404040404");
+        assert_eq!(v["value"]["zone_id"], "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
         assert_eq!(v["value"]["ready"], true);
         assert_eq!(v["value"]["networks"].as_array().unwrap().len(), 2);
         assert!(v["value"]["user_dir"].as_str().unwrap().ends_with("networks"));
         // config_get names the network but still carries no RPC URL (Finding 14).
         let cfg: Value = serde_json::from_str(&m.config_get()).unwrap();
-        assert_eq!(cfg["value"]["network"], "nameswallet-test");
+        assert_eq!(cfg["value"]["network"], "lez-testnet");
         assert!(cfg["value"].get("rpc_url").is_none() && cfg["value"].get("rpc").is_none());
 
         // An unknown network is refused and changes nothing.
@@ -4854,22 +4857,36 @@ mod tests {
         assert_eq!(bad["success"], false);
         assert!(bad["error"].as_str().unwrap().contains("no network called nope"));
 
-        // The official testnet: the LNS v8 registry is deployed there, so it is ready.
-        let set: Value = serde_json::from_str(&m.config_set(json!({ "network": "lez-testnet" }).to_string())).unwrap();
+        // Switching to the legacy test network persists across reloads.
+        let set: Value = serde_json::from_str(&m.config_set(json!({ "network": "nameswallet-test" }).to_string())).unwrap();
         assert_eq!(set["success"], true);
         let v: Value = serde_json::from_str(&m.network_get()).unwrap();
-        assert_eq!(v["value"]["name"], "lez-testnet");
+        assert_eq!(v["value"]["name"], "nameswallet-test");
+        assert_eq!(v["value"]["rpc"], "https://lez.nameswallet.app/");
         assert_eq!(v["value"]["ready"], true);
-        assert_eq!(v["value"]["registry"], "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
-        assert_eq!(v["value"]["zone_id"], "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
-        assert_eq!(v["value"]["problem"], "");
+        assert_eq!(v["value"]["registry"], "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA");
+        assert_eq!(v["value"]["zone_id"], "");
 
         // The choice is saved: a new module instance starts on it.
         let m2 = fresh(&cfg_dir);
-        assert_eq!(m2.network, "lez-testnet");
+        assert_eq!(m2.network, "nameswallet-test");
 
-        // Filling in the registry is a file edit, no rebuild.
+        // User profile files add or override networks without a rebuild (including an empty-registry one).
         fs::create_dir_all(cfg_dir.join("networks")).unwrap();
+        fs::write(
+            cfg_dir.join("networks").join("empty-net.json"),
+            json!({ "name": "empty-net", "label": "Empty testnet", "rpc": "https://empty.example/",
+                    "programs": { "registry": "" } }).to_string(),
+        )
+        .unwrap();
+        let set_empty: Value = serde_json::from_str(&m.config_set(json!({ "network": "empty-net" }).to_string())).unwrap();
+        assert_eq!(set_empty["success"], true);
+        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(v["value"]["name"], "empty-net");
+        assert_eq!(v["value"]["ready"], false);
+        assert_eq!(v["value"]["registry"], "");
+        assert!(v["value"]["problem"].as_str().unwrap().contains("has no Names registry set yet"));
+
         fs::write(
             cfg_dir.join("networks").join("lez-testnet.json"),
             json!({ "name": "lez-testnet", "rpc": "https://testnet.lez.logos.co/",
@@ -4877,14 +4894,14 @@ mod tests {
                     "programs": { "registry": "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA" } }).to_string(),
         )
         .unwrap();
-        let v: Value = serde_json::from_str(&m.network_get()).unwrap();
-        assert_eq!(v["value"]["ready"], true);
-        assert!(v["value"]["source"].as_str().unwrap().ends_with("lez-testnet.json"));
 
-        // Back to the default with an empty name.
+        // Back to the default with an empty name (picks up the user override of lez-testnet).
         let _ = m.config_set(json!({ "network": "" }).to_string());
         let v: Value = serde_json::from_str(&m.network_get()).unwrap();
-        assert_eq!(v["value"]["name"], "nameswallet-test");
+        assert_eq!(v["value"]["name"], "lez-testnet");
+        assert_eq!(v["value"]["ready"], true);
+        assert_eq!(v["value"]["registry"], "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA");
+        assert!(v["value"]["source"].as_str().unwrap().ends_with("lez-testnet.json"));
         let _ = fs::remove_dir_all(&cfg_dir);
     }
 

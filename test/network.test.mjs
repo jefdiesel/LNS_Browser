@@ -21,6 +21,7 @@ import { createBrowserServer } from "../src/server.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_ZONE = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
+const OFFICIAL_CHANNEL = "0404040404040404040404040404040404040404040404040404040404040404";
 const OFFICIAL_REGISTRY = "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U";
 const OUR_REGISTRY = "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA";
 
@@ -34,19 +35,21 @@ function failingFetch() {
   return fn;
 }
 
-test("built-in profiles: our test network is the default; the official testnet has its zone and v8 registry", () => {
+test("built-in profiles: official LEZ testnet is the default with its zone, channel, and v8 registry", () => {
   const { defaultName, profiles } = listNetworks({ userDir: null });
-  assert.equal(defaultName, "nameswallet-test");
+  assert.equal(defaultName, "lez-testnet");
   assert.deepEqual(profiles.map((p) => p.name), ["nameswallet-test", "lez-testnet"]);
-  const ours = selectNetwork("", { userDir: null });
-  assert.equal(ours.rpc, "https://lez.nameswallet.app/");
-  assert.equal(ours.registry, OUR_REGISTRY);
-  assert.equal(ours.zoneId, "");
-  const official = selectNetwork("lez-testnet", { userDir: null });
+  const official = selectNetwork("", { userDir: null });
+  assert.equal(official.name, "lez-testnet");
   assert.equal(official.rpc, "https://testnet.lez.logos.co/");
+  assert.equal(official.channelId, OFFICIAL_CHANNEL);
   assert.equal(official.zoneId, OFFICIAL_ZONE);
   assert.equal(official.registry, OFFICIAL_REGISTRY);
   assert.equal(profileProblem(official), "");
+  const ours = selectNetwork("nameswallet-test", { userDir: null });
+  assert.equal(ours.rpc, "https://lez.nameswallet.app/");
+  assert.equal(ours.registry, OUR_REGISTRY);
+  assert.equal(ours.zoneId, "");
   assert.equal(profileProblem(ours), "");
   const empty = parseProfile('{"name":"empty","label":"Empty net","rpc":"https://empty.example/"}', "t");
   assert.match(profileProblem(empty), /has no Names registry set yet/);
@@ -54,10 +57,10 @@ test("built-in profiles: our test network is the default; the official testnet h
 });
 
 test("DEFAULT_CONFIG comes from the default profile", () => {
-  assert.equal(DEFAULT_CONFIG.network, "nameswallet-test");
-  assert.equal(DEFAULT_CONFIG.sequencer, "https://lez.nameswallet.app/");
-  assert.equal(DEFAULT_CONFIG.registry, OUR_REGISTRY);
-  assert.equal(DEFAULT_CONFIG.zoneId, "");
+  assert.equal(DEFAULT_CONFIG.network, "lez-testnet");
+  assert.equal(DEFAULT_CONFIG.sequencer, "https://testnet.lez.logos.co/");
+  assert.equal(DEFAULT_CONFIG.registry, OFFICIAL_REGISTRY);
+  assert.equal(DEFAULT_CONFIG.zoneId, OFFICIAL_ZONE);
 });
 
 test("the Basecamp core embeds the same profile files as networks/", () => {

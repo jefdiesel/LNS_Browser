@@ -182,7 +182,7 @@ test("parseLnsUrl handles lns://, subnames, .lez, cid://, bans --, and sanitizes
 test("end-to-end: publish multi-file site -> bind on-chain LNS -> resolve & serve -> reject tampering & DNS rebinding", async () => {
   const registry = DEFAULT_CONFIG.registry;
   const mockStorage = await startMockStorage();
-  const mockSeq = await startMockSequencer(registry);
+  const mockSeq = await startMockSequencer(registry, { zoneId: DEFAULT_CONFIG.zoneId });
   const browser = createBrowserServer({
     port: 0,
     sequencer: mockSeq.rpcUrl,

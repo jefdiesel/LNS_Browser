@@ -261,10 +261,10 @@ mod tests {
     }
 
     #[test]
-    fn built_in_profiles_parse_and_default_is_our_test_network() {
+    fn built_in_profiles_parse_and_default_is_official_testnet() {
         let all = built_in();
         assert_eq!(all.len(), 2);
-        assert_eq!(default_name(), "nameswallet-test");
+        assert_eq!(default_name(), "lez-testnet");
         let ours = all.iter().find(|p| p.name == "nameswallet-test").unwrap();
         assert_eq!(ours.rpc, "https://lez.nameswallet.app/");
         assert_eq!(ours.registry, "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA");
@@ -272,6 +272,7 @@ mod tests {
         assert_eq!(ours.problem(), "");
         let official = all.iter().find(|p| p.name == "lez-testnet").unwrap();
         assert_eq!(official.rpc, "https://testnet.lez.logos.co/");
+        assert_eq!(official.channel_id, "0404040404040404040404040404040404040404040404040404040404040404");
         assert_eq!(official.zone_id, "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
         assert_eq!(official.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
         assert!(official.ready());
@@ -337,10 +338,10 @@ mod tests {
         let (active, _, _) = select("lez-testnet", Some(&dir));
         assert!(active.ready());
         let (fallback, _, notes) = select("nope", Some(&dir));
-        assert_eq!(fallback.name, "nameswallet-test");
+        assert_eq!(fallback.name, "lez-testnet");
         assert!(notes.iter().any(|n| n.contains("no network called nope")));
         let (default, _, _) = select("", None);
-        assert_eq!(default.name, "nameswallet-test");
+        assert_eq!(default.name, "lez-testnet");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -349,6 +350,7 @@ mod tests {
         let (official, _, _) = select("lez-testnet", None);
         let v = official.to_json();
         assert_eq!(v["ready"], true);
+        assert_eq!(v["channel_id"], "0404040404040404040404040404040404040404040404040404040404040404");
         assert_eq!(v["registry"], "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
         assert_eq!(v["problem"], "");
         assert_eq!(v["source"], "built in");

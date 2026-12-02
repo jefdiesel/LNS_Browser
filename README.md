@@ -12,7 +12,7 @@ A local web browser, publisher, and Basecamp `ui_qml` app for **Logos Names (LNS
      - `cid` — root Logos Storage CID
      - `cid.sha256` — SHA-256 hex digest of the root CID bytes (verified before rendering)
      - `cid.type` — `manifest` or `single`
-   - Looked up on the network chosen in a **network profile** (see below); the default is our test network, `https://lez.nameswallet.app/` with registry `6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA`.
+   - Looked up on the network chosen in a **network profile** (see below); the default is the official LEZ v0.4.1 testnet (`lez-testnet`), `https://testnet.lez.logos.co/` with v8 registry `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`, zone `52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb`, and channel `0404040404040404040404040404040404040404040404040404040404040404`.
 3. **Browse via LNS URLs**:
    - Type `lns://jef`, `jef.lez/about.html`, or `cid://<cid>` in the address bar.
    - The loopback gateway (`127.0.0.1`) resolves the LNS name privately (Argon2id + AES-GCM), streams bytes from your local Logos Storage node, verifies SHA-256, and renders the page inside a sandboxed `<iframe sandbox="allow-scripts">` with strict CSP (`connect-src 'none'`, `Referrer-Policy: no-referrer`) and Host-header DNS-rebinding protection.
@@ -26,7 +26,7 @@ node src/cli.js serve
 # Publish a multi-file site directory to your local Logos Storage node
 node src/cli.js publish examples/demo-site --name jef --title "Demo Site"
 
-# Resolve an LNS URL from the CLI (--network lez-testnet once its registry is filled in)
+# Resolve an LNS URL from the CLI (uses lez-testnet by default; pass --network nameswallet-test for the legacy test network)
 node src/cli.js resolve lns://jef
 
 # List the network profiles
@@ -43,16 +43,15 @@ Names are looked up on one network, described by a profile in the format of the 
 `programs.registry`. The built-in ones are in [`networks/`](./networks/) (the Basecamp core embeds
 copies in `basecamp-module/rust-lib/networks/`; a test checks they match):
 
-| Profile | RPC | Registry | Zone |
-| --- | --- | --- | --- |
-| `nameswallet-test` (default) | `https://lez.nameswallet.app/` | `6Yxj5k8…N3gA` | none (LEZ 0.4.0, the sequencer doesn't sign zones) |
-| `lez-testnet` | `https://testnet.lez.logos.co/` | **none yet** | `52a0e231…bcb` (LEZ v0.4.1, zone-bound signatures) |
+| Profile | RPC | Registry | Zone | Channel |
+| --- | --- | --- | --- | --- |
+| `lez-testnet` (default) | `https://testnet.lez.logos.co/` | `7UDc3Bk…TB3U` (LNS v8) | `52a0e231…bcb` (LEZ v0.4.1, zone-bound signatures) | `04040404…0404` |
+| `nameswallet-test` | `https://lez.nameswallet.app/` | `6Yxj5k8…N3gA` | none (LEZ 0.4.0, the sequencer doesn't sign zones) | `2da7f7df…5374` |
 
-- **Fill in or change a network without a rebuild:** put `<name>.json` in `~/.config/lns-browser/networks/`;
-  it replaces the built-in profile of that name (for example the official testnet's registry once
-  it is deployed) or adds a new one. Basecamp: Settings shows the network in use and switches
-  between them. CLI: `--network <name>` or `LNS_BROWSER_NETWORK`; `--sequencer` / `--registry`
-  still override one command.
+- **Override or add a network without a rebuild:** put `<name>.json` in `~/.config/lns-browser/networks/`;
+  it replaces the built-in profile of that name or adds a new one. Basecamp: Settings shows the
+  network in use and switches between them. CLI: `--network <name>` or `LNS_BROWSER_NETWORK`;
+  `--sequencer` / `--registry` still override one command.
 - **A profile with no registry is refused** with a plain message, before anything is fetched.
 - **A pinned zone is checked** (localhost browser): the RPC's `getZoneId` must name the profile's
   zone, else nothing is looked up.
