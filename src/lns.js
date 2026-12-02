@@ -1,5 +1,5 @@
-// LNS (Logos Names) v5/v6 resolver and URL parser for LEZ 0.4 rc3 (with 0.3 fallback).
-// Uses Argon2id (logos-names/v5) + AES-GCM sealed records matching logos-names-rc3/resolver/names.js.
+// LNS (Logos Names) v5-v8 resolver and URL parser for LEZ 0.4 (with 0.3 fallback).
+// Uses Argon2id (logos-names/v5) + AES-GCM sealed records matching names/resolver/names.js.
 
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { assertRegistry, selectNetwork } from "./network.js";
@@ -14,14 +14,21 @@ const ID_DOMAIN = "logos-names/v5/id";
 const KEY_DOMAIN = "logos-names/v5/key";
 const NAME_SEED_DOMAIN = "logos-names/v5/name/";
 const PAGE_SEED_DOMAIN = "logos-names/v5/page/";
+const TIER_DOMAIN = "logos-names/v7/tier/";
+const SUBNAME_SEED_DOMAIN = "logos-names/v7/subname/";
+const SUBPAGE_SEED_DOMAIN = "logos-names/v7/subpage/";
 const ASSOCIATED_DATA = { record: "logos-names/v5/record", page: "logos-names/v5/page" };
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 const PROFILE_BLOCK = 256;
-const NAME_PATTERN = /^(?!-)[a-z0-9-]{1,32}(?<!-)$/;
+const LABEL_PATTERN = /^(?!-)[a-z0-9-]{1,32}(?<!-)$/;
 const CID_PATTERN = /^[A-Za-z0-9]{8,128}$/;
 
+export const MAX_SUBNAME_LEN = 62;
 export const GRACE_MS = 2_592_000_000;
+export const PRICE_TIER_5 = 0;
+export const PRICE_TIER_6_7 = 1;
+export const PRICE_TIER_8_PLUS = 2;
 
 // The built-in default network profile (networks/index.json); the CLI's --network picks another,
 // including the user's own profiles in ~/.config/lns-browser/networks/.
@@ -120,8 +127,27 @@ export function normalizeName(input) {
   return bare;
 }
 
+export function isValidLabel(label) {
+  return typeof label === "string" && LABEL_PATTERN.test(label) && !label.includes("--");
+}
+
+export function splitSubname(name) {
+  if (typeof name !== "string" || name.length > MAX_SUBNAME_LEN) return null;
+  const dot = name.indexOf(".");
+  if (dot < 0 || name.indexOf(".", dot + 1) >= 0) return null;
+  const label = name.slice(0, dot);
+  const parent = name.slice(dot + 1);
+  return isValidLabel(label) && isValidLabel(parent) ? { label, parent } : null;
+}
+
 export function isValidName(name) {
-  return typeof name === "string" && NAME_PATTERN.test(name);
+  return isValidLabel(name) || splitSubname(name) !== null;
+}
+
+export function priceTierForLen(len) {
+  if (len <= 5) return PRICE_TIER_5;
+  if (len <= 7) return PRICE_TIER_6_7;
+  return PRICE_TIER_8_PLUS;
 }
 
 export function isValidCid(cid) {
@@ -132,7 +158,7 @@ export function isValidCid(cid) {
  * Parses an LNS or CID URL typed into the browser address bar.
  * Accepts:
  *   - `lns://jef`
- *   - `lns://jef/about.html?x=1#top`
+ *   - `lns://docs.jef/about.html?x=1#top`
  *   - `jef.lez/about.html`
  *   - `jef` or `@jef`
  *   - `cid://zDvZRwzm...`
@@ -165,7 +191,7 @@ export function parseLnsUrl(raw) {
   const tail = match[2] || "/";
   const name = normalizeName(host);
   if (!isValidName(name)) {
-    throw new Error(`invalid LNS name: "${host}" (use 1-32 lowercase letters, digits, or hyphens)`);
+    throw new Error(`invalid LNS name: "${host}" (use 1-32 lowercase letters, digits, or single hyphens, or label.parent)`);
   }
 
   // Strip query/fragment from the path resolved against the site manifest
@@ -196,23 +222,41 @@ export function normalizeSitePath(rawPath) {
   return "/" + parts.join("/");
 }
 
+export async function tieredId(baseId, priceTier) {
+  if (!(baseId instanceof Uint8Array) || baseId.length !== 32) throw new Error("name ID must be 32 bytes");
+  if (!Number.isInteger(priceTier) || priceTier < 0 || priceTier > PRICE_TIER_8_PLUS) {
+    throw new Error("price tier must be 0 (<=5 chars), 1 (6-7 chars), or 2 (8+ chars)");
+  }
+  return sha256(concat(utf8.encode(TIER_DOMAIN), Uint8Array.of(priceTier), baseId));
+}
+
 export async function deriveName(name) {
   if (!isValidName(name)) throw new Error(`invalid name: ${name}`);
   const cached = deriveCache.get(name);
   if (cached) return cached;
+  const split = splitSubname(name);
   const master = await argon2idAsync(utf8.encode(name), utf8.encode(DERIVE_SALT), DERIVE_PARAMS);
-  const derived = {
-    id: await sha256(concat(utf8.encode(ID_DOMAIN), master)),
-    key: await sha256(concat(utf8.encode(KEY_DOMAIN), master)),
-  };
+  const id = await sha256(concat(utf8.encode(ID_DOMAIN), master));
+  const key = await sha256(concat(utf8.encode(KEY_DOMAIN), master));
+  let derived;
+  if (split === null) {
+    derived = { id, key, slotId: await tieredId(id, priceTierForLen(name.length)) };
+  } else {
+    const parent = await deriveName(split.parent);
+    derived = { id, key, parentSlotId: parent.slotId };
+  }
   deriveCache.set(name, derived);
   return derived;
+}
+
+async function pdaAddress(program, seed) {
+  return base58Encode(await sha256(concat(PDA_PREFIX, accountIdBytes(program), seed)));
 }
 
 async function derivedAddress(program, domain, id) {
   if (!(id instanceof Uint8Array) || id.length !== 32) throw new Error("name ID must be 32 bytes");
   const seed = await sha256(concat(utf8.encode(domain), id));
-  return base58Encode(await sha256(concat(PDA_PREFIX, accountIdBytes(program), seed)));
+  return pdaAddress(program, seed);
 }
 
 export function recordAddress(program, id) {
@@ -221,6 +265,20 @@ export function recordAddress(program, id) {
 
 export function pageAddress(program, id) {
   return derivedAddress(program, PAGE_SEED_DOMAIN, id);
+}
+
+export async function subnameRecordAddress(program, parentSlotId, subId) {
+  if (!(parentSlotId instanceof Uint8Array) || parentSlotId.length !== 32) throw new Error("parent ID must be 32 bytes");
+  if (!(subId instanceof Uint8Array) || subId.length !== 32) throw new Error("subname ID must be 32 bytes");
+  const seed = await sha256(concat(utf8.encode(SUBNAME_SEED_DOMAIN), parentSlotId, subId));
+  return pdaAddress(program, seed);
+}
+
+export async function subnamePageAddress(program, parentSlotId, subId) {
+  if (!(parentSlotId instanceof Uint8Array) || parentSlotId.length !== 32) throw new Error("parent ID must be 32 bytes");
+  if (!(subId instanceof Uint8Array) || subId.length !== 32) throw new Error("subname ID must be 32 bytes");
+  const seed = await sha256(concat(utf8.encode(SUBPAGE_SEED_DOMAIN), parentSlotId, subId));
+  return pdaAddress(program, seed);
 }
 
 function sealingKey(key, usage) {
@@ -267,6 +325,10 @@ class Reader {
   u8() {
     return this.take(1)[0];
   }
+  u16() {
+    const [a, b] = this.take(2);
+    return a | (b << 8);
+  }
   u32() {
     const [a, b, c, d] = this.take(4);
     return (a | (b << 8) | (c << 16) | (d << 24)) >>> 0;
@@ -275,6 +337,9 @@ class Reader {
     const low = this.u32();
     const high = this.u32();
     return high * 2 ** 32 + low;
+  }
+  u128() {
+    return Array.from(this.take(16)).reduceRight((value, byte) => (value << 8n) | BigInt(byte), 0n);
   }
   bool() {
     const value = this.u8();
@@ -292,6 +357,7 @@ class Reader {
   }
 }
 
+const writeU16 = (value) => Uint8Array.of(value & 0xff, (value >>> 8) & 0xff);
 const writeU32 = (value) => Uint8Array.of(value, value >>> 8, value >>> 16, value >>> 24);
 const writeU64 = (value) => {
   const big = BigInt(value);
@@ -299,35 +365,154 @@ const writeU64 = (value) => {
   for (let i = 0; i < 8; i += 1) out[i] = Number((big >> BigInt(i * 8)) & 0xffn);
   return out;
 };
+const writeU128 = (value) => {
+  const big = BigInt(value);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) out[i] = Number((big >> BigInt(i * 8)) & 0xffn);
+  return out;
+};
 const writeByteVec = (bytes) => concat(writeU32(bytes.length), bytes);
 const writeString = (text) => writeByteVec(utf8.encode(text));
 const writeOption = (bytes) => (bytes === null ? Uint8Array.of(0) : concat(Uint8Array.of(1), bytes));
 
 function fixed32(bytes, what) {
-  if (bytes.length !== 32) throw new Error(`${what} must be 32 bytes`);
-  return bytes;
+  const buf = typeof bytes === "string" ? fromHex(bytes) : bytes;
+  if (!(buf instanceof Uint8Array) || buf.length !== 32) throw new Error(`${what} must be 32 bytes`);
+  return buf;
 }
 
 export function decodeNameRecord(bytes) {
   const reader = new Reader(bytes);
   const version = reader.u8();
-  return {
+  const base = {
     version,
     ownerTag: toHex(reader.take(32)),
     expires: reader.u64(),
     sealed: reader.byteVec(),
     claimed: version >= 6 ? reader.bool() : false,
   };
+  if (version < 7) return base;
+  const v7 = {
+    ...base,
+    priceTier: reader.u8(),
+    generation: toHex(reader.take(32)),
+    subnameSale: reader.option(() => ({
+      price: reader.u128(),
+      payout: base58Encode(reader.take(32)),
+    })),
+  };
+  if (version < 8) return v7;
+  return {
+    ...v7,
+    nftTokenId: toHex(reader.take(32)),
+    nftShielded: reader.bool(),
+    listing: reader.option(() => ({
+      price: reader.u128(),
+      payTo: base58Encode(reader.take(32)),
+      expiresAt: reader.option(() => reader.u64()),
+      nonce: reader.u64(),
+      inMarket: reader.bool(),
+    })),
+    listingNonce: reader.u64(),
+    siteListed: reader.option(() => reader.u16()),
+  };
 }
 
-export function encodeNameRecord({ version = 6, ownerTag = new Uint8Array(32), expires = 0xffffffffffffffffn, sealed, claimed = false }) {
-  const base = concat(
+export function encodeNameRecord({
+  version = 8,
+  ownerTag = new Uint8Array(32),
+  expires = 0xffffffffffffffffn,
+  sealed,
+  claimed = false,
+  priceTier = PRICE_TIER_8_PLUS,
+  generation = new Uint8Array(32),
+  subnameSale = null,
+  nftTokenId = new Uint8Array(32),
+  nftShielded = false,
+  listing = null,
+  listingNonce = 0,
+  siteListed = null,
+}) {
+  const parts = [
     Uint8Array.of(version),
     fixed32(ownerTag, "ownerTag"),
     writeU64(expires),
     writeByteVec(sealed),
+  ];
+  if (version >= 6) parts.push(Uint8Array.of(claimed ? 1 : 0));
+  if (version >= 7) {
+    parts.push(
+      Uint8Array.of(priceTier & 0xff),
+      fixed32(generation, "generation"),
+      writeOption(
+        subnameSale === null
+          ? null
+          : concat(writeU128(subnameSale.price), accountIdBytes(subnameSale.payout)),
+      ),
+    );
+  }
+  if (version >= 8) {
+    parts.push(
+      fixed32(nftTokenId, "nftTokenId"),
+      Uint8Array.of(nftShielded ? 1 : 0),
+      writeOption(
+        listing === null
+          ? null
+          : concat(
+              writeU128(listing.price),
+              accountIdBytes(listing.payTo),
+              writeOption(
+                listing.expiresAt === null || listing.expiresAt === undefined
+                  ? null
+                  : writeU64(listing.expiresAt),
+              ),
+              writeU64(listing.nonce ?? 0),
+              Uint8Array.of(listing.inMarket ? 1 : 0),
+            ),
+      ),
+      writeU64(listingNonce),
+      writeOption(siteListed === null || siteListed === undefined ? null : writeU16(siteListed)),
+    );
+  }
+  return concat(...parts);
+}
+
+export function decodeSubnameRecord(bytes) {
+  const reader = new Reader(bytes);
+  const version = reader.u8();
+  const ownerTagHex = toHex(reader.take(32));
+  const kindTag = reader.u8();
+  let kind;
+  if (kindTag === 0) {
+    kind = { type: "permanent" };
+  } else if (kindTag === 1) {
+    kind = { type: "revocable", parentGeneration: toHex(reader.take(32)) };
+  } else {
+    throw new Error(`unknown subname kind: ${kindTag}`);
+  }
+  return { version, ownerTag: ownerTagHex, kind, sealed: reader.byteVec() };
+}
+
+export function encodeSubnameRecord({
+  version = 8,
+  ownerTag = new Uint8Array(32),
+  kind = { type: "permanent" },
+  sealed,
+}) {
+  let kindBytes;
+  if (kind.type === "permanent") {
+    kindBytes = Uint8Array.of(0);
+  } else if (kind.type === "revocable") {
+    kindBytes = concat(Uint8Array.of(1), fixed32(kind.parentGeneration, "parentGeneration"));
+  } else {
+    throw new Error(`unknown subname kind: ${kind?.type}`);
+  }
+  return concat(
+    Uint8Array.of(version),
+    fixed32(ownerTag, "ownerTag"),
+    kindBytes,
+    writeByteVec(sealed),
   );
-  return version >= 6 ? concat(base, Uint8Array.of(claimed ? 1 : 0)) : base;
 }
 
 export function decodePage(bytes) {
@@ -411,9 +596,17 @@ async function readRecord(rpcUrl, program, id, now, fetchImpl) {
   return { addr, record };
 }
 
+async function readTopLevelRecord(rpcUrl, program, baseId, slotId, now, fetchImpl) {
+  const primary = await readRecord(rpcUrl, program, slotId, now, fetchImpl);
+  if (primary.record) return { ...primary, resolvedId: slotId };
+  const fallback = await readRecord(rpcUrl, program, baseId, now, fetchImpl);
+  if (fallback.record) return { ...fallback, resolvedId: baseId };
+  return { addr: primary.addr, record: null, resolvedId: slotId };
+}
+
 /**
- * Resolves an LNS name on-chain and returns its profile, CID pointer metadata,
- * and optional on-chain fallback page info.
+ * Resolves an LNS name (top-level or one-level subname) on-chain and returns its profile,
+ * CID pointer metadata, and optional on-chain fallback page info.
  */
 export async function resolveName(
   rpcUrl,
@@ -424,20 +617,49 @@ export async function resolveName(
   assertRegistry(program);
   const name = normalizeName(rawName);
   if (!isValidName(name)) throw new Error(`invalid LNS name: ${rawName}`);
-  const { id, key } = await deriveName(name);
-  const { addr, record } = await readRecord(rpcUrl, program, id, now, fetchImpl);
-  if (!record) return null;
+  const split = splitSubname(name);
+  const derived = await deriveName(name);
+  const { id, key } = derived;
 
-  const expires = record.expires >= Number.MAX_SAFE_INTEGER ? null : record.expires;
+  let addr;
+  let version;
+  let expires;
+  let sealed;
+
+  if (split === null) {
+    const found = await readTopLevelRecord(rpcUrl, program, id, derived.slotId, now, fetchImpl);
+    if (!found.record) return null;
+    addr = found.addr;
+    version = found.record.version;
+    expires = found.record.expires >= Number.MAX_SAFE_INTEGER ? null : found.record.expires;
+    sealed = found.record.sealed;
+  } else {
+    addr = await subnameRecordAddress(program, derived.parentSlotId, id);
+    const bytes = await readActorState(rpcUrl, program, addr, fetchImpl);
+    if (bytes.length === 0) return null;
+    const sub = decodeSubnameRecord(bytes);
+    version = sub.version;
+    sealed = sub.sealed;
+    if (sub.kind.type === "permanent") {
+      expires = null;
+    } else {
+      const parentFound = await readRecord(rpcUrl, program, derived.parentSlotId, now, fetchImpl);
+      if (!parentFound.record || parentFound.record.generation !== sub.kind.parentGeneration) {
+        return null;
+      }
+      expires = parentFound.record.expires >= Number.MAX_SAFE_INTEGER ? null : parentFound.record.expires;
+    }
+  }
+
   const held = {
     name,
     recordAddress: addr,
-    version: record.version,
+    version,
     expires,
     lapsed: expires !== null && expires <= now,
   };
 
-  const profile = await openAs(key, record.sealed, "record", decodeProfile);
+  const profile = await openAs(key, sealed, "record", decodeProfile);
   if (!profile || profile.name !== name) {
     return {
       ...held,
@@ -473,7 +695,7 @@ export async function resolveName(
   };
 }
 
-/** Resolves an LNS name's on-chain sealed page (fallback when a name has no `cid` set). */
+/** Resolves an LNS name's (or subname's) on-chain sealed page (fallback when a name has no `cid` set). */
 export async function resolveOnChainPage(
   rpcUrl,
   program,
@@ -482,10 +704,37 @@ export async function resolveOnChainPage(
 ) {
   assertRegistry(program);
   const name = normalizeName(rawName);
-  const { id, key } = await deriveName(name);
-  const { record } = await readRecord(rpcUrl, program, id, now, fetchImpl);
-  if (!record) return null;
-  const bytes = await readActorState(rpcUrl, program, await pageAddress(program, id), fetchImpl);
+  if (!isValidName(name)) throw new Error(`invalid LNS name: ${rawName}`);
+  const split = splitSubname(name);
+  const derived = await deriveName(name);
+  const { id, key } = derived;
+
+  if (split === null) {
+    const found = await readTopLevelRecord(rpcUrl, program, id, derived.slotId, now, fetchImpl);
+    if (!found.record) return null;
+    const bytes = await readActorState(rpcUrl, program, await pageAddress(program, found.resolvedId), fetchImpl);
+    if (bytes.length === 0) return null;
+    return openAs(key, decodePage(bytes).sealed, "page", decodePageContent);
+  }
+
+  const subBytes = await readActorState(
+    rpcUrl,
+    program,
+    await subnameRecordAddress(program, derived.parentSlotId, id),
+    fetchImpl,
+  );
+  if (subBytes.length === 0) return null;
+  const sub = decodeSubnameRecord(subBytes);
+  if (sub.kind.type === "revocable") {
+    const parentFound = await readRecord(rpcUrl, program, derived.parentSlotId, now, fetchImpl);
+    if (!parentFound.record || parentFound.record.generation !== sub.kind.parentGeneration) return null;
+  }
+  const bytes = await readActorState(
+    rpcUrl,
+    program,
+    await subnamePageAddress(program, derived.parentSlotId, id),
+    fetchImpl,
+  );
   if (bytes.length === 0) return null;
   return openAs(key, decodePage(bytes).sealed, "page", decodePageContent);
 }

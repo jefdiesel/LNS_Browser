@@ -6,12 +6,28 @@ import { dirname, join } from "node:path";
 
 import {
   DEFAULT_CONFIG,
+  GRACE_MS,
+  MAX_SUBNAME_LEN,
+  PRICE_TIER_5,
+  PRICE_TIER_6_7,
+  PRICE_TIER_8_PLUS,
+  base58Encode,
+  decodeNameRecord,
+  decodeSubnameRecord,
   deriveName,
   encodeNameRecord,
   encodeProfile,
+  encodeSubnameRecord,
+  isValidLabel,
+  isValidName,
   parseLnsUrl,
+  priceTierForLen,
   recordAddress,
+  resolveName,
   seal,
+  splitSubname,
+  subnameRecordAddress,
+  tieredId,
 } from "../src/lns.js";
 import { StorageClient, bareMimeType, sha256Hex } from "../src/storage.js";
 import { buildPublishDeepLink, injectLnsBridge, publishPath } from "../src/manifest.js";
@@ -76,14 +92,19 @@ async function startMockStorage() {
   };
 }
 
-/** Starts a mock LEZ 0.4 rc3 sequencer answering `getAccountView` with `actor_states`. */
-async function startMockSequencer(programId) {
+/** Starts a mock LEZ 0.4 sequencer answering `getAccountView` (`actor_states`) and `getZoneId`. */
+async function startMockSequencer(programId, { zoneId = "" } = {}) {
   const accounts = new Map();
 
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+    if (body.method === "getZoneId") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: zoneId || null }));
+      return;
+    }
     if (body.method === "getAccountView") {
       const { account_id, program_account_id } = body.params[0];
       const stateBytes = accounts.get(account_id);
@@ -103,11 +124,23 @@ async function startMockSequencer(programId) {
 
   return {
     rpcUrl: `http://127.0.0.1:${port}/`,
-    async putName(name, texts) {
-      const { id, key } = await deriveName(name);
-      const addr = await recordAddress(programId, id);
+    accounts,
+    async putName(name, texts, opts = {}) {
+      const { id, key, slotId } = await deriveName(name);
+      const targetId = opts.legacy ? id : slotId;
+      const addr = await recordAddress(programId, targetId);
       const sealed = await seal(key, encodeProfile({ name, texts }), "record");
-      const recordBytes = encodeNameRecord({ version: 6, sealed });
+      const priceTier = opts.priceTier ?? priceTierForLen(name.length);
+      const version = opts.version ?? (opts.legacy ? 6 : 8);
+      const recordBytes = encodeNameRecord({ ...opts, version, priceTier, sealed });
+      accounts.set(addr, recordBytes);
+      return addr;
+    },
+    async putSubname(fullName, texts, { kind = { type: "permanent" }, version = 8, ownerTag } = {}) {
+      const { id, key, parentSlotId } = await deriveName(fullName);
+      const addr = await subnameRecordAddress(programId, parentSlotId, id);
+      const sealed = await seal(key, encodeProfile({ name: fullName, texts }), "record");
+      const recordBytes = encodeSubnameRecord({ version, ownerTag, kind, sealed });
       accounts.set(addr, recordBytes);
       return addr;
     },
@@ -115,12 +148,18 @@ async function startMockSequencer(programId) {
   };
 }
 
-test("parseLnsUrl handles lns://, .lez, cid://, and sanitizes traversal", () => {
+test("parseLnsUrl handles lns://, subnames, .lez, cid://, bans --, and sanitizes traversal", () => {
   assert.deepEqual(parseLnsUrl("lns://Jef.lez/docs/../about.html?x=1#top"), {
     kind: "lns",
     name: "jef",
     path: "/about.html",
     canonical: "lns://jef/about.html",
+  });
+  assert.deepEqual(parseLnsUrl("lns://Docs.Jef.lez/guide.html"), {
+    kind: "lns",
+    name: "docs.jef",
+    path: "/guide.html",
+    canonical: "lns://docs.jef/guide.html",
   });
   assert.deepEqual(parseLnsUrl("cid://zDvZRwzm8K4nJ2a7q9WTqN1"), {
     kind: "cid",
@@ -128,7 +167,16 @@ test("parseLnsUrl handles lns://, .lez, cid://, and sanitizes traversal", () => 
     path: "/",
     canonical: "cid://zDvZRwzm8K4nJ2a7q9WTqN1",
   });
+  assert.equal(isValidLabel("foo-bar"), true);
+  assert.equal(isValidLabel("foo--bar"), false);
+  assert.deepEqual(splitSubname("docs.jef"), { label: "docs", parent: "jef" });
+  assert.equal(splitSubname("a.b.c"), null);
+  assert.equal(isValidName(`${"a".repeat(31)}.${"b".repeat(30)}`), true); // 62 chars (MAX_SUBNAME_LEN)
+  assert.equal(MAX_SUBNAME_LEN, 62);
+  assert.equal(isValidName(`${"a".repeat(31)}.${"b".repeat(31)}`), false); // 63 chars
   assert.throws(() => parseLnsUrl("not a valid name!"));
+  assert.throws(() => parseLnsUrl("lns://foo--bar"));
+  assert.throws(() => parseLnsUrl("lns://a.b.c"));
 });
 
 test("end-to-end: publish multi-file site -> bind on-chain LNS -> resolve & serve -> reject tampering & DNS rebinding", async () => {
@@ -168,6 +216,7 @@ test("end-to-end: publish multi-file site -> bind on-chain LNS -> resolve & serv
     assert.equal(resolved.ok, true);
     assert.equal(resolved.mode, "manifest");
     assert.equal(resolved.verified, true);
+    assert.equal(resolved.record.version, 8);
     assert.equal(resolved.cid, published.rootCid);
     assert.equal(resolved.sha256, published.sha256);
 
@@ -302,6 +351,313 @@ test("StorageClient.upload strips MIME parameters (e.g. charset) while publishPa
     assert.equal(manifest.files["/index.html"].contentType, "text/html; charset=utf-8");
     assert.equal(mockStorage.blobs.get(manifest.files["/index.html"].cid).contentType, "text/html");
   } finally {
+    await mockStorage.close();
+  }
+});
+
+const OFFICIAL_V8_REGISTRY = "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U";
+const OFFICIAL_ZONE = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
+
+test("v8 length-tier boundaries (5 / 6 / 7 / 8 chars) derive distinct tiered slots", async () => {
+  assert.equal(priceTierForLen(1), PRICE_TIER_5);
+  assert.equal(priceTierForLen(4), PRICE_TIER_5);
+  assert.equal(priceTierForLen(5), PRICE_TIER_5);
+  assert.equal(priceTierForLen(6), PRICE_TIER_6_7);
+  assert.equal(priceTierForLen(7), PRICE_TIER_6_7);
+  assert.equal(priceTierForLen(8), PRICE_TIER_8_PLUS);
+  assert.equal(priceTierForLen(32), PRICE_TIER_8_PLUS);
+
+  const zeroId = new Uint8Array(32);
+  await assert.rejects(() => tieredId(zeroId, -1), /price tier must be 0/);
+  await assert.rejects(() => tieredId(zeroId, 3), /price tier must be 0/);
+
+  const cases = [
+    ["alpha", PRICE_TIER_5],
+    ["abcdef", PRICE_TIER_6_7],
+    ["abcdefg", PRICE_TIER_6_7],
+    ["abcdefgh", PRICE_TIER_8_PLUS],
+  ];
+
+  const mockSeq = await startMockSequencer(OFFICIAL_V8_REGISTRY);
+  try {
+    for (const [name, expectedTier] of cases) {
+      const derived = await deriveName(name);
+      const expectedSlot = await tieredId(derived.id, expectedTier);
+      const otherSlot = await tieredId(derived.id, (expectedTier + 1) % 3);
+      assert.deepEqual(derived.slotId, expectedSlot, `${name} uses tier ${expectedTier}`);
+      assert.notDeepEqual(derived.slotId, derived.id, `${name} slotId differs from base id`);
+      assert.notDeepEqual(derived.slotId, otherSlot, `${name} slotId differs from other tiers`);
+
+      const storedAddr = await mockSeq.putName(name, { display: name });
+      const baseAddr = await recordAddress(OFFICIAL_V8_REGISTRY, derived.id);
+      assert.equal(storedAddr, await recordAddress(OFFICIAL_V8_REGISTRY, expectedSlot));
+      assert.notEqual(storedAddr, baseAddr);
+      assert.equal(mockSeq.accounts.has(baseAddr), false);
+
+      const resolved = await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, name);
+      assert.ok(resolved, `${name} resolves from its tiered slot`);
+      assert.equal(resolved.version, 8);
+      assert.equal(resolved.recordAddress, storedAddr);
+      assert.equal(resolved.texts.display, name);
+    }
+  } finally {
+    await mockSeq.close();
+  }
+});
+
+test("v8 NameRecord and SubnameRecord encode/decode round-trip (plus v6 compatibility)", () => {
+  const payout = base58Encode(new Uint8Array(32).fill(0x44));
+  const payTo = base58Encode(new Uint8Array(32).fill(0x55));
+
+  const fullBytes = encodeNameRecord({
+    version: 8,
+    ownerTag: new Uint8Array(32).fill(0x11),
+    expires: 1_800_000_000_000,
+    sealed: Uint8Array.of(1, 2, 3, 4, 5),
+    claimed: true,
+    priceTier: PRICE_TIER_6_7,
+    generation: new Uint8Array(32).fill(0x22),
+    subnameSale: { price: 5_000_000n, payout },
+    nftTokenId: new Uint8Array(32).fill(0x33),
+    nftShielded: true,
+    listing: {
+      price: 25_000_000n,
+      payTo,
+      expiresAt: 1_800_000_500_000,
+      nonce: 7,
+      inMarket: true,
+    },
+    listingNonce: 7,
+    siteListed: 3,
+  });
+  const decoded = decodeNameRecord(fullBytes);
+  assert.deepEqual(decoded, {
+    version: 8,
+    ownerTag: "11".repeat(32),
+    expires: 1_800_000_000_000,
+    sealed: Uint8Array.of(1, 2, 3, 4, 5),
+    claimed: true,
+    priceTier: PRICE_TIER_6_7,
+    generation: "22".repeat(32),
+    subnameSale: { price: 5_000_000n, payout },
+    nftTokenId: "33".repeat(32),
+    nftShielded: true,
+    listing: {
+      price: 25_000_000n,
+      payTo,
+      expiresAt: 1_800_000_500_000,
+      nonce: 7,
+      inMarket: true,
+    },
+    listingNonce: 7,
+    siteListed: 3,
+  });
+  assert.deepEqual(encodeNameRecord(decoded), fullBytes);
+
+  // Minimal v8 record with empty optionals
+  const minimalBytes = encodeNameRecord({
+    version: 8,
+    expires: 1_800_000_000_000,
+    sealed: new Uint8Array(0),
+    priceTier: PRICE_TIER_8_PLUS,
+  });
+  const minimal = decodeNameRecord(minimalBytes);
+  assert.equal(minimal.version, 8);
+  assert.equal(minimal.claimed, false);
+  assert.equal(minimal.priceTier, PRICE_TIER_8_PLUS);
+  assert.equal(minimal.subnameSale, null);
+  assert.equal(minimal.nftShielded, false);
+  assert.equal(minimal.listing, null);
+  assert.equal(minimal.listingNonce, 0);
+  assert.equal(minimal.siteListed, null);
+
+  // Unlisted OTC listing (expiresAt: null, inMarket: false)
+  const otc = decodeNameRecord(
+    encodeNameRecord({
+      version: 8,
+      expires: 1_800_000_000_000,
+      sealed: new Uint8Array(0),
+      listing: { price: 1_000_000n, payTo, expiresAt: null, nonce: 2, inMarket: false },
+      listingNonce: 2,
+    }),
+  );
+  assert.deepEqual(otc.listing, { price: 1_000_000n, payTo, expiresAt: null, nonce: 2, inMarket: false });
+
+  // Legacy v6 record remains decodable
+  const v6 = decodeNameRecord(
+    encodeNameRecord({ version: 6, expires: 1_750_000_000_000, sealed: Uint8Array.of(9, 8), claimed: true }),
+  );
+  assert.deepEqual(v6, {
+    version: 6,
+    ownerTag: "00".repeat(32),
+    expires: 1_750_000_000_000,
+    sealed: Uint8Array.of(9, 8),
+    claimed: true,
+  });
+
+  // SubnameRecord permanent + revocable round-trip
+  const permSub = decodeSubnameRecord(
+    encodeSubnameRecord({ version: 8, ownerTag: "aa".repeat(32), kind: { type: "permanent" }, sealed: Uint8Array.of(7) }),
+  );
+  assert.deepEqual(permSub, {
+    version: 8,
+    ownerTag: "aa".repeat(32),
+    kind: { type: "permanent" },
+    sealed: Uint8Array.of(7),
+  });
+  const revSub = decodeSubnameRecord(
+    encodeSubnameRecord({
+      version: 8,
+      ownerTag: "bb".repeat(32),
+      kind: { type: "revocable", parentGeneration: "cc".repeat(32) },
+      sealed: Uint8Array.of(8, 9),
+    }),
+  );
+  assert.deepEqual(revSub, {
+    version: 8,
+    ownerTag: "bb".repeat(32),
+    kind: { type: "revocable", parentGeneration: "cc".repeat(32) },
+    sealed: Uint8Array.of(8, 9),
+  });
+});
+
+test("v8 one-level subname lookup (permanent, revocable, parent generation rotation, and grace expiry)", async () => {
+  const now = 1_700_000_000_000;
+  const parentExpires = now + 60_000;
+  const gen1 = new Uint8Array(32).fill(0xaa);
+  const gen2 = new Uint8Array(32).fill(0xbb);
+
+  const mockSeq = await startMockSequencer(OFFICIAL_V8_REGISTRY);
+  try {
+    await mockSeq.putName("parent08", { display: "Parent" }, { generation: gen1, expires: parentExpires });
+    const blogAddr = await mockSeq.putSubname(
+      "blog.parent08",
+      { display: "Blog" },
+      { kind: { type: "revocable", parentGeneration: gen1 } },
+    );
+    const docsAddr = await mockSeq.putSubname(
+      "docs.parent08",
+      { display: "Docs" },
+      { kind: { type: "permanent" } },
+    );
+
+    const blog = await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "blog.parent08", { now });
+    assert.ok(blog);
+    assert.equal(blog.name, "blog.parent08");
+    assert.equal(blog.version, 8);
+    assert.equal(blog.recordAddress, blogAddr);
+    assert.equal(blog.expires, parentExpires);
+    assert.equal(blog.lapsed, false);
+    assert.equal(blog.texts.display, "Blog");
+
+    const docs = await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "docs.parent08", { now });
+    assert.ok(docs);
+    assert.equal(docs.name, "docs.parent08");
+    assert.equal(docs.version, 8);
+    assert.equal(docs.recordAddress, docsAddr);
+    assert.equal(docs.expires, null);
+    assert.equal(docs.lapsed, false);
+    assert.equal(docs.texts.display, "Docs");
+
+    // During parent grace period: revocable subname still resolves as lapsed; permanent stays unlapsed
+    const inGrace = parentExpires + 1_000;
+    const blogInGrace = await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "blog.parent08", { now: inGrace });
+    assert.ok(blogInGrace);
+    assert.equal(blogInGrace.lapsed, true);
+    const docsInGrace = await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "docs.parent08", { now: inGrace });
+    assert.ok(docsInGrace);
+    assert.equal(docsInGrace.lapsed, false);
+
+    // Past parent grace period: revocable subname stops resolving; permanent subname still resolves
+    const pastGrace = parentExpires + GRACE_MS;
+    assert.equal(await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "blog.parent08", { now: pastGrace }), null);
+    assert.ok(await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "docs.parent08", { now: pastGrace }));
+
+    // Parent generation advances (e.g. transfer): revocable subname stops resolving; permanent still resolves
+    await mockSeq.putName("parent08", { display: "New Holder" }, { generation: gen2, expires: now + 120_000 });
+    assert.equal(await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "blog.parent08", { now }), null);
+    assert.ok(await resolveName(mockSeq.rpcUrl, OFFICIAL_V8_REGISTRY, "docs.parent08", { now }));
+  } finally {
+    await mockSeq.close();
+  }
+});
+
+test("v8 site (cid) resolve on official testnet registry + zone (top-level tiered slot and subname)", async () => {
+  const mockStorage = await startMockStorage();
+  const mockSeq = await startMockSequencer(OFFICIAL_V8_REGISTRY, { zoneId: OFFICIAL_ZONE });
+  const browser = createBrowserServer({
+    port: 0,
+    sequencer: mockSeq.rpcUrl,
+    registry: OFFICIAL_V8_REGISTRY,
+    network: "lez-testnet",
+    networkLabel: "Official LEZ testnet (testnet.lez.logos.co)",
+    zoneId: OFFICIAL_ZONE,
+    storageApi: mockStorage.baseUrl,
+    cacheTtlMs: 0,
+  });
+
+  try {
+    const { url: baseUrl } = await browser.listen(0);
+    const storageClient = new StorageClient(mockStorage.baseUrl);
+
+    const topUpload = await storageClient.upload(
+      Buffer.from("<!doctype html><html><body><h1>Top-Level v8 Site</h1></body></html>"),
+      { filename: "index.html", contentType: "text/html; charset=utf-8" },
+    );
+    const subUpload = await storageClient.upload(
+      Buffer.from("<!doctype html><html><body><h1>Subname v8 Site</h1></body></html>"),
+      { filename: "index.html", contentType: "text/html; charset=utf-8" },
+    );
+
+    const topAddr = await mockSeq.putName("mysite08", {
+      display: "My v8 Site",
+      cid: topUpload.cid,
+      "cid.sha256": topUpload.sha256,
+      "cid.type": "single",
+    });
+    const subAddr = await mockSeq.putSubname(
+      "docs.mysite08",
+      {
+        display: "Docs v8 Site",
+        cid: subUpload.cid,
+        "cid.sha256": subUpload.sha256,
+        "cid.type": "single",
+      },
+      { kind: { type: "permanent" } },
+    );
+
+    const topResolveRes = await fetch(`${baseUrl}/api/resolve?url=${encodeURIComponent("lns://mysite08")}`);
+    assert.equal(topResolveRes.status, 200);
+    const topResolved = await topResolveRes.json();
+    assert.equal(topResolved.ok, true);
+    assert.equal(topResolved.mode, "single");
+    assert.equal(topResolved.verified, true);
+    assert.equal(topResolved.cid, topUpload.cid);
+    assert.equal(topResolved.sha256, topUpload.sha256);
+    assert.equal(topResolved.record.version, 8);
+    assert.equal(topResolved.record.recordAddress, topAddr);
+
+    const topPageRes = await fetch(`${baseUrl}/site/mysite08/`);
+    assert.equal(topPageRes.status, 200);
+    assert.match(await topPageRes.text(), /Top-Level v8 Site/);
+
+    const subResolveRes = await fetch(`${baseUrl}/api/resolve?url=${encodeURIComponent("lns://docs.mysite08")}`);
+    assert.equal(subResolveRes.status, 200);
+    const subResolved = await subResolveRes.json();
+    assert.equal(subResolved.ok, true);
+    assert.equal(subResolved.mode, "single");
+    assert.equal(subResolved.verified, true);
+    assert.equal(subResolved.cid, subUpload.cid);
+    assert.equal(subResolved.sha256, subUpload.sha256);
+    assert.equal(subResolved.record.version, 8);
+    assert.equal(subResolved.record.recordAddress, subAddr);
+
+    const subPageRes = await fetch(`${baseUrl}/site/docs.mysite08/`);
+    assert.equal(subPageRes.status, 200);
+    assert.match(await subPageRes.text(), /Subname v8 Site/);
+  } finally {
+    await browser.close();
+    await mockSeq.close();
     await mockStorage.close();
   }
 });

@@ -273,9 +273,9 @@ mod tests {
         let official = all.iter().find(|p| p.name == "lez-testnet").unwrap();
         assert_eq!(official.rpc, "https://testnet.lez.logos.co/");
         assert_eq!(official.zone_id, "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
-        assert_eq!(official.registry, "");
-        assert!(!official.ready());
-        assert!(official.problem().contains("has no Names registry set yet"));
+        assert_eq!(official.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
+        assert!(official.ready());
+        assert_eq!(official.problem(), "");
     }
 
     #[test]
@@ -348,9 +348,19 @@ mod tests {
     fn json_view_has_problem_text_for_an_empty_registry() {
         let (official, _, _) = select("lez-testnet", None);
         let v = official.to_json();
-        assert_eq!(v["ready"], false);
-        assert_eq!(v["registry"], "");
-        assert!(v["problem"].as_str().unwrap().starts_with("Official LEZ testnet"));
+        assert_eq!(v["ready"], true);
+        assert_eq!(v["registry"], "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
+        assert_eq!(v["problem"], "");
         assert_eq!(v["source"], "built in");
+
+        let empty = Profile::parse(
+            r#"{"name":"empty","label":"Empty testnet","rpc":"https://empty.example/","programs":{"registry":""}}"#,
+            "built in",
+        )
+        .unwrap();
+        let ev = empty.to_json();
+        assert_eq!(ev["ready"], false);
+        assert_eq!(ev["registry"], "");
+        assert!(ev["problem"].as_str().unwrap().starts_with("Empty testnet"));
     }
 }

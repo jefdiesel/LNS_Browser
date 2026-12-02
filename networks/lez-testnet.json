@@ -1,12 +1,12 @@
 {
   "name": "lez-testnet",
   "label": "Official LEZ testnet (testnet.lez.logos.co)",
-  "about": "The public LEZ testnet. It has no Names registry yet: fill in programs.registry once it is deployed (copy this file to ~/.config/lns-browser/networks/lez-testnet.json and edit it, no rebuild needed). Its signatures are bound to the zone below (LEZ v0.4.1).",
+  "about": "The public LEZ testnet with the LNS v8 Names registry deployed (LEZ v0.4.1). Its signatures are bound to the zone below.",
   "lez_version": "0.4.1",
   "rpc": "https://testnet.lez.logos.co/",
   "channel_id": "",
   "zone_id": "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
   "programs": {
-    "registry": ""
+    "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U"
   }
 }

@@ -21,6 +21,7 @@ import { createBrowserServer } from "../src/server.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_ZONE = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
+const OFFICIAL_REGISTRY = "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U";
 const OUR_REGISTRY = "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA";
 
 function failingFetch() {
@@ -33,7 +34,7 @@ function failingFetch() {
   return fn;
 }
 
-test("built-in profiles: our test network is the default; the official testnet has a zone and no registry yet", () => {
+test("built-in profiles: our test network is the default; the official testnet has its zone and v8 registry", () => {
   const { defaultName, profiles } = listNetworks({ userDir: null });
   assert.equal(defaultName, "nameswallet-test");
   assert.deepEqual(profiles.map((p) => p.name), ["nameswallet-test", "lez-testnet"]);
@@ -44,9 +45,11 @@ test("built-in profiles: our test network is the default; the official testnet h
   const official = selectNetwork("lez-testnet", { userDir: null });
   assert.equal(official.rpc, "https://testnet.lez.logos.co/");
   assert.equal(official.zoneId, OFFICIAL_ZONE);
-  assert.equal(official.registry, "");
-  assert.match(profileProblem(official), /has no Names registry set yet/);
+  assert.equal(official.registry, OFFICIAL_REGISTRY);
+  assert.equal(profileProblem(official), "");
   assert.equal(profileProblem(ours), "");
+  const empty = parseProfile('{"name":"empty","label":"Empty net","rpc":"https://empty.example/"}', "t");
+  assert.match(profileProblem(empty), /has no Names registry set yet/);
   assert.throws(() => selectNetwork("nope", { userDir: null }), /no network called nope/);
 });
 
