@@ -1,0 +1,135 @@
+# Basecamp packages for Linux: the `lns_browser_core` core module and the `lns_browser` app as
+# portable .lgx files for linux-amd64 and linux-arm64, built the way the Mac packages are built on
+# the Mini (`nix build .#lgx-portable`, logos-module-builder de169fd, the Logos nix cache), from a
+# staged copy outside git (so the SDK link and Cargo.lock are seen). The app's `names` input is the
+# Names module source the release was built against (only its interface is read). A last job
+# merges the two Linux variants into one .lgx per package; the darwin-arm64 variant is built on a
+# Mac and folded in with `lgx merge`.
+# Runs only on pushes to `linux-lgx` (push the commit that already passed on the Mac) or by hand.
+name: lgx
+
+on:
+  push:
+    branches: [linux-lgx]
+  workflow_dispatch:
+
+concurrency:
+  group: lgx-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUILDER: github:logos-co/logos-module-builder/de169fd45d7bdf6e28ce1f151b4c34880523ace9
+  # Names 0.19.3 (jefdiesel/logos-names wallet-019 da2d400): the Names module the app calls.
+  NAMES_INPUT: github:jefdiesel/logos-names/da2d40055f285ec8a6bf84d5f157f525486a6f76?dir=basecamp-module
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: linux-amd64, runner: ubuntu-24.04 }
+          - { variant: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
+
+      - name: Stage the packages (outside git)
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/stage"; rm -rf "$S"; mkdir -p "$S"
+          cp -R basecamp basecamp-module "$S/"
+          rm -f "$S"/basecamp/*.test.mjs
+          (cd "$S/basecamp-module" && nix build "$BUILDER#rust-sdk-src" --accept-flake-config -o logos-rust-sdk-src)
+          test -f "$S/basecamp-module/rust-lib/Cargo.lock"
+
+      - name: Build lns_browser_core (${{ matrix.variant }})
+        working-directory: ${{ runner.temp }}/stage/basecamp-module
+        run: nix build .#lgx-portable -L --accept-flake-config -o "$RUNNER_TEMP/result-module"
+
+      - name: Build lns_browser (${{ matrix.variant }})
+        working-directory: ${{ runner.temp }}/stage/basecamp
+        run: |
+          nix build .#lgx-portable -L --accept-flake-config \
+            --override-input names "$NAMES_INPUT" \
+            --override-input lns_browser_core "path:$RUNNER_TEMP/stage/basecamp-module" \
+            -o "$RUNNER_TEMP/result-app"
+
+      - name: Set up lgx
+        run: |
+          nix build github:logos-co/logos-package#lgx --accept-flake-config -o "$RUNNER_TEMP/lgx-tool"
+          echo "$RUNNER_TEMP/lgx-tool/bin" >> "$GITHUB_PATH"
+
+      - name: Collect and verify the packages
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          vm=$(jq -r .version basecamp-module/metadata.json)
+          va=$(jq -r .version basecamp/metadata.json)
+          install -m 644 "$RUNNER_TEMP"/result-module/*.lgx "out/lns_browser_core-$vm-${{ matrix.variant }}.lgx"
+          install -m 644 "$RUNNER_TEMP"/result-app/*.lgx "out/lns_browser-$va-${{ matrix.variant }}.lgx"
+          for f in out/*.lgx; do
+            lgx verify "$f"
+            lgx manifest "$f" --json | jq -c '{name, version, main}'
+          done
+          tar xzOf out/lns_browser-*.lgx assets/lidl/names.lidl | grep -cE '\b(get_config|resolve|page)\b'
+
+      - name: Load check (the core plugin's libraries are all in the bundle or the system)
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/x" && mkdir -p "$RUNNER_TEMP/x"
+          lgx extract out/lns_browser_core-*-${{ matrix.variant }}.lgx --variant ${{ matrix.variant }} --output "$RUNNER_TEMP/x"
+          find "$RUNNER_TEMP/x" -name '*.so*' | head -20
+          so=$(find "$RUNNER_TEMP/x" -name 'lns_browser_core_plugin*.so' | head -1)
+          test -n "$so"
+          file "$so"
+          ldd "$so" | tee "$RUNNER_TEMP/ldd.txt" || true
+          # Qt and the C++ runtime come from Basecamp at run time; anything else must be found.
+          ! grep 'not found' "$RUNNER_TEMP/ldd.txt" | grep -vE 'libQt6|libstdc\+\+|libgcc_s'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lgx-${{ matrix.variant }}
+          path: out/*.lgx
+          if-no-files-found: error
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
+      - name: Set up lgx
+        run: |
+          nix build github:logos-co/logos-package#lgx --accept-flake-config -o "$RUNNER_TEMP/lgx-tool"
+          echo "$RUNNER_TEMP/lgx-tool/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lgx-*
+          path: per-variant
+          merge-multiple: true
+      # One .lgx per package carrying both Linux variants. Fold in the Mac build's darwin-arm64 file:
+      #   lgx merge lns_browser-<v>-linux.lgx lns_browser-<v>-darwin-arm64.lgx -o lns_browser-<v>.lgx -y
+      - name: Merge the Linux variants
+        run: |
+          set -euo pipefail
+          mkdir -p linux
+          for pkg in lns_browser_core lns_browser; do
+            files=(per-variant/"$pkg"-[0-9]*-linux-*.lgx)
+            v=$(basename "${files[0]}" .lgx); v=${v#"$pkg"-}; v=${v%-linux-*}
+            lgx merge "${files[@]}" -o "linux/$pkg-$v-linux.lgx" -y
+            lgx verify "linux/$pkg-$v-linux.lgx"
+            lgx manifest "linux/$pkg-$v-linux.lgx" --json | jq -c '{name, version, main}'
+          done
+          cp per-variant/*.lgx linux/
+          (cd linux && sha256sum *.lgx > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lns-browser-lgx-linux
+          path: linux/*
+          if-no-files-found: error
