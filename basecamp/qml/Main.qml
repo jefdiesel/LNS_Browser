@@ -6873,7 +6873,7 @@ Item {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: root.dim; font.pixelSize: px(10)
                             textFormat: Text.PlainText
                             visible: root.networkProfile !== null && root.networkProfile.user_dir !== ""
-                            text: root.networkProfile ? ("Names are looked up through the Names app, on the network Names is set to; this browser refuses a lookup when its network has no registry or Names reads another one. To fill in or change a network (for example the official testnet's registry once it is deployed), put <name>.json in " + root.networkProfile.user_dir + "; it replaces the built-in profile of that name.") : ""
+                            text: root.networkProfile ? ("Names are looked up through the Names app, on the network Names is set to; this browser refuses a lookup when its network has no registry or Names reads another one. To fill in or change a network (for example a registry moved to a new program id), put <name>.json in " + root.networkProfile.user_dir + "; it replaces the built-in profile of that name.") : ""
                             Accessible.role: Accessible.StaticText
                             Accessible.name: text
                         }

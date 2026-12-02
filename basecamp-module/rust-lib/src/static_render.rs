@@ -6384,7 +6384,7 @@ mod tests {
 
     #[test]
     fn real_nameswallet_patterns_list_style_transparent_currentcolor_skip_link_and_line_height() {
-        let html = include_str!("../../../../examples/static-profile/site-chrome.html");
+        let html = include_str!("../testdata/static-profile/site-chrome.html");
         let doc = render_static_html(html, &HashMap::new(), &opts(1080.0, ColorScheme::Light));
         let json_str = doc.to_json().to_string();
 
@@ -6455,7 +6455,7 @@ mod tests {
     #[test]
     fn round_native_3_auto_margins_alignment_min_height_and_equal_height_cards_from_site_css() {
         // 1. Check updated site-chrome.html patterns (header, 3 different-length cards, min-height box)
-        let html = include_str!("../../../../examples/static-profile/site-chrome.html");
+        let html = include_str!("../testdata/static-profile/site-chrome.html");
         let doc = render_static_html(html, &HashMap::new(), &opts(1080.0, ColorScheme::Light));
 
         let header = doc.root.children.iter().find(|n| n.tag == "header").expect("header");
@@ -6500,9 +6500,9 @@ mod tests {
         }
 
         // 2. Check exact site-css/tokens.css + chrome.css + site.css cascade & margin-left: 0 override
-        let tokens_css = include_str!("../../../../site-css/tokens.css");
-        let chrome_css = include_str!("../../../../site-css/chrome.css");
-        let site_css = include_str!("../../../../site-css/site.css");
+        let tokens_css = include_str!("../testdata/site-css/tokens.css");
+        let chrome_css = include_str!("../testdata/site-css/chrome.css");
+        let site_css = include_str!("../testdata/site-css/site.css");
         let mut sheets = HashMap::new();
         sheets.insert("/tokens.css".to_owned(), tokens_css.to_owned());
         sheets.insert("/chrome.css".to_owned(), chrome_css.to_owned());

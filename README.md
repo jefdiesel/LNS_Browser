@@ -80,7 +80,7 @@ copies in `basecamp-module/rust-lib/networks/`; a test checks they match):
   user `modules/` folder before running 0.4.0.
 - Packages are unsigned: Basecamp 0.4.0 warns when installing them.
 
-## Basecamp App (`basecamp/` v0.5.0 + `basecamp-module/` v0.4.0)
+## Basecamp App (`basecamp/` v0.5.1 + `basecamp-module/` v0.4.1)
 
 - `lns_browser` (`ui_qml`) + `lns_browser_core` (Rust core module) built with `logos-module-builder`.
 - Resolves `lns://` URLs via `names.resolve` (with automatic retry on `busy: true`) and on-chain `SetPage` HTML (`names.page`, ≤ 78 KB) on LEZ 0.4, gated by the network profile above.

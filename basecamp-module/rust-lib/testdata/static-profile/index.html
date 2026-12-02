@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>LNS Static Profile v1 — Demo Site</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">LNS STATIC PROFILE</div>
+      <nav class="nav-links">
+        <a class="active" href="./index.html">Home</a>
+        <a href="./guide.html">Typography &amp; Elements</a>
+        <a href="./gallery.html">Media &amp; Grid</a>
+      </nav>
+    </header>
+
+    <main>
+      <section id="hero">
+        <div class="eyebrow">Zero JavaScript · Zero Web Engine · CID Verified</div>
+        <h1>Native Static Websites on Logos</h1>
+        <p>This multi-page example exercises every feature of LNS Static Profile v1: linked CSS, custom properties, flex navigation, responsive CSS Grid, linear gradients, dark mode, tables, verified images, inline SVG, and native disclosure panels.</p>
+        <div class="hero-actions">
+          <a class="btn" href="./guide.html">Explore Elements &rarr;</a>
+          <a class="btn btn-ghost" href="./gallery.html">View Media Gallery</a>
+        </div>
+      </section>
+
+      <h2 class="section-title">Core Capabilities</h2>
+      <section class="card-grid">
+        <article class="card">
+          <h3>Native Qt Quick Layout</h3>
+          <p>Flex rows, wrapping flows, and multi-column CSS grids render directly inside the Basecamp tab with no embedded browser engine.</p>
+        </article>
+        <article class="card">
+          <h3>Cascade &amp; Custom Vars</h3>
+          <p>Selectors, specificity, inheritance, <code>var()</code> fallbacks, and live <code>@media</code> queries respond to viewport width and dark mode.</p>
+        </article>
+        <article class="card">
+          <h3>Verified Assets Only</h3>
+          <p>Every stylesheet, image, and <code>@font-face</code> file comes from the site's own verified CID bytes. External fetches are impossible.</p>
+        </article>
+      </section>
+
+      <section class="split">
+        <figure>
+          <img class="swatch-img" src="data:image/gif;base64,R0lGODlhAgACAJEAAB1O2A6l6RC5gfWeCywAAAAAAgACAAACA0Q0BQA7" alt="Verified 4-quadrant color swatch" width="240" height="150">
+          <figcaption class="muted">Verified raster image (<code>object-fit: cover</code>)</figcaption>
+        </figure>
+        <div>
+          <h3>Inline Vector Graphics &amp; Verified Images</h3>
+          <p>Clean inline <code>&lt;svg&gt;</code> artwork renders via Qt Quick Canvas with zero QtSvg dependency, alongside verified PNG/JPEG/GIF/WebP images.</p>
+          <svg viewBox="0 0 220 44" width="220" height="44" aria-label="Logos geometric mark">
+            <rect x="0" y="6" width="32" height="32" fill="#1d4ed8"/>
+            <circle cx="60" cy="22" r="16" fill="#0ea5e9"/>
+            <polygon points="92,38 110,6 128,38" fill="#10b981"/>
+            <path d="M144 8h64v8h-64z M144 22h44v8h-44z" fill="#60a5fa"/>
+          </svg>
+          <div class="badges">
+            <span class="badge">HTML5 Subset</span>
+            <span class="badge">Flexbox</span>
+            <span class="badge">CSS Grid</span>
+            <span class="badge">Dark Mode</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Profile Security Comparison</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>LNS Static Profile v1</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>JavaScript Execution</td>
+              <td>Disabled by design (stripped at parse time)</td>
+              <td>Zero JS</td>
+            </tr>
+            <tr>
+              <td>External Subresources</td>
+              <td>Blocked across HTML, CSS, images, and fonts</td>
+              <td>Zero Leaks</td>
+            </tr>
+            <tr>
+              <td>Content Integrity</td>
+              <td>Verified against on-chain LNS CID + SHA-256</td>
+              <td>Verified</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <details>
+        <summary>Why no JavaScript in LNS Static Profile v1?</summary>
+        <p class="muted">Removing the web engine and scripting eliminates browser CVEs, fingerprinting surfaces, and background tracking beacons while keeping static LNS publications fast and native inside Basecamp.</p>
+      </details>
+    </main>
+
+    <footer>
+      <span>LNS Static Profile v1 Demo &middot; Resize window or toggle Basecamp dark mode to test <code>@media</code></span>
+      <span><a href="lns://nameswallet">lns://nameswallet</a> &middot; <a href="https://nameswallet.app/browser">nameswallet.app/browser &rarr;</a></span>
+    </footer>
+  </div>
+</body>
+</html>

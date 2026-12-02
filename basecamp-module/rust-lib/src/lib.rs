@@ -5117,7 +5117,7 @@ mod tests {
         assert!(cache_dir.is_dir());
 
         // 2. render_static_page turns inline data:image/gif into a verified file:// URL (NEVER a data: URL!)
-        let html = include_str!("../../../../examples/static-profile/index.html");
+        let html = include_str!("../testdata/static-profile/index.html");
         let raw = m.render_static_page(
             html.to_owned(),
             "{}".to_owned(),
@@ -5227,7 +5227,7 @@ mod tests {
         assert!(!cached_file.exists());
 
         // 4. parse_svg_bytes parses examples/static-profile/mark.svg cleanly
-        let svg_src = include_str!("../../../../examples/static-profile/mark.svg");
+        let svg_src = include_str!("../testdata/static-profile/mark.svg");
         let svg_res: Value =
             serde_json::from_str(&m.parse_svg_bytes(svg_src.to_owned(), "#1b1a17".to_owned()))
                 .unwrap();
