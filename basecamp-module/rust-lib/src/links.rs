@@ -98,8 +98,12 @@ pub enum ResolveOutcome {
     },
 }
 
-pub fn is_valid_lns_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
+/// Maximum total byte length of a one-level LNS subname (`label.parent`), matching `browser/src/lns.js`.
+pub const MAX_SUBNAME_LEN: usize = 62;
+
+/// Validates a single LNS label: 1..=32 ASCII `[a-z0-9-]`, no leading/trailing `-`, and no `--`.
+pub fn is_valid_lns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
         return false;
     }
@@ -107,7 +111,32 @@ pub fn is_valid_lns_name(name: &str) -> bool {
     if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
         return false;
     }
+    if bytes.windows(2).any(|w| w == b"--") {
+        return false;
+    }
     bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+}
+
+/// Splits a one-level LNS subname (`label.parent`) into `(label, parent)` if valid:
+/// total length <= `MAX_SUBNAME_LEN` (62), exactly one `.`, and both halves pass `is_valid_lns_label`.
+pub fn split_lns_subname(name: &str) -> Option<(&str, &str)> {
+    if name.len() > MAX_SUBNAME_LEN {
+        return None;
+    }
+    let (label, parent) = name.split_once('.')?;
+    if parent.contains('.') {
+        return None;
+    }
+    if is_valid_lns_label(label) && is_valid_lns_label(parent) {
+        Some((label, parent))
+    } else {
+        None
+    }
+}
+
+/// Validates an LNS name: either a single top-level label or a one-level subname (`label.parent`).
+pub fn is_valid_lns_name(name: &str) -> bool {
+    is_valid_lns_label(name) || split_lns_subname(name).is_some()
 }
 
 pub fn is_valid_sha256(s: &str) -> bool {
@@ -303,6 +332,9 @@ pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
 
     let sep = body.find(['/', '?', '#']).unwrap_or(body.len());
     let mut host = body[..sep].to_ascii_lowercase();
+    // Legacy `.lez` suffix rule: strip a single trailing `.lez` before validating as a top-level
+    // name or one-level subname, so `Jef.lez/about.html` resolves to the top-level name `jef`
+    // (NOT a subname `jef` of parent `lez`), and `Docs.Jef.lez/about.html` resolves to `docs.jef`.
     if host.len() > 4 && host.ends_with(".lez") {
         host.truncate(host.len() - 4);
     }
@@ -711,10 +743,137 @@ mod tests {
         assert_eq!(u4.host, CID_LGX);
         assert_eq!(u4.path, "/");
 
-        // Reject subnames/dots, control chars, NUL
-        assert!(parse_url("sub.nameswallet/browser").is_err());
+        // One-level subnames are accepted
+        let u5 = parse_url("sub.nameswallet/browser").unwrap();
+        assert_eq!(u5.kind, UrlKind::Lns);
+        assert_eq!(u5.host, "sub.nameswallet");
+        assert_eq!(u5.path, "/browser");
+        assert_eq!(u5.site_base, "lns://sub.nameswallet");
+        assert_eq!(u5.canonical, "lns://sub.nameswallet/browser");
+
+        // Reject multi-level subnames, double-hyphens, control chars, NUL
+        assert!(parse_url("a.b.c/browser").is_err());
+        assert!(parse_url("a--b.alice").is_err());
         assert!(parse_url("nameswallet/bad\0path").is_err());
         assert!(parse_url("nameswallet/bad\npath").is_err());
+    }
+
+    #[test]
+    fn parse_url_accepts_one_level_subnames_and_matches_qml_canonical_urls() {
+        // Paired canonical URL expectations matching `browser/basecamp/logic.test.mjs`.
+        let max_subname = format!("{}.{}", "a".repeat(31), "b".repeat(30)); // 62 chars
+        let max_label = "a".repeat(32);
+        let max_subname_canonical = format!("lns://{max_subname}");
+        let max_label_canonical = format!("lns://{max_label}");
+
+        let cases: &[(&str, &str, &str, &str, Option<&str>)] = &[
+            ("blog.alice", "blog.alice", "/", "lns://blog.alice", None),
+            (
+                "lns://blog.alice/page.html",
+                "blog.alice",
+                "/page.html",
+                "lns://blog.alice/page.html",
+                None,
+            ),
+            ("@blog.alice", "blog.alice", "/", "lns://blog.alice", None),
+            (
+                "@blog.alice/docs/index.html",
+                "blog.alice",
+                "/docs/index.html",
+                "lns://blog.alice/docs/index.html",
+                None,
+            ),
+            ("Blog.Alice", "blog.alice", "/", "lns://blog.alice", None),
+            (
+                "lns://Blog.Alice/About/?q=1#sec",
+                "blog.alice",
+                "/About/",
+                "lns://blog.alice/About/",
+                Some("#sec"),
+            ),
+            (
+                "sub.nameswallet/browser",
+                "sub.nameswallet",
+                "/browser",
+                "lns://sub.nameswallet/browser",
+                None,
+            ),
+            // Legacy `.lez` suffix rule: `jef.lez` is the top-level name `jef`, NOT subname `jef` of `lez`.
+            ("jef.lez", "jef", "/", "lns://jef", None),
+            ("Jef.lez/about.html", "jef", "/about.html", "lns://jef/about.html", None),
+            (
+                "Docs.Jef.lez/about.html",
+                "docs.jef",
+                "/about.html",
+                "lns://docs.jef/about.html",
+                None,
+            ),
+            ("a-1.b-2", "a-1.b-2", "/", "lns://a-1.b-2", None),
+            (
+                max_subname.as_str(),
+                max_subname.as_str(),
+                "/",
+                max_subname_canonical.as_str(),
+                None,
+            ),
+            (
+                max_label.as_str(),
+                max_label.as_str(),
+                "/",
+                max_label_canonical.as_str(),
+                None,
+            ),
+        ];
+
+        for &(input, want_host, want_path, want_canonical, want_frag) in cases {
+            let parsed = parse_url(input).unwrap_or_else(|e| panic!("expected ok for {input:?}: {e}"));
+            assert_eq!(parsed.kind, UrlKind::Lns, "kind for {input:?}");
+            assert_eq!(parsed.host, want_host, "host for {input:?}");
+            assert_eq!(parsed.path, want_path, "path for {input:?}");
+            assert_eq!(parsed.site_base, format!("lns://{want_host}"), "site_base for {input:?}");
+            assert_eq!(parsed.canonical, want_canonical, "canonical for {input:?}");
+            assert_eq!(parsed.fragment.as_deref(), want_frag, "fragment for {input:?}");
+        }
+
+        // Helpers directly
+        assert!(is_valid_lns_label("alice"));
+        assert!(is_valid_lns_label("a-1"));
+        assert!(!is_valid_lns_label("a--b"));
+        assert!(!is_valid_lns_label("blog.alice"));
+        assert_eq!(split_lns_subname("blog.alice"), Some(("blog", "alice")));
+        assert_eq!(split_lns_subname("alice"), None);
+        assert_eq!(split_lns_subname("a.b.c"), None);
+        assert_eq!(split_lns_subname("a--b.alice"), None);
+        assert!(is_valid_lns_name("blog.alice"));
+        assert!(is_valid_lns_name("jef"));
+
+        // Refused names/subnames (paired with `logic.test.mjs`)
+        let over_total = format!("{}.{}", "a".repeat(31), "b".repeat(31)); // 63 > 62
+        let over_label = format!("{}.b", "a".repeat(33)); // label 33 > 32
+        let over_parent = format!("a.{}", "b".repeat(33)); // parent 33 > 32
+        for bad in [
+            "a.b.c",
+            "lns://a.b.c/page.html",
+            "a--b.alice",
+            "blog.a--b",
+            "a--b",
+            ".alice",
+            "alice.",
+            ".",
+            "a..b",
+            "-blog.alice",
+            "blog-.alice",
+            "blog.-alice",
+            "blog.alice-",
+            ".lez",
+            "a.b.c.lez",
+            over_total.as_str(),
+            over_label.as_str(),
+            over_parent.as_str(),
+        ] {
+            assert!(parse_url(bad).is_err(), "expected parse_url to reject {bad:?}");
+            assert!(!is_valid_lns_name(bad), "expected is_valid_lns_name to reject {bad:?}");
+        }
     }
 
     #[test]

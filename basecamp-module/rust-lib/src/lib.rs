@@ -31,9 +31,9 @@ use crate::cache::{
     MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES,
 };
 use crate::links::{
-    clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text, is_valid_sha256,
-    parse_links_list, resolve_links_tree, CachedLinksList, EntryKind, LinksEntry, LinksList,
-    ResolveOutcome,
+    clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text,
+    is_valid_lns_name, is_valid_sha256, parse_links_list, resolve_links_tree, CachedLinksList,
+    EntryKind, LinksEntry, LinksList, ResolveOutcome,
 };
 use crate::sanitize::{
     base64_encode, markdown_to_safe_html, normalize_site_path, sanitize_html,
@@ -608,19 +608,6 @@ pub(crate) fn escape_html_text(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
-}
-
-fn is_valid_lns_name(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 fn is_port_8080_url(url: &str) -> bool {
@@ -4867,15 +4854,15 @@ mod tests {
         assert_eq!(bad["success"], false);
         assert!(bad["error"].as_str().unwrap().contains("no network called nope"));
 
-        // The official testnet: no registry yet, so not ready, with the plain reason.
+        // The official testnet: the LNS v8 registry is deployed there, so it is ready.
         let set: Value = serde_json::from_str(&m.config_set(json!({ "network": "lez-testnet" }).to_string())).unwrap();
         assert_eq!(set["success"], true);
         let v: Value = serde_json::from_str(&m.network_get()).unwrap();
         assert_eq!(v["value"]["name"], "lez-testnet");
-        assert_eq!(v["value"]["ready"], false);
-        assert_eq!(v["value"]["registry"], "");
+        assert_eq!(v["value"]["ready"], true);
+        assert_eq!(v["value"]["registry"], "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
         assert_eq!(v["value"]["zone_id"], "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
-        assert!(v["value"]["problem"].as_str().unwrap().contains("has no Names registry set yet"));
+        assert_eq!(v["value"]["problem"], "");
 
         // The choice is saved: a new module instance starts on it.
         let m2 = fresh(&cfg_dir);
@@ -6308,9 +6295,27 @@ mod tests {
             ("lns://site.lez/x", "lns://site/x"),
             ("lns://site/p?q=1", "lns://site/p"),
             ("lns://site/a/../b", "lns://site/b"),
+            ("lns://Blog.Alice/Page.html?v=1#top", "lns://blog.alice/Page.html"),
+            ("lns://blog.alice", "lns://blog.alice"),
+            ("lns://Docs.Jef.lez/about.html", "lns://docs.jef/about.html"),
+            ("lns://Jef.lez/about.html", "lns://jef/about.html"),
             ("cid://zAbcdef12345678/x/", "cid://zAbcdef12345678/x/"),
         ] {
             assert_eq!(sanitize_stored_url(input).as_deref(), Some(want), "canonical of {input}");
+        }
+        for bad in [
+            "lns://a.b.c/page.html",
+            "lns://a--b.alice",
+            "lns://blog.a--b",
+            "lns://.alice",
+            "lns://alice.",
+            "lns://-a.alice",
+            "lns://a-.alice",
+            "lns://a.-b",
+            "lns://a.b-",
+            "lns://.lez",
+        ] {
+            assert_eq!(sanitize_stored_url(bad), None, "must reject stored url {bad}");
         }
 
         // Every title source
@@ -6867,6 +6872,88 @@ mod tests {
         let ab2: Value = serde_json::from_str(&m.abort_staged_media(media_id)).unwrap();
         assert_eq!(ab2["value"]["aborted"], false);
         assert!(TEST_LAST_STORAGE_CALL.with(|c| c.borrow().is_none()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subnames_work_in_bookmarks_history_avatars_and_verified_sites() {
+        let (mut m, base) = round3_test_browser("subnames");
+        let cid = "z4W2jVerifiedRoot0000000000000000000000000000000";
+        let sha = "e".repeat(64);
+
+        // Bookmarks accept one-level subnames and reject multi-level or `--` names
+        let bm: Value = serde_json::from_str(&m.bookmarks_set(
+            json!([
+                { "url": "lns://Blog.Alice/Page.html", "title": "Blog", "name": "Blog.Alice", "added_at": 10 },
+                { "url": "lns://a.b.c/page.html", "title": "Bad multi", "name": "a.b.c", "added_at": 11 },
+                { "url": "lns://a--b.alice", "title": "Bad dashes", "name": "a--b.alice", "added_at": 12 }
+            ])
+            .to_string(),
+        ))
+        .unwrap();
+        let arr = bm["value"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "lns://blog.alice/Page.html");
+        assert_eq!(arr[0]["name"], "blog.alice");
+
+        // History accepts one-level subnames and rejects multi-level / `--`
+        let h_ok: Value = serde_json::from_str(&m.history_add(
+            json!({ "url": "lns://Blog.Alice/post.html", "title": "Post", "name": "blog.alice", "visited_at": 20 })
+                .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(h_ok["success"], true);
+        assert_eq!(h_ok["value"][0]["url"], "lns://blog.alice/post.html");
+        assert_eq!(h_ok["value"][0]["name"], "blog.alice");
+        let h_bad: Value = serde_json::from_str(&m.history_add(
+            json!({ "url": "lns://a.b.c", "title": "Bad", "visited_at": 21 }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(h_bad["success"], false);
+
+        // Avatar cache + verified site records accept one-level subnames and ignore invalid ones
+        let av: Value = serde_json::from_str(
+            &m.cache_avatar_data_url("Blog.Alice".to_owned(), round3_png(0x12)),
+        )
+        .unwrap();
+        assert_eq!(av["success"], true);
+        assert_eq!(av["value"]["name"], "blog.alice");
+        let av_bad: Value = serde_json::from_str(
+            &m.cache_avatar_data_url("a--b.alice".to_owned(), round3_png(0x13)),
+        )
+        .unwrap();
+        assert_eq!(av_bad["value"]["name"], "");
+
+        let _ = m.browser_state_set(
+            json!({
+                "record_verified_site": {
+                    "name": "Blog.Alice",
+                    "root_cid": cid,
+                    "root_sha256": sha,
+                    "mode": "links",
+                    "verified_at": 30
+                }
+            })
+            .to_string(),
+        );
+        let _ = m.browser_state_set(
+            json!({
+                "record_verified_site": {
+                    "name": "a.b.c",
+                    "root_cid": cid,
+                    "root_sha256": sha,
+                    "mode": "links",
+                    "verified_at": 31
+                }
+            })
+            .to_string(),
+        );
+        let st: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st["value"]["avatar_urls"]["blog.alice"], av["value"]["file_url"]);
+        assert!(st["value"]["avatar_urls"].get("a--b.alice").is_none());
+        assert_eq!(st["value"]["last_verified_sites"]["blog.alice"]["root_cid"], cid);
+        assert!(st["value"]["last_verified_sites"].get("a.b.c").is_none());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

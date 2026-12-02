@@ -152,6 +152,7 @@ import {
   isSvgPath,
   isTransientBusyNotice,
   isTransparentColor,
+  isValidLabel,
   isValidName,
   isValidSegmentName,
   isValidSha256,
@@ -169,6 +170,7 @@ import {
   MAX_PAGE_IMAGE_PIXELS,
   MAX_PAGE_SVG_OPS,
   MAX_PAGE_SVG_PATH_BYTES,
+  MAX_SUBNAME_LEN,
   MAX_SVG_CANVAS_DIM,
   MAX_SVG_OPS,
   MAX_SVG_POLYGON_TOKENS,
@@ -216,6 +218,7 @@ import {
   siteInitial,
   siteNameForUrl,
   sniffImageMimeBytes,
+  splitSubname,
   staleVersionTabState,
   stepLinksResolve,
   stopTabLoadingState,
@@ -621,7 +624,7 @@ test("Qt QVariantList-like objects (Array.isArray === false) work across drawSvg
   assert.equal(normalizeModuleValue({ length: 0 }).length, 0);
 });
 
-test("parseUrl supports bare name/path, query/fragment, normalization, and rejects subnames/control chars", () => {
+test("parseUrl supports bare name/path, one-level subnames, query/fragment, normalization, and rejects bad names/control chars", () => {
   assert.deepEqual(parseUrl("nameswallet/browser"), {
     ok: true,
     kind: "lns",
@@ -655,13 +658,103 @@ test("parseUrl supports bare name/path, query/fragment, normalization, and rejec
     siteBase: "lns://nameswallet",
     canonical: "lns://nameswallet/etc/passwd",
   });
-  assert.equal(parseUrl("sub.nameswallet/browser").ok, false);
+  assert.deepEqual(parseUrl("sub.nameswallet/browser"), {
+    ok: true,
+    kind: "lns",
+    name: "sub.nameswallet",
+    path: "/browser",
+    siteBase: "lns://sub.nameswallet",
+    canonical: "lns://sub.nameswallet/browser",
+  });
+  assert.equal(parseUrl("a.b.c/browser").ok, false);
+  assert.equal(parseUrl("a--b.alice").ok, false);
   assert.equal(parseUrl("nameswallet/bad\0path").ok, false);
   assert.equal(parseUrl("nameswallet/bad\npath").ok, false);
   assert.equal(normalizePath("/browser/./shot.png?x=1#top").path, "/browser/shot.png");
   assert.equal(resolveRelativeSitePath("./shot.png", "/browser/index.html"), "/browser/shot.png");
   assert.equal(resolveRelativeSitePath("../assets/site.css", "/browser/index.html"), "/assets/site.css");
   assert.equal(resolveRelativeSitePath("/bridge/", "/browser/index.html"), "/bridge/");
+});
+
+test("parseUrl & name validators accept one-level subnames, enforce legacy .lez rule, and match Rust canonical URLs", () => {
+  // Paired canonical URL expectations matching `browser/basecamp-module/rust-lib/src/links.rs`.
+  assert.equal(MAX_SUBNAME_LEN, 62);
+  const maxSubname = "a".repeat(31) + "." + "b".repeat(30); // 62 chars
+  const maxLabel = "a".repeat(32);
+
+  const validCases = [
+    ["blog.alice", "blog.alice", "/", "lns://blog.alice", undefined],
+    ["lns://blog.alice/page.html", "blog.alice", "/page.html", "lns://blog.alice/page.html", undefined],
+    ["@blog.alice", "blog.alice", "/", "lns://blog.alice", undefined],
+    ["@blog.alice/docs/index.html", "blog.alice", "/docs/index.html", "lns://blog.alice/docs/index.html", undefined],
+    ["Blog.Alice", "blog.alice", "/", "lns://blog.alice", undefined],
+    ["lns://Blog.Alice/About/?q=1#sec", "blog.alice", "/About/", "lns://blog.alice/About/", "#sec"],
+    ["sub.nameswallet/browser", "sub.nameswallet", "/browser", "lns://sub.nameswallet/browser", undefined],
+    // Legacy `.lez` suffix rule: `jef.lez` is the top-level name `jef`, NOT subname `jef` of `lez`.
+    ["jef.lez", "jef", "/", "lns://jef", undefined],
+    ["Jef.lez/about.html", "jef", "/about.html", "lns://jef/about.html", undefined],
+    ["Docs.Jef.lez/about.html", "docs.jef", "/about.html", "lns://docs.jef/about.html", undefined],
+    ["a-1.b-2", "a-1.b-2", "/", "lns://a-1.b-2", undefined],
+    [maxSubname, maxSubname, "/", "lns://" + maxSubname, undefined],
+    [maxLabel, maxLabel, "/", "lns://" + maxLabel, undefined],
+  ];
+
+  for (const [input, wantName, wantPath, wantCanonical, wantFrag] of validCases) {
+    const res = parseUrl(input);
+    assert.equal(res.ok, true, "expected ok for " + input);
+    assert.equal(res.kind, "lns", "kind for " + input);
+    assert.equal(res.name, wantName, "name for " + input);
+    assert.equal(res.path, wantPath, "path for " + input);
+    assert.equal(res.siteBase, "lns://" + wantName, "siteBase for " + input);
+    assert.equal(res.canonical, wantCanonical, "canonical for " + input);
+    assert.equal(res.fragment, wantFrag, "fragment for " + input);
+  }
+
+  // normalizeName & validator helpers directly
+  assert.equal(normalizeName("Blog.Alice"), "blog.alice");
+  assert.equal(normalizeName("@blog.alice"), "blog.alice");
+  assert.equal(normalizeName("lns://blog.alice/page.html"), "blog.alice");
+  assert.equal(normalizeName("Jef.lez/about.html"), "jef");
+  assert.equal(normalizeName("Docs.Jef.lez/about.html"), "docs.jef");
+  assert.equal(isValidLabel("alice"), true);
+  assert.equal(isValidLabel("a-1"), true);
+  assert.equal(isValidLabel("a--b"), false);
+  assert.equal(isValidLabel("blog.alice"), false);
+  assert.deepEqual(splitSubname("blog.alice"), { label: "blog", parent: "alice" });
+  assert.equal(splitSubname("alice"), null);
+  assert.equal(splitSubname("a.b.c"), null);
+  assert.equal(splitSubname("a--b.alice"), null);
+  assert.equal(isValidName("blog.alice"), true);
+  assert.equal(isValidName("jef"), true);
+  assert.equal(siteNameForUrl("lns://blog.alice/page.html"), "blog.alice");
+
+  // Refused names/subnames (paired with `links.rs`)
+  const overTotal = "a".repeat(31) + "." + "b".repeat(31); // 63 > 62
+  const overLabel = "a".repeat(33) + ".b"; // label 33 > 32
+  const overParent = "a." + "b".repeat(33); // parent 33 > 32
+  for (const bad of [
+    "a.b.c",
+    "lns://a.b.c/page.html",
+    "a--b.alice",
+    "blog.a--b",
+    "a--b",
+    ".alice",
+    "alice.",
+    ".",
+    "a..b",
+    "-blog.alice",
+    "blog-.alice",
+    "blog.-alice",
+    "blog.alice-",
+    ".lez",
+    "a.b.c.lez",
+    overTotal,
+    overLabel,
+    overParent,
+  ]) {
+    assert.equal(parseUrl(bad).ok, false, "expected parseUrl to reject " + bad);
+    assert.equal(isValidName(bad), false, "expected isValidName to reject " + bad);
+  }
 });
 
 test("per-folder lns-links/1 parser, formatter, rejection rules, and nested resolver", () => {
@@ -2772,8 +2865,24 @@ test("Round 3 Finding 5: BiDi/control characters never reach tabs, Favorites, Hi
     ["lns://site.lez/x", "lns://site/x"],
     ["lns://site/p?q=1", "lns://site/p"],
     ["lns://site/a/../b", "lns://site/b"],
+    ["lns://Blog.Alice/Page.html?v=1#top", "lns://blog.alice/Page.html"],
+    ["lns://blog.alice", "lns://blog.alice"],
+    ["lns://Docs.Jef.lez/about.html", "lns://docs.jef/about.html"],
+    ["lns://Jef.lez/about.html", "lns://jef/about.html"],
     ["cid://zAbcdef12345678/x/", "cid://zAbcdef12345678/x/"],
   ]) assert.equal(sanitizeStoredUrl(input), want, input);
+  for (const bad of [
+    "lns://a.b.c/page.html",
+    "lns://a--b.alice",
+    "lns://blog.a--b",
+    "lns://.alice",
+    "lns://alice.",
+    "lns://-a.alice",
+    "lns://a-.alice",
+    "lns://a.-b",
+    "lns://a.b-",
+    "lns://.lez",
+  ]) assert.equal(sanitizeStoredUrl(bad), "", "must reject stored url " + bad);
   assert.equal(sanitizeStoredUrl("javascript:alert(1)"), "");
   assert.equal(sanitizeStoredUrl("https://example.com"), "");
   assert.equal(sanitizeStoredUrl("site"), "", "a scheme is required");

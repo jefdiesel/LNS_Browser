@@ -2,7 +2,8 @@
 // Note: Qt QML's QV4 engine does NOT support ES2018 regex lookbehind (`(?<!...)`), TextDecoder,
 // or atob, so everything here is self-contained ES5/ES6-safe JS.
 
-const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+export const MAX_SUBNAME_LEN = 62;
 const CID_RE = /^[A-Za-z0-9]{8,128}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
@@ -770,18 +771,38 @@ export function formatUnreachableCidError(cid, detail) {
 }
 
 export function normalizeName(raw) {
-  let host = String(raw || "").trim().toLowerCase();
+  let host = String(raw || "").trim().replace(/[A-Z]/g, function (c) {
+    return c.toLowerCase();
+  });
   if (host.indexOf("lns://") === 0) host = host.slice(6);
   else if (host.indexOf("lns:") === 0) host = host.slice(4);
   if (host.charAt(0) === "@") host = host.slice(1);
-  const slash = host.indexOf("/");
-  if (slash !== -1) host = host.slice(0, slash);
+  const sep = host.search(/[/?#]/);
+  if (sep !== -1) host = host.slice(0, sep);
+  // Legacy `.lez` suffix rule: strip a single trailing `.lez` before subname splitting so
+  // `Jef.lez/about.html` means the top-level name `jef` (NOT a subname `jef` of parent `lez`),
+  // and `Docs.Jef.lez` means the subname `docs.jef`.
   if (host.length > 4 && host.slice(-4) === ".lez") host = host.slice(0, -4);
   return host;
 }
 
+export function isValidLabel(label) {
+  if (typeof label !== "string") return false;
+  return LABEL_RE.test(label) && label.indexOf("--") === -1;
+}
+
+export function splitSubname(name) {
+  if (typeof name !== "string" || name.length > MAX_SUBNAME_LEN) return null;
+  const dot = name.indexOf(".");
+  if (dot < 0 || name.indexOf(".", dot + 1) >= 0) return null;
+  const label = name.slice(0, dot);
+  const parent = name.slice(dot + 1);
+  return isValidLabel(label) && isValidLabel(parent) ? { label: label, parent: parent } : null;
+}
+
 export function isValidName(name) {
-  return NAME_RE.test(String(name || ""));
+  const s = typeof name === "string" ? name : String(name || "");
+  return isValidLabel(s) || splitSubname(s) !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +845,7 @@ export function gatewayLinkToLns(raw) {
     if (host.length <= suffix.length || host.slice(host.length - suffix.length) !== suffix) continue;
     const label = host.slice(0, host.length - suffix.length);
     if (label.indexOf(".") !== -1 || label.indexOf("--") !== -1) return "";
-    if (GATEWAY_RESERVED_LABELS.indexOf(label) !== -1 || !NAME_RE.test(label)) return "";
+    if (GATEWAY_RESERVED_LABELS.indexOf(label) !== -1 || !LABEL_RE.test(label)) return "";
     const path = m[2] || "";
     if (path.indexOf("/.lns/") === 0) return "";
     const frag = m[4] || "";
@@ -991,11 +1012,16 @@ export function parseUrl(raw) {
   if (body.charAt(0) === "@") body = body.slice(1);
 
   const sepIdx = body.search(/[/?#]/);
-  let host = (sepIdx === -1 ? body : body.slice(0, sepIdx)).toLowerCase();
+  let host = (sepIdx === -1 ? body : body.slice(0, sepIdx)).replace(/[A-Z]/g, function (c) {
+    return c.toLowerCase();
+  });
+  // Legacy `.lez` suffix rule: strip a single trailing `.lez` before validating as a top-level
+  // name or one-level subname, so `Jef.lez/about.html` resolves to the top-level name `jef`
+  // (NOT a subname `jef` of parent `lez`), and `Docs.Jef.lez/about.html` resolves to `docs.jef`.
   if (host.length > 4 && host.slice(-4) === ".lez") host = host.slice(0, -4);
   const tail = sepIdx === -1 ? "/" : body.slice(sepIdx);
 
-  if (!NAME_RE.test(host)) {
+  if (!isValidName(host)) {
     return { ok: false, error: "Invalid LNS name: " + host };
   }
   const norm = normalizePath(tail.charAt(0) === "/" ? tail : "/" + tail);
