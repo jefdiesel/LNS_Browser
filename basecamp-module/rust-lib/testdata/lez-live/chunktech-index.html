@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>chunktech: files stored on LEZ</title>
+</head>
+<body>
+<h1>chunktech</h1>
+<p>This page is stored on the LEZ testnet (v0.4.1), inside LEZ transactions. No storage node and no server hold it: every LEZ node keeps the bytes, and your browser checked every piece against its Merkle root before showing it.</p>
+<h2>How it works</h2>
+<ol>
+<li>The file is cut into raw pieces of up to 64 KiB.</li>
+<li>Each piece goes into one LEZ transaction, sent to the lez-chunk program, which checks it and keeps no state.</li>
+<li>A manifest goes last: the Merkle root, the file's SHA-256, its size and type, and the piece transactions in order. Its transaction hash is the file's handle.</li>
+<li>The LNS name <code>chunktech</code> holds that handle in its <code>chunk</code> record.</li>
+</ol>
+<h2>Numbers</h2>
+<p>Every transaction byte pays storage gas (8 LEZ per byte at today's floor) plus the program's execution gas. One 60-second block takes at most 1 MB of transaction data.</p>
+<h2>Try it</h2>
+<pre>lezchunk put page.html --from Public/&lt;you&gt; --mime text/html
+names set-text &lt;your name&gt; chunk &lt;handle&gt;</pre>
+<p>Program on the LEZ testnet: <code>G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE</code>.</p>
+</body>
+</html>

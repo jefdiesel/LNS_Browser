@@ -773,261 +773,177 @@ pub fn encode_instruction_borsh(ix: &Instruction) -> Vec<u8> {
 }
 
 // ── LEZ v0.4.1 `LeeTransaction` Decoder ─────────────────────────────────────
+//
+// Borsh layout (LEZ v0.4.1 sources: lez/common/src/transaction.rs, lee/state_machine/src/
+// public_transaction/{transaction,message}.rs, transaction_message.rs, core execution_state.rs,
+// circuit_io.rs, account.rs):
+//
+//   LeeTransaction            u8 tag: 0 = Public(PublicTransaction), 1 = PrivacyPreserving
+//   PublicTransaction         { message: TransactionMessage<PublicExecution>, witness_set }
+//   TransactionMessage        { public_context, execution, nonces, fee, admission_evidence }
+//   PublicExecutionContext    { actors: BTreeMap<Actor, Authority>, authorized_accounts:
+//                               BTreeSet<AccountId>, promotions: BTreeSet<u64>,
+//                               private_signers: BTreeSet<Actor> }
+//   PublicExecution           { root: RootCall { to: Actor, message: Vec<u8> } }
+//   Actor = { account_id: [u8;32], program_account_id: [u8;32] }, Authority = u8 enum,
+//   maps/sets/vecs = u32 count + items.
+//
+// Only the fields up to the root call are read: the root call's program and message are all
+// lez-chunk needs, and every piece is checked against the Merkle root afterwards anyway.
 
-/// Decodes a Borsh-serialized LEZ v0.4.1 `LeeTransaction` and verifies:
-/// 1. Variant discriminant is `0` (`LeeTransaction::Public(PublicTransaction)`).
-/// 2. Root call target `to.program_account_id` equals `expected_program`.
-/// 3. Root call payload (`PublicTransaction.message.message`) decodes strictly as a valid
-///    `lez_chunk::Instruction`.
-pub fn decode_public_tx_instruction(
-    raw_tx: &[u8],
-    expected_program: &[u8; 32],
-) -> Result<Instruction, String> {
-    if raw_tx.is_empty() {
-        return Err("empty transaction payload".into());
+/// Reads the root call of a Borsh `LeeTransaction::Public`: (program account id, message bytes).
+pub fn decode_public_root_call(raw_tx: &[u8]) -> Result<([u8; 32], Vec<u8>), String> {
+    struct R<'a> {
+        b: &'a [u8],
+        p: usize,
     }
-    // LeeTransaction discriminant: 0 = Public, 1 = PrivacyPreserving, 2 = ProgramDeployment.
-    if raw_tx[0] != 0u8 {
-        return Err(format!(
-            "transaction is not a public LEZ transaction (variant {})",
-            raw_tx[0]
-        ));
+    impl R<'_> {
+        fn take(&mut self, n: usize, what: &str) -> Result<&[u8], String> {
+            let end = self.p.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| format!("transaction is truncated in {what}"))?;
+            let out = &self.b[self.p..end];
+            self.p = end;
+            Ok(out)
+        }
+        fn count(&mut self, what: &str, item: usize) -> Result<usize, String> {
+            let raw = self.take(4, what)?;
+            let n = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            // Each item needs at least `item` bytes: a count beyond what is left is malformed.
+            if n.checked_mul(item).is_none_or(|need| need > self.b.len() - self.p) {
+                return Err(format!("transaction has an impossible {what} count {n}"));
+            }
+            Ok(n)
+        }
     }
-    // Root call target Actor { account_id: [u8; 32], program_account_id: [u8; 32] } at bytes 1..65.
-    if raw_tx.len() < 69 {
-        return Err("public transaction is truncated before root call target".into());
+    let mut r = R { b: raw_tx, p: 0 };
+    match r.take(1, "the variant")?[0] {
+        0 => {}
+        1 => return Err("transaction is a private LEZ transaction, not a public one".into()),
+        v => return Err(format!("transaction has unknown variant {v}")),
     }
-    let mut actual_program = [0u8; 32];
-    actual_program.copy_from_slice(&raw_tx[33..65]);
-    if actual_program != *expected_program {
+    let n = r.count("actors", 65)?;
+    r.take(n * 65, "actors")?;
+    let n = r.count("authorized accounts", 32)?;
+    r.take(n * 32, "authorized accounts")?;
+    let n = r.count("promotions", 8)?;
+    r.take(n * 8, "promotions")?;
+    let n = r.count("private signers", 64)?;
+    r.take(n * 64, "private signers")?;
+    r.take(32, "the root call's account")?;
+    let mut program = [0u8; 32];
+    program.copy_from_slice(r.take(32, "the root call's program")?);
+    let len = r.count("root message", 1)?;
+    if len > MAX_INSTRUCTION_BYTES {
+        return Err(format!("root message of {len} bytes is over the limit"));
+    }
+    let message = r.take(len, "the root message")?.to_vec();
+    Ok((program, message))
+}
+
+/// Decodes a Borsh `LeeTransaction` and returns its lez-chunk `Instruction`, after checking it is
+/// public and its root call goes to `expected_program`.
+pub fn decode_public_tx_instruction(raw_tx: &[u8], expected_program: &[u8; 32]) -> Result<Instruction, String> {
+    let (program, message) = decode_public_root_call(raw_tx)?;
+    if program != *expected_program {
         return Err(format!(
             "transaction calls program {}, expected {}",
-            base58_encode_32(&actual_program),
+            base58_encode_32(&program),
             base58_encode_32(expected_program)
         ));
     }
-
-    // Try canonical LEZ v0.4.1 PublicTransaction.message field layouts for `message: Vec<u8>`:
-    // - offset 65: Message { to: Actor, message: Vec<u8>, ... }
-    // - offset 81: Message { to: Actor, nonce: u128, message: Vec<u8>, ... }
-    // - offset 89: Message { to: Actor, nonce: u128, gas_limit: u64, message: Vec<u8>, ... }
-    // - offset 97: Message { to: Actor, nonce: u128, max_fee: u128, message: Vec<u8>, ... }
-    // - dynamic:   Message { to: Actor, nonces: Vec<u128>, message: Vec<u8>, ... }
-    // - dynamic:   Message { to: Actor, account_ids: Vec<[u8;32]>, nonces: Vec<u128>, message: Vec<u8>, ... }
-    let mut candidates: Vec<usize> = vec![65, 81, 89, 97];
-    if let Some(off) = skip_borsh_u128_vec(raw_tx, 65, 64) {
-        if !candidates.contains(&off) {
-            candidates.push(off);
-        }
-    }
-    if let Some(after_accts) = skip_borsh_fixed32_vec(raw_tx, 65, 64) {
-        if let Some(off) = skip_borsh_u128_vec(raw_tx, after_accts, 64) {
-            if !candidates.contains(&off) {
-                candidates.push(off);
-            }
-        }
-    }
-
-    let mut last_err =
-        "could not decode Borsh Instruction from public transaction message".to_owned();
-    let mut invalid_fallback: Option<Instruction> = None;
-    for off in candidates {
-        if off + 4 > raw_tx.len() {
-            continue;
-        }
-        let msg_len =
-            u32::from_le_bytes([raw_tx[off], raw_tx[off + 1], raw_tx[off + 2], raw_tx[off + 3]])
-                as usize;
-        if msg_len == 0 || msg_len > MAX_INSTRUCTION_BYTES {
-            continue;
-        }
-        let Some(end) = off.checked_add(4).and_then(|s| s.checked_add(msg_len)) else {
-            continue;
-        };
-        if end > raw_tx.len() {
-            continue;
-        }
-        let slice = &raw_tx[off + 4..end];
-        match decode_instruction_borsh(slice) {
-            Ok(ix) => {
-                let valid = match &ix {
-                    Instruction::Manifest(m) => validate_manifest(m).is_ok(),
-                    Instruction::Piece {
-                        index, total, data, ..
-                    } => validate_piece(*index, *total, data).is_ok(),
-                };
-                if valid {
-                    return Ok(ix);
-                }
-                if invalid_fallback.is_none() {
-                    invalid_fallback = Some(ix);
-                }
-            }
-            Err(e) => {
-                last_err = e;
-            }
-        }
-    }
-    if let Some(ix) = invalid_fallback {
-        return Ok(ix);
-    }
-    Err(last_err)
+    decode_instruction_borsh(&message)
 }
 
-fn skip_borsh_u128_vec(raw: &[u8], off: usize, max_items: usize) -> Option<usize> {
-    if off + 4 > raw.len() {
-        return None;
+/// Standard base64 (RFC 4648, `=` padding), as LEZ's RPC sends a transaction.
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
     }
-    let count =
-        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
-    if count > max_items {
-        return None;
+    let t = text.trim().as_bytes();
+    if t.is_empty() || t.len() % 4 != 0 {
+        return Err("transaction is not valid base64 (length)".into());
     }
-    let end = off.checked_add(4)?.checked_add(count.checked_mul(16)?)?;
-    (end <= raw.len()).then_some(end)
+    let mut out = Vec::with_capacity(t.len() / 4 * 3);
+    for (i, quad) in t.chunks(4).enumerate() {
+        let last = i == t.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return Err("transaction is not valid base64 (padding)".into());
+        }
+        let mut acc = 0u32;
+        for &c in &quad[..4 - pad] {
+            acc = (acc << 6) | val(c).ok_or("transaction is not valid base64 (character)")?;
+        }
+        acc <<= 6 * pad as u32;
+        let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Ok(out)
 }
 
-fn skip_borsh_fixed32_vec(raw: &[u8], off: usize, max_items: usize) -> Option<usize> {
-    if off + 4 > raw.len() {
-        return None;
-    }
-    let count =
-        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
-    if count > max_items {
-        return None;
-    }
-    let end = off.checked_add(4)?.checked_add(count.checked_mul(32)?)?;
-    (end <= raw.len()).then_some(end)
-}
-
-/// Builds a canonical Borsh-encoded LEZ v0.4.1 `LeeTransaction::Public` for unit/mock tests.
 #[cfg(test)]
-pub fn encode_public_tx_borsh(
-    sender: [u8; 32],
-    program: [u8; 32],
-    nonce: u128,
-    ix: &Instruction,
-) -> Vec<u8> {
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(A[(n >> (18 - 6 * k)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Builds a minimal Borsh `LeeTransaction::Public` in the real v0.4.1 layout, for tests and
+/// the mock RPC: one signing actor, no other sets, the root call, then empty tail fields.
+#[cfg(test)]
+pub fn encode_public_tx_borsh(sender: [u8; 32], program: [u8; 32], _nonce: u128, ix: &Instruction) -> Vec<u8> {
     let msg = encode_instruction_borsh(ix);
-    let mut out = Vec::with_capacity(1 + 64 + 16 + 4 + msg.len() + 4);
-    out.push(0u8); // LeeTransaction::Public
-    out.extend_from_slice(&sender); // to.account_id
-    out.extend_from_slice(&program); // to.program_account_id
-    out.extend_from_slice(&nonce.to_le_bytes()); // nonce
+    let mut out = vec![0u8]; // Public
+    out.extend_from_slice(&1u32.to_le_bytes()); // actors: one
+    out.extend_from_slice(&sender);
+    out.extend_from_slice(&program);
+    out.push(1); // Authority::Signer
+    out.extend_from_slice(&1u32.to_le_bytes()); // authorized_accounts: the sender
+    out.extend_from_slice(&sender);
+    out.extend_from_slice(&0u32.to_le_bytes()); // promotions
+    out.extend_from_slice(&0u32.to_le_bytes()); // private_signers
+    out.extend_from_slice(&sender); // root call to.account_id
+    out.extend_from_slice(&program); // root call to.program_account_id
     out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
     out.extend_from_slice(&msg);
-    out.extend_from_slice(&0u32.to_le_bytes()); // empty witness_set placeholder
+    out.extend_from_slice(&0u32.to_le_bytes()); // nonces (not read)
+    out.push(0); // fee: None (not read)
+    out.extend_from_slice(&0u32.to_le_bytes()); // admission_evidence (not read)
     out
 }
 
 // ── JSON-RPC `getTransaction` Response Parsing ──────────────────────────────
 
-fn parse_bytes_value(val: &Value) -> Result<Vec<u8>, String> {
-    if let Some(s) = val.as_str() {
-        let stripped = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
-        return hex_decode(stripped);
-    }
-    if let Some(arr) = val.as_array() {
-        if arr.len() > MAX_RPC_RESPONSE_BYTES {
-            return Err("transaction byte array exceeds size limit".into());
-        }
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let n = item
-                .as_u64()
-                .filter(|&v| v <= 255)
-                .ok_or_else(|| "invalid byte value in transaction array".to_string())?;
-            out.push(n as u8);
-        }
-        return Ok(out);
-    }
-    Err("expected hex string or byte array for transaction payload".into())
-}
-
-fn parse_account_id_value(val: &Value) -> Result<[u8; 32], String> {
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return hex_decode_32(trimmed);
-        }
-        return base58_decode_32(trimmed);
-    }
-    let bytes = parse_bytes_value(val)?;
-    if bytes.len() != 32 {
-        return Err(format!("program_account_id length {}, expected 32", bytes.len()));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
-}
-
-/// Extracts and verifies the `lez-chunk` `Instruction` from a `getTransaction` JSON-RPC `result`.
-pub fn extract_instruction_from_rpc_result(
-    result: &Value,
-    expected_program: &[u8; 32],
-) -> Result<Instruction, String> {
+/// Extracts the lez-chunk `Instruction` from a `getTransaction` result: LEZ v0.4.1 answers
+/// `[<base64 Borsh LeeTransaction>, <block id>]`, or `null` for an unknown transaction.
+pub fn extract_instruction_from_rpc_result(result: &Value, expected_program: &[u8; 32]) -> Result<Instruction, String> {
     if result.is_null() {
         return Err("transaction not found on LEZ".into());
     }
-    // Unwrap `{ "transaction": ..., "block_id": ... }` (sequencer_service_rpc format),
-    // `{ "tx": ... }`, or `[tx, block_id]` tuple.
-    let tx_val = if let Some(obj) = result.as_object() {
-        if let Some(t) = obj.get("transaction").or_else(|| obj.get("tx")) {
-            if t.is_null() {
-                return Err("transaction not found on LEZ".into());
-            }
-            t
-        } else if obj.contains_key("Public")
-            || obj.contains_key("PrivacyPreserving")
-            || obj.contains_key("ProgramDeployment")
-        {
-            result
-        } else {
-            return Err("getTransaction result is missing `transaction` field".into());
-        }
-    } else if let Some(arr) = result.as_array() {
-        if arr.len() == 2 && (arr[0].is_string() || arr[0].is_array() || arr[0].is_object()) {
-            &arr[0]
-        } else {
-            result
-        }
-    } else {
-        result
-    };
-
-    // JSON-serialized LeeTransaction object fallback (e.g. `{"Public": {"message": {"to": {"program_account_id": ...}, "message": [...]}}}`)
-    if let Some(obj) = tx_val.as_object() {
-        if obj.contains_key("PrivacyPreserving") || obj.contains_key("ProgramDeployment") {
-            return Err("transaction is not a public LEZ transaction".into());
-        }
-        let Some(pub_tx) = obj.get("Public") else {
-            return Err("transaction is not a public LEZ transaction".into());
-        };
-        let msg_obj = pub_tx
-            .get("message")
-            .ok_or_else(|| "public transaction missing `message` field".to_string())?;
-        let prog_val = msg_obj
-            .get("to")
-            .and_then(|to| to.get("program_account_id"))
-            .ok_or_else(|| "public transaction missing `to.program_account_id`".to_string())?;
-        let actual_prog = parse_account_id_value(prog_val)?;
-        if actual_prog != *expected_program {
-            return Err(format!(
-                "transaction calls program {}, expected {}",
-                base58_encode_32(&actual_prog),
-                base58_encode_32(expected_program)
-            ));
-        }
-        let payload_val = msg_obj
-            .get("message")
-            .ok_or_else(|| "public transaction missing `message.message` payload".to_string())?;
-        let payload_bytes = parse_bytes_value(payload_val)?;
-        return decode_instruction_borsh(&payload_bytes);
+    let arr = result.as_array().filter(|a| a.len() == 2).ok_or("getTransaction answered in an unexpected shape")?;
+    let text = arr[0].as_str().ok_or("getTransaction's transaction is not a string")?;
+    if text.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err("transaction exceeds size limit".into());
     }
-
-    // Standard Borsh LeeTransaction bytes (hex string or JSON byte array)
-    let raw_tx = parse_bytes_value(tx_val)?;
-    decode_public_tx_instruction(&raw_tx, expected_program)
+    arr[1].as_u64().ok_or("getTransaction's block id is not a number")?;
+    let raw = base64_decode(text)?;
+    decode_public_tx_instruction(&raw, expected_program)
 }
 
 // ── LEZ JSON-RPC Client & Full Fetch-and-Verify Pipeline ────────────────────
@@ -1541,7 +1457,7 @@ mod tests {
 
         let mut txs: HashMap<String, Value> = HashMap::new();
         let m_tx = encode_public_tx_borsh(sender, prog_bytes, 1, &Instruction::Manifest(manifest.clone()));
-        txs.insert(manifest_handle.clone(), json!({ "transaction": hex_encode(&m_tx), "block_id": 100 }));
+        txs.insert(manifest_handle.clone(), json!([base64_encode(&m_tx), 100]));
         for (i, p) in pieces.iter().enumerate() {
             let p_tx = encode_public_tx_borsh(
                 sender,
@@ -1554,7 +1470,7 @@ mod tests {
                     data: p.data.clone(),
                 },
             );
-            txs.insert(hex_encode(&manifest.piece_txs[i]), json!({ "transaction": hex_encode(&p_tx), "block_id": 90 + i }));
+            txs.insert(hex_encode(&manifest.piece_txs[i]), json!([base64_encode(&p_tx), 90 + i]));
         }
 
         // Oversize (> 8 MiB) manifest
@@ -1565,7 +1481,7 @@ mod tests {
         big_manifest.total_size = MAX_BROWSER_FILE_BYTES + 1;
         big_manifest.piece_txs = vec![[1u8; 32]; 129];
         let big_tx = encode_public_tx_borsh(sender, prog_bytes, 50, &Instruction::Manifest(big_manifest));
-        txs.insert(big_handle.clone(), json!({ "transaction": hex_encode(&big_tx), "block_id": 101 }));
+        txs.insert(big_handle.clone(), json!([base64_encode(&big_tx), 101]));
 
         // Tampered piece manifest (piece 0 has flipped byte)
         let bad_handle = hex_encode(&sha256(b"manifest-tampered"));
@@ -1573,7 +1489,7 @@ mod tests {
         let bad_p0_hash = sha256(b"tampered-piece-0");
         bad_manifest.piece_txs[0] = bad_p0_hash;
         let bad_m_tx = encode_public_tx_borsh(sender, prog_bytes, 60, &Instruction::Manifest(bad_manifest));
-        txs.insert(bad_handle.clone(), json!({ "transaction": hex_encode(&bad_m_tx), "block_id": 102 }));
+        txs.insert(bad_handle.clone(), json!([base64_encode(&bad_m_tx), 102]));
         let mut bad_p0_data = pieces[0].data.clone();
         bad_p0_data[0] ^= 0xff;
         let bad_p0_tx = encode_public_tx_borsh(
@@ -1587,7 +1503,7 @@ mod tests {
                 data: bad_p0_data,
             },
         );
-        txs.insert(hex_encode(&bad_p0_hash), json!({ "transaction": hex_encode(&bad_p0_tx), "block_id": 102 }));
+        txs.insert(hex_encode(&bad_p0_hash), json!([base64_encode(&bad_p0_tx), 102]));
 
         let (rpc_url, calls, _in_flight, peak, stop, bg) = spawn_mock_rpc(txs, 12);
         let client = LezChunkClient::new(&rpc_url).unwrap();
@@ -1655,4 +1571,50 @@ mod tests {
         let _ = bg.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Real LEZ v0.4.1 testnet answers (block 3643/3645): the chunktech page, stored with lezchunk.
+    #[test]
+    fn live_testnet_transactions_decode_and_verify() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/lez-live");
+        let read = |h: &str| -> Value {
+            let text = std::fs::read_to_string(dir.join(format!("getTransaction-{h}.json"))).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["result"].clone()
+        };
+        let html = std::fs::read(dir.join("chunktech-index.html")).unwrap();
+        let program = base58_decode_32("G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE").unwrap();
+        let root = hex_decode_32("1bb75c3fd7dd29c2338ffb3ff425a97cc22aad9e980c3c81ef31d7fca62a6927").unwrap();
+        let piece_hash = "28522367745d78f45103af429a8f00aec0bc2bf9bfec7429f6ecd6b7bf1ca168";
+
+        let Instruction::Manifest(m) = extract_instruction_from_rpc_result(&read("582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"), &program).unwrap() else {
+            panic!("expected the manifest")
+        };
+        assert_eq!((m.version, m.root, m.total_size, m.piece_size, m.total), (1, root, 1297, 65536, 1));
+        assert_eq!(m.file_sha256, sha256(&html));
+        assert_eq!((m.filename.as_str(), m.mime.as_str()), ("chunktech-index.html", "text/html"));
+        assert_eq!(m.piece_txs, vec![hex_decode_32(piece_hash).unwrap()]);
+
+        let piece_result = read(piece_hash);
+        let ix = extract_instruction_from_rpc_result(&piece_result, &program).unwrap();
+        let piece = PieceData::from_instruction(ix).unwrap();
+        assert_eq!((piece.root, piece.index, piece.total), (root, 0, 1));
+        assert_eq!(piece.data, html);
+        assert_eq!(verify_and_reassemble(&m, &[piece]).unwrap(), html);
+
+        // Another program id: refused.
+        let mut other = program;
+        other[0] ^= 1;
+        assert!(extract_instruction_from_rpc_result(&piece_result, &other).unwrap_err().contains("expected"));
+        // Truncated payload: refused.
+        let text = piece_result[0].as_str().unwrap();
+        let raw = base64_decode(text).unwrap();
+        let cut = json!([base64_encode(&raw[..raw.len() / 2]), 3643]);
+        assert!(extract_instruction_from_rpc_result(&cut, &program).is_err());
+        // Not the real shape: refused.
+        assert!(extract_instruction_from_rpc_result(&json!({"transaction": text}), &program).is_err());
+        assert!(extract_instruction_from_rpc_result(&json!([text]), &program).is_err());
+        assert!(extract_instruction_from_rpc_result(&Value::Null, &program).unwrap_err().contains("not found"));
+        // base64 round trip.
+        assert_eq!(base64_encode(&raw), text);
+    }
+
 }
