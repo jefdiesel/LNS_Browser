@@ -7722,7 +7722,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
         ];
         let (png_handle, _, _) = insert_file("png", &png_bytes, "pic.png", "image/png");
-        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><rect x="2" y="2" width="20" height="20" fill="#2244aa"/></svg>"#;
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><rect x="2" y="2" width="20" height="20" fill="#2244aa"/></svg>"##;
         let (svg_handle, _, _) = insert_file("svg", svg_bytes, "icon.svg", "image/svg+xml");
         let missing_handle = "f".repeat(64);
         let html_str = format!(

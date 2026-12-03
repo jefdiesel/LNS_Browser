@@ -3479,7 +3479,7 @@ test("A11y gaps: QML wiring for skip links, captions, media preferences and text
   assert.ok(pageQml.includes("property real textScale: 1.0"), "renders default to 100% text");
   assert.ok(nodeQml.includes("Logic.scaleRichFontSizes(") && nodeQml.includes("readonly property real textZoom:"));
   assert.ok(!/font\.pixelSize:[^\n]*font_size[^\n]*nodeItem\.zoom\)/.test(nodeQml), "page font sizes use textZoom");
-  assert.equal((mainQml.match(/mediaSchemeParam\]/g) || []).length, 3, "every render call sends the media preferences");
+  assert.equal((mainQml.match(/mediaSchemeParam\]/g) || []).length, 4, "every render call (Storage pages and LEZ lez-chunk pages) sends the media preferences");
   assert.ok(mainQml.includes("Qt.styleHints.accessibility") && mainQml.includes("onMediaSchemeParamChanged:"), "system contrast is read and re-renders");
   assert.ok(mainQml.includes("textScale: root.pageTextScale") && mainQml.includes("function setPageTextPercent("));
   assert.ok(mainQml.includes('Accessible.name: "Larger page text"') && mainQml.includes('Accessible.name: "Smaller page text"'));
