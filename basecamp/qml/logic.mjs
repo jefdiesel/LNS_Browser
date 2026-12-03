@@ -6,6 +6,7 @@ const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 export const MAX_SUBNAME_LEN = 62;
 const CID_RE = /^[A-Za-z0-9]{8,128}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const PROGRAM_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
 const BIDI_OR_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
 const BIDI_OR_CTRL_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g;
@@ -537,6 +538,7 @@ export function formatLoadStage(stage, nowMs) {
       if (Number(stage.bytes || 0) > 0 || Number(stage.total || 0) > 0) return "Downloading " + file + ": " + formatByteProgress(stage.bytes, stage.total);
       return "Downloading " + file + "…" + tail;
     case "check": return "Checking " + file + " (SHA-256)…";
+    case "lez_chunk": return "Fetching & verifying " + file + " on LEZ (lez-chunk)…" + tail;
     case "open": return "Opening " + file + " in your player…";
     case "cache": return "Opening " + file + " from this computer's cache…";
     default: return "";
@@ -615,7 +617,8 @@ export function isNonRetryableStorageError(detail) {
     lower.indexOf("unauthorized") !== -1 ||
     lower.indexOf("refused:") !== -1 ||
     lower.indexOf("folder nesting exceeds") !== -1 ||
-    lower.indexOf("private route unavailable") !== -1
+    lower.indexOf("private route unavailable") !== -1 ||
+    lower.indexOf("failed its check on lez") !== -1
   );
 }
 
@@ -1058,6 +1061,25 @@ export function extractSiteInfo(record, requestedName) {
       ? texts["cid.sha256"].toLowerCase()
       : "";
   const siteType = typeof texts["cid.type"] === "string" ? texts["cid.type"] : "";
+  const rawChunk = typeof texts.chunk === "string" ? texts.chunk.trim() : "";
+  const rawChunkProgram = typeof texts["chunk.program"] === "string" ? texts["chunk.program"].trim() : "";
+  let chunkHandle = "";
+  let chunkProgram = "";
+  let chunkError = "";
+  if (rawChunk) {
+    if (SHA256_RE.test(rawChunk)) {
+      chunkHandle = rawChunk.toLowerCase();
+    } else {
+      chunkError = "The LNS chunk record is not a valid 64-character hex handle.";
+    }
+  }
+  if (rawChunkProgram) {
+    if (PROGRAM_ID_RE.test(rawChunkProgram)) {
+      chunkProgram = rawChunkProgram;
+    } else if (!chunkError) {
+      chunkError = "The LNS chunk.program record is not a valid base58 LEZ program id.";
+    }
+  }
   const rawAvatar =
     typeof texts.avatar === "string"
       ? texts.avatar.trim()
@@ -1078,6 +1100,10 @@ export function extractSiteInfo(record, requestedName) {
     cid: cid,
     sha256: sha256,
     siteType: siteType,
+    chunkHandle: chunkHandle,
+    chunkProgram: chunkProgram,
+    hasChunk: chunkHandle.length > 0 && !chunkError,
+    chunkError: chunkError,
     avatar: avatar,
     hasSite: cid.length > 0,
     texts: texts,
@@ -1643,6 +1669,37 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
   for (let i = 0; i < list.length && out.length < MAX_DOWNLOADS_BAR_ITEMS; i++) {
     const item = list[i];
     if (!item || typeof item !== "object") continue;
+    const chunkHandle = String(item.chunk_handle || item.chunkHandle || "").trim().toLowerCase();
+    if (chunkHandle) {
+      const chunkRoot = String(item.root || "").trim().toLowerCase();
+      const chunkSha = String(item.sha256 || "").trim().toLowerCase();
+      const chunkProg = String(item.chunk_program || item.chunkProgram || "").trim();
+      if (!SHA256_RE.test(chunkHandle) || !SHA256_RE.test(chunkRoot) || !SHA256_RE.test(chunkSha)) continue;
+      if (chunkProg && !PROGRAM_ID_RE.test(chunkProg)) continue;
+      const rawName = String(item.filename || item.label || "").trim();
+      const checked = validateSaveFilename(rawName);
+      if (!checked.ok) continue;
+      const dedupeKey = "lezchunk|" + chunkHandle + "|" + chunkSha + "|" + checked.filename;
+      if (safeMapGet(seen, dedupeKey)) continue;
+      safeMapSet(seen, dedupeKey, true);
+      const cleanDisplay = sanitizeFilenameDisplay(checked.filename);
+      const displayLabel = cleanDisplay.length > MAX_DOWNLOAD_LABEL_LEN
+        ? cleanDisplay.slice(0, MAX_DOWNLOAD_LABEL_LEN - 3) + "..."
+        : cleanDisplay;
+      out.push({
+        href: String(item.href || ""),
+        cid: "",
+        chunk_handle: chunkHandle,
+        chunk_program: chunkProg,
+        root: chunkRoot,
+        sha256: chunkSha,
+        path: String(item.path || "").trim(),
+        filename: checked.filename,
+        label: displayLabel,
+        displayLabel: displayLabel,
+      });
+      continue;
+    }
     let cid = String(item.cid || "").trim();
     const relPath = String(item.path || "").trim();
     let sha = String(item.sha256 || findPinnedSha256(cid, relPath, pageData) || "").trim().toLowerCase();
@@ -1698,14 +1755,49 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
 // Security (Finding 13): Every download requires an explicit confirmation step displaying
 // the real validated filename, CID, and pinned SHA-256 before writing to disk.
 export function prepareDownloadConfirmation(item, downloadsDir, resolvedCid, resolvedSha) {
-  const cid = String(resolvedCid || (item && item.cid) || "").trim();
-  const sha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
+  const chunkHandle = String((item && (item.chunk_handle || item.chunkHandle)) || "").trim().toLowerCase();
   const relPath = String((item && item.path) || "").trim();
   const untrimmedName = String((item && (item.filename || item.label)) || "");
   if (BIDI_OR_CTRL_RE.test(untrimmedName)) {
     return { ok: false, error: "Download filename contains control or BiDi override characters" };
   }
   const rawName = untrimmedName.trim();
+  if (chunkHandle) {
+    const chunkRoot = String((item && item.root) || "").trim().toLowerCase();
+    const chunkSha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
+    const chunkProgram = String((item && (item.chunk_program || item.chunkProgram)) || "").trim();
+    if (!SHA256_RE.test(chunkHandle)) {
+      return { ok: false, error: "Cannot download: missing or invalid lez-chunk handle." };
+    }
+    if (!SHA256_RE.test(chunkRoot)) {
+      return { ok: false, error: "Unverified file skipped: lez-chunk download has no pinned 64-hex Merkle root." };
+    }
+    if (!SHA256_RE.test(chunkSha)) {
+      return { ok: false, error: "Unverified file skipped: download has no pinned 64-hex SHA-256 hash." };
+    }
+    if (chunkProgram && !PROGRAM_ID_RE.test(chunkProgram)) {
+      return { ok: false, error: "Cannot download: invalid lez-chunk program id." };
+    }
+    const target = buildSaveTargetPath(downloadsDir, rawName);
+    if (!target.ok) {
+      return { ok: false, error: target.error };
+    }
+    return {
+      ok: true,
+      requiresConfirmation: true,
+      isLezChunk: true,
+      chunkHandle: chunkHandle,
+      chunkProgram: chunkProgram,
+      root: chunkRoot,
+      cid: "",
+      sha256: chunkSha,
+      filename: target.filename,
+      path: target.path,
+      relPath: relPath,
+    };
+  }
+  const cid = String(resolvedCid || (item && item.cid) || "").trim();
+  const sha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
   if (!CID_RE.test(cid)) {
     return { ok: false, error: "Cannot download: missing or invalid CID." };
   }
@@ -3390,6 +3482,7 @@ export function createTab(id, opts) {
     internalPage: String(o.internalPage || ""),
     pageData: o.pageData || null,
     siteInfo: o.siteInfo || null,
+    lezChunkInfo: o.lezChunkInfo || null,
     notFoundState: o.notFoundState || null,
     storageError: o.storageError || null,
     noSiteState: o.noSiteState || null,
@@ -3430,6 +3523,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     staticDoc: null,
     pageData: null,
     siteInfo: null,
+    lezChunkInfo: null,
     notFoundState: null,
     storageError: null,
     noSiteState: null,
@@ -3452,7 +3546,17 @@ export function stopTabLoadingState(tab) {
   });
 }
 
-export function errorTabState(tab, cid, path, message) {
+export function errorTabState(tab, cid, path, message, extra) {
+  const ex = extra && typeof extra === "object" ? extra : null;
+  const errObj = {
+    cid: cid || "",
+    path: path || "/",
+    message: message || "Storage fetch failed",
+  };
+  if (ex && ex.isLezChunk) {
+    errObj.isLezChunk = true;
+    errObj.chunkHandle = String(ex.chunkHandle || "");
+  }
   return Object.assign({}, tab, {
     loading: false,
     loadProgress: 0,
@@ -3462,13 +3566,10 @@ export function errorTabState(tab, cid, path, message) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     pageData: null,
+    lezChunkInfo: null,
     notFoundState: null,
     noSiteState: null,
-    storageError: {
-      cid: cid || "",
-      path: path || "/",
-      message: message || "Storage fetch failed",
-    },
+    storageError: errObj,
   });
 }
 
@@ -3481,6 +3582,7 @@ export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
     staleVersion: null,
     skippedUnverifiedCount: 0,
     staticDoc: null,
+    lezChunkInfo: null,
     storageError: null,
     noSiteState: null,
     notFoundState: {
@@ -3537,6 +3639,7 @@ export function noSiteTabState(tab, nameOrInfo) {
     staticDoc: null,
     pageData: null,
     siteInfo: null,
+    lezChunkInfo: null,
     rawHtml: "",
     notFoundState: null,
     storageError: null,
@@ -3698,6 +3801,9 @@ export function formatBadgeState(tab, badgeExpanded) {
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
   }
+  if (tab.mode === "lez-chunk") {
+    return { visible: true, verified: true, lezChunk: true, label: "✓ on LEZ (lez-chunk)" };
+  }
   // 0.4.11: a page whose files were fetched directly (not through Mix) says so in the badge.
   const direct = tab.fetchRoute === "direct" && !(tab.onChainVerified && tab.mode === "onchain-page");
   if (direct) {
@@ -3710,6 +3816,34 @@ export function formatBadgeState(tab, badgeExpanded) {
     return { visible: true, verified: true, label: "✓ ON CHAIN" };
   }
   return { visible: true, verified: true, label: "✓ VERIFIED" };
+}
+
+export function formatLezChunkPageInfo(info) {
+  if (!info || typeof info !== "object") return "";
+  const lines = [];
+  const handle = String(info.handle || "").trim();
+  const root = String(info.root || "").trim();
+  const sha = String(info.file_sha256 || info.sha256 || "").trim();
+  const sizeNum = Number(info.size || 0);
+  const piecesNum = Number(info.pieces || 0);
+  const mime = sanitizeDisplayText(info.mime || "", 128) || "application/octet-stream";
+  const filename = sanitizeDisplayText(info.filename || "", 200);
+  const programId = String(info.program_id || info.programId || "").trim();
+  if (handle) lines.push("Handle: " + handle);
+  if (root) lines.push("Root: " + root);
+  if (sha) lines.push("SHA-256: " + sha);
+  if (isFinite(sizeNum) && sizeNum > 0) {
+    let human = sizeNum + " B";
+    if (sizeNum >= 1024 * 1024) human = (sizeNum / (1024 * 1024)).toFixed(2) + " MiB (" + sizeNum + " bytes)";
+    else if (sizeNum >= 1024) human = (sizeNum / 1024).toFixed(1) + " KiB (" + sizeNum + " bytes)";
+    lines.push("Size: " + human);
+  }
+  if (isFinite(piecesNum) && piecesNum > 0) lines.push("Pieces: " + Math.floor(piecesNum));
+  lines.push("MIME: " + mime);
+  if (filename) lines.push("Filename: " + filename);
+  if (programId) lines.push("Program: " + programId);
+  if (info.from_cache === true) lines.push("Cache: Verified on disk by Merkle root");
+  return lines.join("\n");
 }
 
 export function closeTabState(tabs, activeIndex, closeIndex) {
@@ -5300,6 +5434,7 @@ export function assetRefKey(ref) {
   if (!ref || typeof ref !== "object") return "";
   if (ref.src_path) return String(ref.src_path);
   if (ref.src_cid) return "cid://" + String(ref.src_cid);
+  if (ref.src_chunk) return "lezchunk:" + String(ref.src_chunk).toLowerCase();
   return "";
 }
 
@@ -5359,6 +5494,13 @@ export function patchStaticTreeImages(node, imageMap) {
             data_uri: null,
             natural_width: cur.natural_width || mapped.natural_width || null,
             natural_height: cur.natural_height || mapped.natural_height || null,
+          });
+          f.changed = true;
+        } else if (mapped && typeof mapped === "object" && mapped.blocked === true) {
+          nextNode = Object.assign({}, cur, {
+            blocked: true,
+            file_url: null,
+            data_uri: null,
           });
           f.changed = true;
         } else if (typeof mapped === "string" && mapped.indexOf("file://") === 0) {
@@ -6742,6 +6884,13 @@ export function formatBadgeAccessibleInfo(badgeState, tab) {
     return {
       name: "Verifying page",
       description: "Checking the LNS record and SHA-256 commitment.",
+      isAlert: false,
+    };
+  }
+  if (b.verified && b.lezChunk) {
+    return {
+      name: "Verified, on LEZ (lez-chunk)",
+      description: "File verified on LEZ via lez-chunk Merkle root and SHA-256. Activate to open the Verified Site Inspector.",
       isAlert: false,
     };
   }
@@ -8724,8 +8873,6 @@ export const NAMES_CHECK_MAX_AGE_MS = 30 * 1000;
 /** Basecamp's intent payload rules: any single string is at most 65,536 UTF-16 units (LogosIntent.h). */
 export const INTENT_MAX_STRING_CHARS = 65536;
 
-const PROGRAM_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-
 function shortId(id) {
   const s = String(id || "");
   return s.length > 12 ? s.slice(0, 6) + "…" + s.slice(-4) : s;
@@ -8739,6 +8886,8 @@ export function networkFromCore(value) {
   if (!name || !rpc) return null;
   let registry = typeof value.registry === "string" ? value.registry.trim() : "";
   if (registry && !PROGRAM_ID_RE.test(registry)) registry = "";
+  let lezChunk = typeof value.lez_chunk === "string" ? value.lez_chunk.trim() : "";
+  if (lezChunk && !PROGRAM_ID_RE.test(lezChunk)) lezChunk = "";
   const label = typeof value.label === "string" && value.label.trim() ? value.label.trim() : name;
   const list = [];
   const raw = value.networks;
@@ -8753,6 +8902,7 @@ export function networkFromCore(value) {
     label,
     rpc,
     registry,
+    lez_chunk: lezChunk,
     zone_id: typeof value.zone_id === "string" ? value.zone_id : "",
     lez_version: typeof value.lez_version === "string" ? value.lez_version : "",
     source: String(value.source || ""),

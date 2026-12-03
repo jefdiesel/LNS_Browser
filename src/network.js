@@ -71,6 +71,12 @@ export function parseProfile(text, source) {
       `programs.registry in the network profile ${source} isn't a program id (base58, 32 to 44 characters)`,
     );
   }
+  const lezChunk = textOf(json.programs?.lez_chunk);
+  if (lezChunk && !isProgramId(lezChunk)) {
+    throw new Error(
+      `programs.lez_chunk in the network profile ${source} isn't a program id (base58, 32 to 44 characters)`,
+    );
+  }
   return {
     name,
     label: textOf(json.label) || name,
@@ -79,6 +85,7 @@ export function parseProfile(text, source) {
     channelId,
     zoneId,
     registry,
+    lezChunk,
     source,
   };
 }

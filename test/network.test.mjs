@@ -23,6 +23,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_ZONE = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
 const OFFICIAL_CHANNEL = "0404040404040404040404040404040404040404040404040404040404040404";
 const OFFICIAL_REGISTRY = "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U";
+const OFFICIAL_LEZ_CHUNK = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
 const OUR_REGISTRY = "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA";
 
 function failingFetch() {
@@ -45,10 +46,12 @@ test("built-in profiles: official LEZ testnet is the default with its zone, chan
   assert.equal(official.channelId, OFFICIAL_CHANNEL);
   assert.equal(official.zoneId, OFFICIAL_ZONE);
   assert.equal(official.registry, OFFICIAL_REGISTRY);
+  assert.equal(official.lezChunk, OFFICIAL_LEZ_CHUNK);
   assert.equal(profileProblem(official), "");
   const ours = selectNetwork("nameswallet-test", { userDir: null });
   assert.equal(ours.rpc, "https://lez.nameswallet.app/");
   assert.equal(ours.registry, OUR_REGISTRY);
+  assert.equal(ours.lezChunk, "");
   assert.equal(ours.zoneId, "");
   assert.equal(profileProblem(ours), "");
   const empty = parseProfile('{"name":"empty","label":"Empty net","rpc":"https://empty.example/"}', "t");
@@ -60,6 +63,7 @@ test("DEFAULT_CONFIG comes from the default profile", () => {
   assert.equal(DEFAULT_CONFIG.network, "lez-testnet");
   assert.equal(DEFAULT_CONFIG.sequencer, "https://testnet.lez.logos.co/");
   assert.equal(DEFAULT_CONFIG.registry, OFFICIAL_REGISTRY);
+  assert.equal(DEFAULT_CONFIG.lezChunk, OFFICIAL_LEZ_CHUNK);
   assert.equal(DEFAULT_CONFIG.zoneId, OFFICIAL_ZONE);
 });
 
@@ -80,6 +84,7 @@ test("parseProfile refuses bad values with plain messages", () => {
     ['{"name":"x","rpc":"http://localhost.evil.com/"}', /must start with https/],
     ['{"name":"x","rpc":"https://a/","zone_id":"abc"}', /zone_id/],
     ['{"name":"x","rpc":"https://a/","programs":{"registry":"0OIl0OIl0OIl0OIl0OIl0OIl0OIl0OIl"}}', /isn't a program id/],
+    ['{"name":"x","rpc":"https://a/","programs":{"lez_chunk":"0OIl0OIl0OIl0OIl0OIl0OIl0OIl0OIl"}}', /isn't a program id/],
     ["{", /isn't JSON/],
   ]) {
     assert.throws(() => parseProfile(text, "t"), why, text);

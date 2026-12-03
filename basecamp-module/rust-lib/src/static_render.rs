@@ -152,6 +152,7 @@ impl Default for RenderOptions {
 pub struct SiteAssetRef {
     pub src_path: Option<String>,
     pub src_cid: Option<String>,
+    pub src_chunk: Option<String>,
 }
 
 /// Same-site media source candidate from `<video src>` / `<audio src>` / `<source src>`.
@@ -579,6 +580,7 @@ pub struct RenderNode {
     pub rich_html: Option<String>,
     pub src_path: Option<String>,
     pub src_cid: Option<String>,
+    pub src_chunk: Option<String>,
     pub file_url: Option<String>,
     pub data_uri: Option<String>,
     pub alt: Option<String>,
@@ -648,6 +650,7 @@ impl RenderNode {
             rich_html: None,
             src_path: None,
             src_cid: None,
+            src_chunk: None,
             file_url: None,
             data_uri: None,
             alt: None,
@@ -729,6 +732,9 @@ impl RenderNode {
             "open": self.open,
             "summary": summary,
         });
+        if let Some(ref c) = self.src_chunk {
+            v["src_chunk"] = Value::String(c.clone());
+        }
         if let Some(c) = caption {
             v["caption"] = c;
         }
@@ -873,7 +879,13 @@ impl StaticDocument {
         let images: Vec<Value> = self
             .images
             .iter()
-            .map(|im| json!({ "src_path": im.src_path, "src_cid": im.src_cid }))
+            .map(|im| {
+                if let Some(ref sc) = im.src_chunk {
+                    json!({ "src_path": im.src_path, "src_cid": im.src_cid, "src_chunk": sc })
+                } else {
+                    json!({ "src_path": im.src_path, "src_cid": im.src_cid })
+                }
+            })
             .collect();
         let downloads: Vec<Value> = self
             .downloads
@@ -1424,6 +1436,7 @@ fn resolve_site_asset_ref(raw: &str, site_base: &str, current_path: &str) -> Opt
             return Some(SiteAssetRef {
                 src_path: None,
                 src_cid: Some(cid.to_owned()),
+                src_chunk: None,
             });
         }
         return None;
@@ -1446,6 +1459,7 @@ fn resolve_site_asset_ref(raw: &str, site_base: &str, current_path: &str) -> Opt
     Some(SiteAssetRef {
         src_path: Some(resolved),
         src_cid: None,
+        src_chunk: None,
     })
 }
 
@@ -4834,6 +4848,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     let mut data_uri = None;
     let mut src_cid = None;
     let mut src_path = None;
+    let mut src_chunk = None;
 
     let low = raw_src.to_ascii_lowercase();
     if low.starts_with("data:image/") {
@@ -4859,6 +4874,21 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
             return placeholder(node, style);
         }
         data_uri = Some(raw_src.to_owned());
+    } else if let Some(rest) = low.strip_prefix("lezchunk:") {
+        let handle = rest.trim();
+        if !crate::links::is_valid_sha256(handle) {
+            return placeholder(node, style);
+        }
+        let clean = handle.to_owned();
+        let key = format!("lezchunk:{clean}");
+        if ctx.seen_images.insert(key) {
+            ctx.images.push(SiteAssetRef {
+                src_path: None,
+                src_cid: None,
+                src_chunk: Some(clean.clone()),
+            });
+        }
+        src_chunk = Some(clean);
     } else if let Some(asset_ref) = resolve_site_asset_ref(raw_src, ctx.site_base, ctx.current_path) {
         let key = asset_ref
             .src_path
@@ -4882,6 +4912,7 @@ fn resolve_img_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut Bui
     rn.data_uri = data_uri;
     rn.src_cid = src_cid;
     rn.src_path = src_path;
+    rn.src_chunk = src_chunk;
     rn.alt = node.alt.clone();
     rn.natural_width = node.width_attr;
     rn.natural_height = node.height_attr;
@@ -5042,6 +5073,7 @@ fn resolve_media_node(node_idx: usize, ctx: &mut BuildCtx) -> Option<RenderNode>
                     ctx.images.push(SiteAssetRef {
                         src_path: Some(p.clone()),
                         src_cid: None,
+                        src_chunk: None,
                     });
                 }
                 poster_path = Some(p);
@@ -7080,5 +7112,33 @@ mod tests {
         assert!(!j_str.contains("insecure.example"));
         assert!(!j_str.contains("z4W2jMediaCid"));
         assert!(!j_str.contains("data:audio"));
+    }
+
+    #[test]
+    fn lezchunk_img_refs_parse_valid_handles_and_block_invalid_ones() {
+        let handle = "5ea980077776c210f5678c42457751b8c3a1e9543d37c67d843736fbded38155";
+        let html = format!(
+            r##"<!doctype html><html><body>
+              <img src="lezchunk:{}" alt="Valid chunk img">
+              <img src="lezchunk:not-a-64-hex-handle" alt="Bad chunk img">
+              <link rel="stylesheet" href="lezchunk:{}">
+            </body></html>"##,
+            handle.to_uppercase(),
+            handle
+        );
+        let doc = render_static_html(&html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        // Only the valid <img> produces a SiteAssetRef; <link> never accepts lezchunk:
+        assert!(doc.stylesheets.is_empty());
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].src_chunk.as_deref(), Some(handle));
+        assert!(doc.images[0].src_path.is_none() && doc.images[0].src_cid.is_none());
+
+        let imgs: Vec<&RenderNode> = doc.root.children.iter().filter(|n| n.kind == "image").collect();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0].src_chunk.as_deref(), Some(handle));
+        assert!(!imgs[0].blocked);
+        assert!(imgs[1].src_chunk.is_none());
+        assert!(imgs[1].blocked);
+        assert_eq!(imgs[1].alt.as_deref(), Some("Bad chunk img"));
     }
 }

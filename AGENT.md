@@ -279,3 +279,20 @@ By design, Basecamp's default LNS Browser renders pages **natively in Qt Quick**
 - **Video and audio (`<video>`, `<audio>`, `<source>`, `<track kind="captions">`):** Same-site files only. Basecamp shows a card with the poster, title and size; Play downloads the whole file, checks its SHA-256 and opens it in the computer's default player (nothing autoplays). Keep files under 50 MB (the default limit), give the element an `aria-label` or `title`, and add a WebVTT captions track and a transcript on the page.
 - **Unsupported CSS selectors/properties** (e.g. `position: fixed/absolute`, CSS animations/transforms, `::before`/`::after`, `:nth-child()`): Ignored gracefully without breaking surrounding layout.
 
+---
+
+## 9. Files on LEZ (`lez-chunk`)
+
+When a file is stored permanently on LEZ v0.4.1 with `lez-chunk`, bind its 64-hex manifest transaction hash to an LNS name:
+
+```bash
+names set-text <name> chunk <handle>
+# Optional override if using a non-default lez-chunk deployment:
+names set-text <name> chunk.program <program_id>
+```
+
+- **No Logos Storage required:** LNS Browser fetches the manifest and piece transactions directly from the active network profile's LEZ RPC (default `lez-chunk` program on `lez-testnet`: `G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE`), verifies every public transaction, Merkle leaf, Merkle root, and whole-file SHA-256, and caches verified bytes by Merkle root.
+- **Inline images in `lez-chunk` HTML:** HTML files hosted via `lez-chunk` may reference other `lez-chunk` images with `<img src="lezchunk:<64-hex-handle>" alt="...">` (strictly `<img>` only; external URLs and scripts remain stripped).
+- **Supported MIME types:** `text/html` / `application/xhtml+xml` (LNS Static Profile v1), `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/svg+xml` (≤ 64 KiB, sanitized to Canvas ops), `text/plain`, and a verified download card (**Save to Downloads**) for any other MIME type.
+- **Browser limits:** `<= 8 MiB` per file, `<= 128` pieces per page view (HTML + referenced `lezchunk:` images combined), `<= 4` concurrent RPC calls. Any failed check shows **"This file failed its check on LEZ"** and renders nothing.
+

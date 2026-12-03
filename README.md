@@ -80,7 +80,22 @@ copies in `basecamp-module/rust-lib/networks/`; a test checks they match):
   user `modules/` folder before running 0.4.0.
 - Packages are unsigned: Basecamp 0.4.0 warns when installing them.
 
-## Basecamp App (`basecamp/` v0.5.1 + `basecamp-module/` v0.4.1)
+## Files on LEZ (`lez-chunk`)
+
+A name can also point directly to a file stored permanently in LEZ transactions via `lez-chunk` — no Logos Storage node is required:
+
+```bash
+names set-text <name> chunk <handle>
+# Optional: override the network profile's default lez-chunk program id
+names set-text <name> chunk.program <program_id>
+```
+
+- `<handle>` is the 64-hex transaction hash of the file's `lez-chunk` manifest (default testnet program `G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE` in `networks/lez-testnet.json`).
+- `lns_browser_core` fetches the manifest and piece transactions via LEZ JSON-RPC (`getTransaction`), checks that every transaction is a public call to the expected `lez-chunk` program, verifies every Merkle leaf and the Merkle root plus the whole-file SHA-256, and caches verified bytes on disk by Merkle root.
+- Supported types: HTML (rendered through the same zero-JS LNS Static Profile v1 sanitizer, with `<img src="lezchunk:<handle>">` images), PNG/JPEG/GIF/WebP, SVG, `text/plain`, and a verified **Save to Downloads** card for any other MIME type.
+- Browser limits: `total_size <= 8 MiB`, at most `128` pieces per page view, and at most `4` concurrent RPC calls. On any check failure, the browser displays **"This file failed its check on LEZ"** and renders zero file bytes.
+
+## Basecamp App (`basecamp/` v0.5.2 + `basecamp-module/` v0.4.2)
 
 - `lns_browser` (`ui_qml`) + `lns_browser_core` (Rust core module) built with `logos-module-builder`.
 - Resolves `lns://` URLs via `names.resolve` (with automatic retry on `busy: true`) and on-chain `SetPage` HTML (`names.page`, ≤ 78 KB) on LEZ 0.4, gated by the network profile above.

@@ -44,6 +44,7 @@ const official = {
   label: "Official LEZ testnet (testnet.lez.logos.co)",
   rpc: "https://testnet.lez.logos.co/",
   registry: "",
+  lez_chunk: "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE",
   zone_id: "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
   ready: false,
   problem: "Official LEZ testnet (testnet.lez.logos.co) has no Names registry set yet, so lns:// names can't be looked up on it. Pick another network in Settings, or put the registry's program id in this network's profile.",
@@ -53,13 +54,17 @@ test("networkFromCore keeps a usable profile and drops junk", () => {
   const n = networkFromCore(ours);
   assert.equal(n.name, "nameswallet-test");
   assert.equal(n.registry, OUR_REGISTRY);
+  assert.equal(n.lez_chunk, "");
   assert.equal(n.ready, true);
   assert.equal(n.networks.length, 2);
+  const off = networkFromCore(official);
+  assert.equal(off.lez_chunk, "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE");
   assert.equal(networkFromCore(null), null);
   assert.equal(networkFromCore("x"), null);
   assert.equal(networkFromCore({ name: "x" }), null, "no rpc");
-  const junk = networkFromCore({ ...ours, registry: "not a program id!" });
+  const junk = networkFromCore({ ...ours, registry: "not a program id!", lez_chunk: "bad!" });
   assert.equal(junk.registry, "");
+  assert.equal(junk.lez_chunk, "");
   assert.equal(junk.ready, false);
   assert.match(junk.problem, /has no Names registry set yet/);
 });

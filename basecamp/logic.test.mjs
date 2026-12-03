@@ -4667,3 +4667,126 @@ test("0.4.13 prewarm: only while fetching directly, pages + stylesheets + media 
   assert.deepEqual(sel.files.map(e => e.cid), ["z1", "z2", "z3"], "pages, stylesheets, media manifests");
   assert.deepEqual(sel.dirs.map(e => e.cid), ["z4"]);
 });
+
+test("0.5.2 lez-chunk: record parsing, badge, page info, image patching, downloads, and Main.qml wiring", async () => {
+  const L = await import("./qml/logic.mjs");
+  const handle = "5ea980077776c210f5678c42457751b8c3a1e9543d37c67d843736fbded38155";
+  const rootHex = "9f0a7ea74c76e07fb3fb55f549aa82c23d0b1b31fff7d608f64f105979ce6ea3";
+  const prog = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+
+  // 1. extractSiteInfo reads `chunk` and optional `chunk.program`
+  const infoOk = L.extractSiteInfo({ texts: { chunk: handle.toUpperCase(), "chunk.program": prog } }, "demo");
+  assert.equal(infoOk.hasSite, false);
+  assert.equal(infoOk.hasChunk, true);
+  assert.equal(infoOk.chunkHandle, handle);
+  assert.equal(infoOk.chunkProgram, prog);
+  assert.equal(infoOk.chunkError, "");
+
+  const infoBadHandle = L.extractSiteInfo({ texts: { chunk: "not-hex" } }, "demo");
+  assert.equal(infoBadHandle.hasChunk, false);
+  assert.ok(infoBadHandle.chunkError.length > 0);
+
+  const infoBadProg = L.extractSiteInfo({ texts: { chunk: handle, "chunk.program": "bad!prog" } }, "demo");
+  assert.equal(infoBadProg.hasChunk, false);
+  assert.ok(infoBadProg.chunkError.length > 0);
+
+  // 2. Badge, accessible info, load stage, and Page info drawer text
+  const tab = L.createTab(1, {
+    url: "lns://demo",
+    siteBase: "lns://demo",
+    host: "demo",
+    kind: "lns",
+    mode: "lez-chunk",
+    verified: true,
+    staticDoc: { root: { kind: "box", children: [] } },
+  });
+  const badge = L.formatBadgeState(tab, false);
+  assert.equal(badge.visible, true);
+  assert.equal(badge.verified, true);
+  assert.equal(badge.lezChunk, true);
+  assert.equal(badge.label, "✓ on LEZ (lez-chunk)");
+  const a11y = L.formatBadgeAccessibleInfo(badge, tab);
+  assert.equal(a11y.name, "Verified, on LEZ (lez-chunk)");
+  assert.equal(a11y.isAlert, false);
+
+  assert.equal(
+    L.formatLoadStage({ step: "lez_chunk", file: "demo", startedAt: 1000 }, 3000),
+    "Fetching & verifying demo on LEZ (lez-chunk)… (2 s)"
+  );
+
+  const pageInfo = L.formatLezChunkPageInfo({
+    handle,
+    root: rootHex,
+    file_sha256: rootHex,
+    size: 65536,
+    pieces: 1,
+    mime: "application/octet-stream",
+    filename: "sample.bin",
+    program_id: prog,
+    from_cache: true,
+  });
+  assert.ok(pageInfo.includes("Handle: " + handle));
+  assert.ok(pageInfo.includes("Root: " + rootHex));
+  assert.ok(pageInfo.includes("Size: 64.0 KiB (65536 bytes)"));
+  assert.ok(pageInfo.includes("Pieces: 1"));
+  assert.ok(pageInfo.includes("MIME: application/octet-stream"));
+
+  // 3. assetRefKey & patchStaticTreeImages support `src_chunk` and blocked fallback
+  assert.equal(L.assetRefKey({ src_chunk: handle.toUpperCase() }), "lezchunk:" + handle);
+  const tree = {
+    kind: "box",
+    children: [
+      { kind: "image", src_chunk: handle, file_url: null, alt: "Good" },
+      { kind: "image", src_chunk: "a".repeat(64), file_url: null, alt: "Bad" },
+    ],
+  };
+  const imgMap = L.createSafeMap();
+  L.safeMapSet(imgMap, "lezchunk:" + handle, { file_url: "file:///cache/img.png", natural_width: 32, natural_height: 32 });
+  L.safeMapSet(imgMap, "lezchunk:" + "a".repeat(64), { blocked: true });
+  const patched = L.patchStaticTreeImages(tree, imgMap);
+  assert.equal(patched.children[0].file_url, "file:///cache/img.png");
+  assert.equal(patched.children[1].blocked, true);
+
+  // 4. Verified lez-chunk binary downloads & confirmation
+  const dlItem = {
+    href: "lns://demo/sample.bin",
+    chunk_handle: handle,
+    chunk_program: prog,
+    root: rootHex,
+    sha256: rootHex,
+    filename: "sample.bin",
+    label: "sample.bin",
+  };
+  const bar = L.filterVerifiedBarDownloads([dlItem], null, null, null, null);
+  assert.equal(bar.length, 1);
+  assert.equal(bar[0].chunk_handle, handle);
+  const prep = L.prepareDownloadConfirmation(bar[0], "/home/u/Downloads");
+  assert.equal(prep.ok, true);
+  assert.equal(prep.isLezChunk, true);
+  assert.equal(prep.chunkHandle, handle);
+  assert.equal(prep.root, rootHex);
+  assert.equal(prep.path, "/home/u/Downloads/sample.bin");
+
+  // 5. Error state carries isLezChunk and non-retryable check
+  const errTab = L.errorTabState(tab, "", "/", "This file failed its check on LEZ: root mismatch", {
+    isLezChunk: true,
+    chunkHandle: handle,
+  });
+  assert.equal(errTab.verified, false);
+  assert.equal(errTab.staticDoc, null);
+  assert.equal(errTab.storageError.isLezChunk, true);
+  assert.equal(errTab.storageError.chunkHandle, handle);
+  assert.equal(L.isNonRetryableStorageError("This file failed its check on LEZ: tampered"), true);
+
+  // 6. Main.qml wiring checks (no BigInt, calls core fetch_lez_chunk_page & download_lez_chunk_file)
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const logicSrc = fs.readFileSync(path.join(__dirname, "qml/logic.mjs"), "utf8");
+  const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  assert.doesNotMatch(stripComments(mainQml), /\bBigInt\b/, "Main.qml must not use BigInt");
+  assert.doesNotMatch(stripComments(logicSrc), /\bBigInt\b/, "logic.mjs must not use BigInt");
+  assert.ok(mainQml.includes('"fetch_lez_chunk_page"'));
+  assert.ok(mainQml.includes('"download_lez_chunk_file"'));
+  assert.ok(mainQml.includes("This file failed its check on LEZ"));
+  assert.ok(mainQml.includes("on LEZ (lez-chunk)"));
+  assert.ok(mainQml.includes("Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo)"));
+});

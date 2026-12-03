@@ -37,6 +37,8 @@ pub struct Profile {
     pub zone_id: String,
     /// Empty when the network has no Names registry yet.
     pub registry: String,
+    /// Default `lez-chunk` program id for files stored on LEZ (empty when not deployed).
+    pub lez_chunk: String,
     /// "built in", or the file it was read from.
     pub source: String,
 }
@@ -104,6 +106,12 @@ impl Profile {
                 "programs.registry in the network profile {source} isn't a program id (base58, 32 to 44 characters)"
             ));
         }
+        let lez_chunk = text_of(&json["programs"]["lez_chunk"]);
+        if !lez_chunk.is_empty() && !is_program_id(&lez_chunk) {
+            return Err(format!(
+                "programs.lez_chunk in the network profile {source} isn't a program id (base58, 32 to 44 characters)"
+            ));
+        }
         let label = match text_of(&json["label"]) {
             l if l.is_empty() => name.clone(),
             l => l.chars().filter(|c| !c.is_control()).take(120).collect(),
@@ -117,6 +125,7 @@ impl Profile {
             channel_id,
             zone_id,
             registry,
+            lez_chunk,
             source: source.to_owned(),
         })
     }
@@ -148,6 +157,7 @@ impl Profile {
             "channel_id": self.channel_id,
             "zone_id": self.zone_id,
             "registry": self.registry,
+            "lez_chunk": self.lez_chunk,
             "source": self.source,
             "ready": self.ready(),
             "problem": self.problem(),
@@ -268,6 +278,7 @@ mod tests {
         let ours = all.iter().find(|p| p.name == "nameswallet-test").unwrap();
         assert_eq!(ours.rpc, "https://lez.nameswallet.app/");
         assert_eq!(ours.registry, "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA");
+        assert_eq!(ours.lez_chunk, "");
         assert!(ours.ready());
         assert_eq!(ours.problem(), "");
         let official = all.iter().find(|p| p.name == "lez-testnet").unwrap();
@@ -275,6 +286,7 @@ mod tests {
         assert_eq!(official.channel_id, "0404040404040404040404040404040404040404040404040404040404040404");
         assert_eq!(official.zone_id, "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
         assert_eq!(official.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
+        assert_eq!(official.lez_chunk, "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE");
         assert!(official.ready());
         assert_eq!(official.problem(), "");
     }
@@ -302,6 +314,7 @@ mod tests {
             (r#"{"name":"x","rpc":"https://a/","zone_id":"abc"}"#, "zone_id"),
             (r#"{"name":"x","rpc":"https://a/","channel_id":"zz"}"#, "channel_id"),
             (r#"{"name":"x","rpc":"https://a/","programs":{"registry":"0OIl-not-base58-0OIl-not-base58-00"}}"#, "isn't a program id"),
+            (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":"0OIl-not-base58-0OIl-not-base58-00"}}"#, "isn't a program id"),
             ("not json", "isn't JSON"),
         ] {
             let e = Profile::parse(bad, "t").unwrap_err();

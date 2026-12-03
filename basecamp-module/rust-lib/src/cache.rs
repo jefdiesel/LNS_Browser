@@ -1613,6 +1613,108 @@ impl VerifiedDiskCache {
         }
     }
 
+    /// Stores verified `lez-chunk` file bytes keyed strictly by their 64-hex Merkle `root`
+    /// (`lezchunk-<root>.bin`), re-verifying size, SHA-256, and Merkle root before writing.
+    pub fn put_verified_lez_chunk(
+        &mut self,
+        bytes: &[u8],
+        expected_root: &str,
+        expected_file_sha256: &str,
+        piece_size: u32,
+    ) -> Result<PathBuf, String> {
+        let root_dir = self.require_root()?.to_path_buf();
+        if bytes.is_empty() || (bytes.len() as u64) > crate::lez_chunk::MAX_BROWSER_FILE_BYTES {
+            return Err("lez-chunk payload is empty or exceeds the 8 MiB cache limit".to_owned());
+        }
+        let root_hex = expected_root.trim().to_ascii_lowercase();
+        let sha_hex = expected_file_sha256.trim().to_ascii_lowercase();
+        let root_arr = crate::lez_chunk::hex_decode_32(&root_hex)?;
+        let sha_arr = crate::lez_chunk::hex_decode_32(&sha_hex)?;
+        crate::lez_chunk::verify_cached_bytes(
+            bytes,
+            &root_arr,
+            &sha_arr,
+            bytes.len() as u64,
+            piece_size,
+        )?;
+        let fname = format!("lezchunk-{root_hex}.bin");
+        let target = resolve_cache_entry_path(&root_dir, &fname)?;
+        let mut already_valid = false;
+        if target.exists() {
+            match Self::read_regular_capped(&target) {
+                Ok(existing)
+                    if crate::lez_chunk::verify_cached_bytes(
+                        &existing,
+                        &root_arr,
+                        &sha_arr,
+                        bytes.len() as u64,
+                        piece_size,
+                    )
+                    .is_ok() =>
+                {
+                    already_valid = true;
+                }
+                _ => {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        if !already_valid {
+            self.atomic_write_inside_root(&root_dir, &target, bytes)?;
+        }
+        self.enforce_size_cap(&root_dir, &target, None);
+        Ok(target)
+    }
+
+    /// Reads a cached `lez-chunk` file by its 64-hex Merkle `root`, re-checking size, whole-file
+    /// SHA-256, and full Merkle root on disk. Any corruption deletes the file and returns `None`.
+    pub fn get_verified_lez_chunk(
+        &mut self,
+        expected_root: &str,
+        expected_file_sha256: &str,
+        expected_total_size: u64,
+        piece_size: u32,
+    ) -> Option<Vec<u8>> {
+        let root_dir = self.root.clone()?;
+        if expected_total_size == 0 || expected_total_size > crate::lez_chunk::MAX_BROWSER_FILE_BYTES
+        {
+            return None;
+        }
+        let root_hex = expected_root.trim().to_ascii_lowercase();
+        let sha_hex = expected_file_sha256.trim().to_ascii_lowercase();
+        let root_arr = crate::lez_chunk::hex_decode_32(&root_hex).ok()?;
+        let sha_arr = crate::lez_chunk::hex_decode_32(&sha_hex).ok()?;
+        let fname = format!("lezchunk-{root_hex}.bin");
+        let candidate = root_dir.join(&fname);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(_) => return None,
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let Ok(resolved) = resolve_cache_entry_path(&root_dir, &fname) else {
+            return None;
+        };
+        let Ok(bytes) = Self::read_regular_capped(&resolved) else {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        };
+        if crate::lez_chunk::verify_cached_bytes(
+            &bytes,
+            &root_arr,
+            &sha_arr,
+            expected_total_size,
+            piece_size,
+        )
+        .is_err()
+        {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Security (Round 3 Finding 7): deletes orphaned `dl-stage-*.part` / `tmp-*.part` staging files
     /// whose last write is older than `max_age` (QML gives up on a staged save after 70 s, so a
     /// `.part` untouched for many minutes has no owner). Regular files only; symlinks are ignored.
@@ -1666,7 +1768,10 @@ impl VerifiedDiskCache {
                 if name.ends_with(".part") {
                     continue;
                 }
-                let bare = name.strip_prefix("isolated-").unwrap_or(&name);
+                let bare = name
+                    .strip_prefix("isolated-")
+                    .or_else(|| name.strip_prefix("lezchunk-"))
+                    .unwrap_or(&name);
                 let stem = bare.split('.').next().unwrap_or("");
                 if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
                     continue;

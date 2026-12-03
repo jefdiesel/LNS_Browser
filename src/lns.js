@@ -37,6 +37,7 @@ const DEFAULT_NETWORK = selectNetwork("", { userDir: null });
 export const DEFAULT_CONFIG = Object.freeze({
   sequencer: DEFAULT_NETWORK.rpc,
   registry: DEFAULT_NETWORK.registry,
+  lezChunk: DEFAULT_NETWORK.lezChunk,
   // Never default to port 8080 (Logos Blockchain node's port); user picks their real Logos Storage URL.
   storageApi: process.env.LOGOS_STORAGE_API || "",
   network: DEFAULT_NETWORK.name,
@@ -669,6 +670,8 @@ export async function resolveName(
       cid: null,
       cidSha256: null,
       cidType: null,
+      chunk: null,
+      chunkProgram: null,
     };
   }
 
@@ -683,6 +686,10 @@ export async function resolveName(
       ? texts["cid.sha256"].toLowerCase()
       : null;
   const cidType = typeof texts["cid.type"] === "string" ? texts["cid.type"] : null;
+  const rawChunk = typeof texts.chunk === "string" ? texts.chunk.trim() : "";
+  const chunk = /^[0-9a-f]{64}$/i.test(rawChunk) ? rawChunk.toLowerCase() : null;
+  const rawChunkProg = typeof texts["chunk.program"] === "string" ? texts["chunk.program"].trim() : "";
+  const chunkProgram = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(rawChunkProg) ? rawChunkProg : null;
 
   return {
     ...held,
@@ -692,6 +699,8 @@ export async function resolveName(
     cid,
     cidSha256,
     cidType,
+    chunk,
+    chunkProgram,
   };
 }
 

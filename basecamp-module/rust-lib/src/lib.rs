@@ -7,6 +7,7 @@
 
 #![recursion_limit = "256"]
 mod cache;
+mod lez_chunk;
 mod links;
 mod media;
 mod network;
@@ -30,6 +31,7 @@ use crate::cache::{
     VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES, MAX_CONCURRENT_PREFETCH,
     MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES,
 };
+use crate::lez_chunk::{lez_check_err, LezChunkClient, MAX_BROWSER_PIECES_PER_VIEW};
 use crate::links::{
     clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text,
     is_valid_lns_name, is_valid_sha256, parse_links_list, resolve_links_tree, CachedLinksList,
@@ -279,6 +281,31 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// skipped}`. `ready` is false when the profile names no Names registry; `problem` then says
     /// so in plain words. Pick another profile with `config_set({"network": "<name>"})`.
     fn network_get(&mut self) -> String;
+
+    /// Fetches a file stored permanently on LEZ via `lez-chunk` using its 64-hex manifest handle,
+    /// verifies every piece and manifest against LEZ, enforces browser limits (<= 8 MiB, <= 128
+    /// pieces per page view, <= 4 concurrent RPC calls), caches verified bytes by Merkle root,
+    /// and returns a native LNS Static Profile v1 render tree (or verified download card).
+    fn fetch_lez_chunk_page(
+        &mut self,
+        handle: String,
+        program_id: String,
+        site_base: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String;
+
+    /// Saves a verified `lez-chunk` file into `$HOME/Downloads` after user confirmation.
+    /// Verifies both Merkle `expected_root` and whole-file `expected_sha256` before moving to
+    /// Downloads, reusing the root-keyed verified cache when available.
+    fn download_lez_chunk_file(
+        &mut self,
+        handle: String,
+        program_id: String,
+        expected_root: String,
+        expected_sha256: String,
+        filename: String,
+    ) -> String;
 
     /// Called once the module is wired to the Basecamp host.
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
@@ -3363,6 +3390,71 @@ impl LnsBrowserCoreModule for LnsBrowser {
         ok(self.network_json())
     }
 
+    fn fetch_lez_chunk_page(
+        &mut self,
+        handle: String,
+        program_id: String,
+        site_base: String,
+        viewport_width: String,
+        color_scheme: String,
+    ) -> String {
+        let vp_w = viewport_width
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(960.0)
+            .clamp(320.0, 3840.0);
+        let scheme = ColorScheme::from_str_lossy(&color_scheme);
+        let media = MediaPrefs::from_scheme_param(&color_scheme);
+        let (rpc_url, eff_program) = match self.active_lez_chunk_target(&program_id) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        match self.fetch_lez_chunk_page_on_rpc(
+            &rpc_url,
+            &handle,
+            &eff_program,
+            &site_base,
+            vp_w,
+            scheme,
+            media,
+        ) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn download_lez_chunk_file(
+        &mut self,
+        handle: String,
+        program_id: String,
+        expected_root: String,
+        expected_sha256: String,
+        filename: String,
+    ) -> String {
+        let downloads_dir = match default_downloads_dir() {
+            Ok(d) => d,
+            Err(e) => return err(e),
+        };
+        let (rpc_url, eff_program) = match self.active_lez_chunk_target(&program_id) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        match self.download_lez_chunk_file_in_dir(
+            &rpc_url,
+            &handle,
+            &eff_program,
+            &expected_root,
+            &expected_sha256,
+            &filename,
+            &downloads_dir,
+        ) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
     fn config_set(&mut self, settings_json: String) -> String {
         let Ok(parsed) = serde_json::from_str::<Value>(&settings_json) else {
             return err("settings_json must be valid JSON");
@@ -4359,6 +4451,484 @@ impl LnsBrowser {
         out["opened"] = json!(true);
         Ok(out)
     }
+
+    fn active_lez_chunk_target(&self, program_override: &str) -> Result<(String, String), String> {
+        let (active, _, _) = network::select(&self.network, self.network_dir().as_deref());
+        let rpc = active.rpc.trim().to_owned();
+        if rpc.is_empty() {
+            return Err(lez_check_err(
+                "no LEZ RPC URL is configured in the active network profile",
+            ));
+        }
+        let override_trimmed = program_override.trim();
+        let eff_program = if !override_trimmed.is_empty() {
+            if !network::is_program_id(override_trimmed) {
+                return Err(lez_check_err(format!(
+                    "invalid chunk.program id `{override_trimmed}`"
+                )));
+            }
+            override_trimmed.to_owned()
+        } else if !active.lez_chunk.is_empty() {
+            active.lez_chunk.clone()
+        } else {
+            return Err(lez_check_err(
+                "no lez-chunk program id is configured on this network profile or LNS record",
+            ));
+        };
+        Ok((rpc, eff_program))
+    }
+
+    fn fetch_lez_chunk_page_on_rpc(
+        &mut self,
+        rpc_url: &str,
+        handle: &str,
+        program_id: &str,
+        site_base: &str,
+        viewport_width: f64,
+        scheme: ColorScheme,
+        media: MediaPrefs,
+    ) -> Result<Value, String> {
+        const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_SVG_ASSET_BYTES: usize = 64 * 1024;
+
+        let client = LezChunkClient::new(rpc_url)?;
+        let root_file = client.fetch_and_verify(
+            handle,
+            program_id,
+            MAX_BROWSER_PIECES_PER_VIEW,
+            &mut self.disk_cache,
+        )?;
+        let mut pieces_remaining =
+            MAX_BROWSER_PIECES_PER_VIEW.saturating_sub(root_file.manifest.total as usize);
+        let mut total_pieces_verified = root_file.manifest.total as usize;
+
+        let bare_mime = bare_mime_type(&root_file.manifest.mime);
+        let opts = RenderOptions {
+            site_base: site_base.to_owned(),
+            current_path: "/".to_owned(),
+            viewport_width,
+            color_scheme: scheme,
+            media,
+        };
+        let mut image_data_map = serde_json::Map::new();
+        let mut downloads_json: Vec<Value> = Vec::new();
+        let mut can_save = false;
+        let kind: &'static str;
+        let raw_html: String;
+        let mut doc: StaticDocument;
+
+        match bare_mime.as_str() {
+            "text/html" | "application/xhtml+xml" => {
+                raw_html = String::from_utf8(root_file.bytes.clone())
+                    .map_err(|_| lez_check_err("HTML file is not valid UTF-8"))?;
+                doc = render_static_html(&raw_html, &HashMap::new(), &opts);
+                let mut budget = self.materialize_inline_assets(&mut doc);
+
+                let mut seen_handles: HashSet<String> = HashSet::new();
+                let mut img_handles: Vec<String> = Vec::new();
+                for iref in &doc.images {
+                    if let Some(ref ch) = iref.src_chunk {
+                        if seen_handles.insert(ch.clone()) {
+                            img_handles.push(ch.clone());
+                        }
+                    }
+                }
+
+                let mut img_file_urls: HashMap<String, (String, u32, u32)> = HashMap::new();
+                let mut img_svg_blocks: HashMap<String, RenderBlock> = HashMap::new();
+
+                for img_handle in img_handles {
+                    let key = format!("lezchunk:{img_handle}");
+                    if pieces_remaining == 0 {
+                        doc.skipped_unverified += 1;
+                        doc.truncated = true;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                        continue;
+                    }
+                    let Ok(img_file) = client.fetch_and_verify(
+                        &img_handle,
+                        program_id,
+                        pieces_remaining,
+                        &mut self.disk_cache,
+                    ) else {
+                        doc.skipped_unverified += 1;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                        continue;
+                    };
+                    pieces_remaining =
+                        pieces_remaining.saturating_sub(img_file.manifest.total as usize);
+                    total_pieces_verified =
+                        total_pieces_verified.saturating_add(img_file.manifest.total as usize);
+
+                    if img_file.bytes.len() > MAX_INLINE_IMAGE_BYTES {
+                        doc.skipped_unverified += 1;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                        continue;
+                    }
+                    let img_mime = bare_mime_type(&img_file.manifest.mime);
+                    if img_mime == "image/svg+xml" {
+                        if img_file.bytes.len() <= MAX_SVG_ASSET_BYTES && is_svg_bytes(&img_file.bytes) {
+                            if let Ok(svg_str) = String::from_utf8(img_file.bytes) {
+                                if let Some(block) =
+                                    sanitize_standalone_svg(&svg_str, &doc.page_color)
+                                {
+                                    if let Some(trimmed) = trim_svg_block_to_budget(
+                                        block,
+                                        &mut budget,
+                                        &mut doc.truncated,
+                                    ) {
+                                        image_data_map
+                                            .insert(key.clone(), svg_block_to_patch_json(&trimmed));
+                                        img_svg_blocks.insert(key, trimmed);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        doc.skipped_unverified += 1;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                    } else if matches!(
+                        img_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                    ) {
+                        let sniffed = sniff_raster_image_mime(&img_file.bytes);
+                        if sniffed == Some(img_mime.as_str()) {
+                            if let Ok((w, h)) = validate_image_dimensions(&img_file.bytes) {
+                                let px = (w as u64).saturating_mul(h as u64);
+                                if budget.image_pixels_used.saturating_add(px)
+                                    <= MAX_PAGE_IMAGE_PIXELS
+                                {
+                                    if let Ok(cached) = self.disk_cache.put_verified(
+                                        &img_file.bytes,
+                                        &img_file.file_sha256_hex,
+                                        AssetKind::Image,
+                                        None,
+                                    ) {
+                                        budget.image_pixels_used =
+                                            budget.image_pixels_used.saturating_add(px);
+                                        image_data_map.insert(
+                                            key.clone(),
+                                            json!({
+                                                "file_url": cached.file_url,
+                                                "natural_width": w,
+                                                "natural_height": h,
+                                            }),
+                                        );
+                                        img_file_urls.insert(key, (cached.file_url, w, h));
+                                        continue;
+                                    }
+                                } else {
+                                    doc.truncated = true;
+                                }
+                            }
+                        }
+                        doc.skipped_unverified += 1;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                    } else {
+                        doc.skipped_unverified += 1;
+                        image_data_map.insert(key, json!({ "blocked": true }));
+                    }
+                }
+
+                if !img_file_urls.is_empty() || !img_svg_blocks.is_empty() {
+                    apply_image_assets_to_node(&mut doc.root, &img_file_urls, &img_svg_blocks);
+                }
+                mark_unresolved_chunk_images_blocked(&mut doc.root);
+                kind = "html";
+            }
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
+                if sniff_raster_image_mime(&root_file.bytes) != Some(bare_mime.as_str()) {
+                    return Err(lez_check_err(format!(
+                        "file bytes do not match declared MIME `{bare_mime}`"
+                    )));
+                }
+                let (w, h) = validate_image_dimensions(&root_file.bytes).map_err(lez_check_err)?;
+                let px = (w as u64).saturating_mul(h as u64);
+                if px > MAX_PAGE_IMAGE_PIXELS {
+                    return Err(lez_check_err(
+                        "image dimensions exceed the browser pixel budget",
+                    ));
+                }
+                let cached = self
+                    .disk_cache
+                    .put_verified(
+                        &root_file.bytes,
+                        &root_file.file_sha256_hex,
+                        AssetKind::Image,
+                        None,
+                    )
+                    .map_err(lez_check_err)?;
+                let display_name = if root_file.manifest.filename.trim().is_empty() {
+                    format!("Image {}", &root_file.handle[..12])
+                } else {
+                    clean_display_text(&root_file.manifest.filename, 200)
+                };
+                let esc_title = escape_html_text(&display_name);
+                raw_html = format!(
+                    "<!doctype html><html><head><title>{esc_title}</title><style>body{{margin:0;padding:24px;text-align:center;}}img{{max-width:100%;height:auto;}}</style></head><body><img src=\"lezchunk:{}\" alt=\"{esc_title}\"></body></html>",
+                    root_file.handle
+                );
+                doc = render_static_html(&raw_html, &HashMap::new(), &opts);
+                let key = format!("lezchunk:{}", root_file.handle);
+                let mut img_file_urls = HashMap::new();
+                img_file_urls.insert(key.clone(), (cached.file_url.clone(), w, h));
+                image_data_map.insert(
+                    key,
+                    json!({
+                        "file_url": cached.file_url,
+                        "natural_width": w,
+                        "natural_height": h,
+                    }),
+                );
+                apply_image_assets_to_node(&mut doc.root, &img_file_urls, &HashMap::new());
+                kind = "image";
+            }
+            "image/svg+xml" => {
+                if root_file.bytes.len() > MAX_SVG_ASSET_BYTES {
+                    return Err(lez_check_err("SVG exceeds the 64 KiB browser limit"));
+                }
+                if !is_svg_bytes(&root_file.bytes) {
+                    return Err(lez_check_err("file bytes are not a valid SVG image"));
+                }
+                let svg_str = String::from_utf8(root_file.bytes.clone())
+                    .map_err(|_| lez_check_err("SVG file is not valid UTF-8"))?;
+                let default_fill = match scheme {
+                    ColorScheme::Dark => "#e7e2d9",
+                    ColorScheme::Light => "#1b1a17",
+                };
+                let block = sanitize_standalone_svg(&svg_str, default_fill)
+                    .ok_or_else(|| lez_check_err("SVG contains unsafe or unsupported content"))?;
+                let mut budget = PageAssetBudget {
+                    image_pixels_used: 0,
+                    svg_ops_used: 0,
+                    svg_path_bytes_used: 0,
+                };
+                let mut truncated = false;
+                let trimmed = trim_svg_block_to_budget(block, &mut budget, &mut truncated)
+                    .ok_or_else(|| lez_check_err("SVG contains no safe drawable elements"))?;
+                let display_name = if root_file.manifest.filename.trim().is_empty() {
+                    format!("SVG {}", &root_file.handle[..12])
+                } else {
+                    clean_display_text(&root_file.manifest.filename, 200)
+                };
+                let esc_title = escape_html_text(&display_name);
+                raw_html = format!(
+                    "<!doctype html><html><head><title>{esc_title}</title><style>body{{margin:0;padding:24px;text-align:center;}}</style></head><body><img src=\"lezchunk:{}\" alt=\"{esc_title}\"></body></html>",
+                    root_file.handle
+                );
+                doc = render_static_html(&raw_html, &HashMap::new(), &opts);
+                doc.truncated = doc.truncated || truncated;
+                let key = format!("lezchunk:{}", root_file.handle);
+                image_data_map.insert(key.clone(), svg_block_to_patch_json(&trimmed));
+                let mut img_svg_blocks = HashMap::new();
+                img_svg_blocks.insert(key, trimmed);
+                apply_image_assets_to_node(&mut doc.root, &HashMap::new(), &img_svg_blocks);
+                kind = "svg";
+            }
+            "text/plain" => {
+                let text = String::from_utf8(root_file.bytes.clone())
+                    .map_err(|_| lez_check_err("text/plain file is not valid UTF-8"))?;
+                let escaped = escape_html_text(&text);
+                let display_name = if root_file.manifest.filename.trim().is_empty() {
+                    format!("Text {}", &root_file.handle[..12])
+                } else {
+                    clean_display_text(&root_file.manifest.filename, 200)
+                };
+                let esc_title = escape_html_text(&display_name);
+                raw_html = format!(
+                    "<!doctype html><html><head><title>{esc_title}</title></head><body><pre><code>{escaped}</code></pre></body></html>"
+                );
+                doc = render_static_html(&raw_html, &HashMap::new(), &opts);
+                kind = "text";
+            }
+            _ => {
+                let safe_name =
+                    safe_lez_chunk_download_filename(&root_file.manifest.filename, &root_file.handle);
+                let clean_base = site_base.trim_end_matches('/');
+                let dl_href = if clean_base.is_empty() {
+                    format!("/{safe_name}")
+                } else {
+                    format!("{clean_base}/{safe_name}")
+                };
+                let esc_name = escape_html_text(&safe_name);
+                let esc_mime = escape_html_text(&clean_display_text(
+                    if bare_mime.is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        &bare_mime
+                    },
+                    128,
+                ));
+                let esc_size = escape_html_text(&format_lez_byte_size(root_file.manifest.total_size));
+                let esc_href = escape_html_text(&dl_href);
+                raw_html = format!(
+                    "<!doctype html><html><head><title>{esc_name}</title><style>\
+                    body{{margin:0;padding:32px 24px;}}\
+                    .card{{max-width:640px;margin:0 auto;padding:24px;border:1px solid #8884;border-radius:10px;}}\
+                    .meta{{font-family:monospace;font-size:13px;word-break:break-all;}}\
+                    .dlbtn{{display:inline-block;margin-top:12px;padding:10px 16px;border-radius:6px;background:#1e66f5;color:#ffffff;text-decoration:none;font-weight:600;}}\
+                    </style></head><body><div class=\"card\">\
+                    <h1>{esc_name}</h1>\
+                    <p>Verified file on LEZ (<code>lez-chunk</code>). This MIME type (<code>{esc_mime}</code>) is not rendered inline; you can save the verified file to your Downloads folder.</p>\
+                    <p class=\"meta\">Size: {esc_size} ({} bytes) · Pieces: {}</p>\
+                    <p class=\"meta\">Root: {}</p>\
+                    <p class=\"meta\">SHA-256: {}</p>\
+                    <p><a class=\"dlbtn\" href=\"{esc_href}\" download=\"{esc_name}\">Save to Downloads</a></p>\
+                    </div></body></html>",
+                    root_file.manifest.total_size,
+                    root_file.manifest.total,
+                    root_file.root_hex,
+                    root_file.file_sha256_hex,
+                );
+                doc = render_static_html(&raw_html, &HashMap::new(), &opts);
+                downloads_json.push(json!({
+                    "href": dl_href,
+                    "chunk_handle": root_file.handle,
+                    "chunk_program": root_file.program_id,
+                    "root": root_file.root_hex,
+                    "sha256": root_file.file_sha256_hex,
+                    "filename": safe_name,
+                    "label": safe_name,
+                }));
+                can_save = true;
+                kind = "binary";
+            }
+        }
+
+        let clean_filename = clean_display_text(&root_file.manifest.filename, 256);
+        let clean_mime = clean_display_text(&root_file.manifest.mime, 128);
+        let fallback_title = if !clean_filename.is_empty() {
+            Some(clean_filename.clone())
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "mode": "lez-chunk",
+            "kind": kind,
+            "can_save": can_save,
+            "title": doc.title.clone().or(fallback_title),
+            "path": "/",
+            "cid": "",
+            "root_cid": "",
+            "handle": root_file.handle,
+            "root": root_file.root_hex,
+            "sha256": root_file.file_sha256_hex,
+            "root_sha256": root_file.root_hex,
+            "file_sha256": root_file.file_sha256_hex,
+            "size": root_file.manifest.total_size,
+            "piece_size": root_file.manifest.piece_size,
+            "pieces": root_file.manifest.total,
+            "total_pieces_verified": total_pieces_verified,
+            "mime": clean_mime,
+            "filename": clean_filename,
+            "program_id": root_file.program_id,
+            "from_cache": root_file.from_cache,
+            "verified": true,
+            "content_type": clean_mime,
+            "raw_html": raw_html,
+            "stylesheets_map": {},
+            "image_data_map": Value::Object(image_data_map),
+            "render_tree": doc.to_json(),
+            "downloads": downloads_json,
+            "files": [],
+        }))
+    }
+
+    fn download_lez_chunk_file_in_dir(
+        &mut self,
+        rpc_url: &str,
+        handle: &str,
+        program_id: &str,
+        expected_root: &str,
+        expected_sha256: &str,
+        filename: &str,
+        downloads_dir: &Path,
+    ) -> Result<Value, String> {
+        let exp_root = expected_root.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp_root) {
+            return Err(lez_check_err(
+                "download requires a pinned 64-hex Merkle root",
+            ));
+        }
+        let exp_sha = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp_sha) {
+            return Err(lez_check_err(
+                "download requires a pinned 64-hex file SHA-256 hash",
+            ));
+        }
+        let final_name = filename.trim().to_owned();
+        validate_download_filename(&final_name)?;
+        let candidate = downloads_dir.join(&final_name);
+        let target = resolve_path_in_downloads(&candidate.to_string_lossy(), downloads_dir, true)?;
+        let target_str = target.to_string_lossy().into_owned();
+
+        let client = LezChunkClient::new(rpc_url)?;
+        let verified = client.fetch_and_verify(
+            handle,
+            program_id,
+            MAX_BROWSER_PIECES_PER_VIEW,
+            &mut self.disk_cache,
+        )?;
+        if verified.root_hex != exp_root || verified.file_sha256_hex != exp_sha {
+            return Err(lez_check_err(
+                "verified file root or SHA-256 did not match confirmed download commitment",
+            ));
+        }
+
+        if let Ok(staging_path) = self.disk_cache.allocate_download_staging_path() {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging_path)
+                .map_err(|e| format!("Failed to create staging file: {e}"))?;
+            if let Err(e) = f.write_all(&verified.bytes).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = fs::remove_file(&staging_path);
+                return Err(format!("Failed to write staging file: {e}"));
+            }
+            drop(f);
+            let staged_sha = match hash_regular_file_sha256(&staging_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs::remove_file(&staging_path);
+                    return Err(e);
+                }
+            };
+            if staged_sha != exp_sha {
+                let _ = fs::remove_file(&staging_path);
+                return Err(lez_check_err("SHA-256 mismatch on staged download"));
+            }
+            if let Err(e) = move_verified_staging_to_downloads(&staging_path, &target) {
+                let _ = fs::remove_file(&staging_path);
+                return Err(e);
+            }
+        } else {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| format!("Failed to write download to {target_str}: {e}"))?;
+            if let Err(e) = f.write_all(&verified.bytes).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = fs::remove_file(&target);
+                return Err(format!("Failed to write download to {target_str}: {e}"));
+            }
+        }
+
+        Ok(json!({
+            "mode": "lez-chunk",
+            "done": true,
+            "handle": verified.handle,
+            "root": verified.root_hex,
+            "sha256": verified.file_sha256_hex,
+            "verified": true,
+            "path": target_str,
+            "filename": final_name,
+            "size": verified.bytes.len(),
+            "from_cache": verified.from_cache,
+        }))
+    }
 }
 
 /// What QML learns about a verified media copy: an opaque token, never the path.
@@ -4534,6 +5104,7 @@ fn apply_image_assets_to_node(
                 .src_path
                 .clone()
                 .or_else(|| node.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                .or_else(|| node.src_chunk.as_ref().map(|c| format!("lezchunk:{c}")))
                 .unwrap_or_default();
             if let Some(block) = svg_blocks.get(&key) {
                 apply_svg_block_to_node(node, block.clone());
@@ -4560,6 +5131,100 @@ fn apply_image_assets_to_node(
         for ch in node.children.iter_mut().rev() {
             stack.push(ch);
         }
+    }
+}
+
+fn mark_unresolved_chunk_images_blocked(root: &mut RenderNode) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&mut RenderNode> = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == "image"
+            && node.src_chunk.is_some()
+            && node.file_url.is_none()
+            && !node.blocked
+        {
+            node.blocked = true;
+            count += 1;
+        }
+        if let Some(ref mut sum) = node.summary {
+            stack.push(sum.as_mut());
+        }
+        for ch in node.children.iter_mut().rev() {
+            stack.push(ch);
+        }
+    }
+    count
+}
+
+fn svg_block_to_patch_json(block: &RenderBlock) -> Value {
+    let ops: Vec<Value> = block
+        .ops
+        .iter()
+        .map(|op| {
+            json!({
+                "op": op.op,
+                "d": op.d,
+                "x": op.x,
+                "y": op.y,
+                "w": op.w,
+                "h": op.h,
+                "rx": op.rx,
+                "r": op.r,
+                "points": op.points,
+                "fill": op.fill,
+                "stroke": op.stroke,
+                "stroke_width": op.stroke_width,
+                "stroke_linecap": op.stroke_linecap,
+                "stroke_linejoin": op.stroke_linejoin,
+                "opacity": op.opacity,
+            })
+        })
+        .collect();
+    json!({
+        "kind": "svg",
+        "alt": block.alt,
+        "natural_width": block.width,
+        "natural_height": block.height,
+        "vb_x": block.vb_x,
+        "vb_y": block.vb_y,
+        "vb_w": block.vb_w,
+        "vb_h": block.vb_h,
+        "ops": ops,
+    })
+}
+
+fn bare_mime_type(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn format_lez_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn safe_lez_chunk_download_filename(manifest_filename: &str, handle: &str) -> String {
+    let fallback = format!("lez-chunk-{}.bin", &handle[..handle.len().min(12)]);
+    let trimmed = manifest_filename.trim();
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) else {
+        return fallback;
+    };
+    let clean = clean_display_text(base, 200);
+    if validate_download_filename(&clean).is_ok() {
+        clean
+    } else {
+        fallback
     }
 }
 
@@ -5724,6 +6389,7 @@ mod tests {
         for (name, src) in [
             ("lib.rs", include_str!("lib.rs")),
             ("cache.rs", include_str!("cache.rs")),
+            ("lez_chunk.rs", include_str!("lez_chunk.rs")),
             ("links.rs", include_str!("links.rs")),
             ("sanitize.rs", include_str!("sanitize.rs")),
             ("static_render.rs", include_str!("static_render.rs")),
@@ -6971,6 +7637,306 @@ mod tests {
         assert_eq!(st["value"]["last_verified_sites"]["blog.alice"]["root_cid"], cid);
         assert!(st["value"]["last_verified_sites"].get("a.b.c").is_none());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lez_chunk_page_render_images_text_binary_download_and_network_profile() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let (mut m, base) = round3_test_browser("lez-chunk");
+        let dl_dir = base.join("Downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        // 1. Network profiles expose default lez_chunk program on lez-testnet and empty on nameswallet-test
+        let net0: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(net0["success"], true);
+        assert_eq!(
+            net0["value"]["lez_chunk"],
+            "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE"
+        );
+        let _ = m.config_set(json!({ "network": "nameswallet-test" }).to_string());
+        let net1: Value = serde_json::from_str(&m.network_get()).unwrap();
+        assert_eq!(net1["value"]["lez_chunk"], "");
+        let _ = m.config_set(json!({ "network": "lez-testnet" }).to_string());
+
+        // Helper to build a Borsh public LEZ tx for the testnet program
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let prog_bytes = crate::lez_chunk::base58_decode_32(prog_str).unwrap();
+        let make_tx_hex = |ix: &crate::lez_chunk::Instruction| -> String {
+            let payload = crate::lez_chunk::encode_instruction_borsh(ix);
+            let mut raw = Vec::new();
+            raw.push(0u8); // LeeTransaction::Public
+            raw.extend_from_slice(&prog_bytes);
+            raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&payload);
+            crate::lez_chunk::hex_encode(&raw)
+        };
+
+        let mut tx_map: HashMap<String, String> = HashMap::new();
+        let mut insert_file = |tag: &str, data: &[u8], filename: &str, mime: &str| -> (String, String, String) {
+            let bundle = crate::lez_chunk::build_bundle(data, 64).unwrap();
+            let chunks = crate::lez_chunk::chunk_bytes(data, 64).unwrap();
+            let mut piece_txs = Vec::new();
+            for (i, ch) in chunks.iter().enumerate() {
+                let tx_h = crate::lez_chunk::sha256(format!("{tag}-p-{i}").as_bytes());
+                let ix = crate::lez_chunk::Instruction::Piece {
+                    root: bundle.root,
+                    index: i as u32,
+                    total: bundle.total,
+                    data: ch.to_vec(),
+                };
+                tx_map.insert(crate::lez_chunk::hex_encode(&tx_h), make_tx_hex(&ix));
+                piece_txs.push(tx_h);
+            }
+            let manifest = crate::lez_chunk::Manifest {
+                version: crate::lez_chunk::FORMAT_VERSION,
+                root: bundle.root,
+                total_size: bundle.total_size,
+                piece_size: bundle.piece_size,
+                total: bundle.total,
+                file_sha256: bundle.file_sha256,
+                filename: filename.to_owned(),
+                mime: mime.to_owned(),
+                piece_txs,
+            };
+            let m_hash = crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes());
+            let m_hex = crate::lez_chunk::hex_encode(&m_hash);
+            tx_map.insert(
+                m_hex.clone(),
+                make_tx_hex(&crate::lez_chunk::Instruction::Manifest(manifest)),
+            );
+            (
+                m_hex,
+                crate::lez_chunk::hex_encode(&bundle.root),
+                crate::lez_chunk::hex_encode(&bundle.file_sha256),
+            )
+        };
+
+        // Build PNG, SVG, HTML (referencing both + one missing handle), text/plain, binary, and tampered file
+        let png_bytes: [u8; 24] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
+        ];
+        let (png_handle, _, _) = insert_file("png", &png_bytes, "pic.png", "image/png");
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><rect x="2" y="2" width="20" height="20" fill="#2244aa"/></svg>"#;
+        let (svg_handle, _, _) = insert_file("svg", svg_bytes, "icon.svg", "image/svg+xml");
+        let missing_handle = "f".repeat(64);
+        let html_str = format!(
+            "<!doctype html><html><head><title>LEZ Page</title></head><body><h1>Hello LEZ</h1>\
+             <img src=\"lezchunk:{png_handle}\" alt=\"PNG\">\
+             <img src=\"lezchunk:{svg_handle}\" alt=\"SVG\">\
+             <img src=\"lezchunk:{missing_handle}\" alt=\"Missing\"></body></html>"
+        );
+        let (html_handle, html_root, _) =
+            insert_file("html", html_str.as_bytes(), "index.html", "text/html; charset=utf-8");
+        let (txt_handle, _, _) =
+            insert_file("txt", b"Hello <script>escaped</script>", "note.txt", "text/plain");
+        let bin_data = b"\x00\x01\x02BINARY-ARCHIVE-PAYLOAD-1234567890";
+        let (bin_handle, bin_root, bin_sha) =
+            insert_file("bin", bin_data, "release.tar.gz", "application/octet-stream");
+
+        // Tampered file (piece bytes flipped relative to manifest root)
+        let (tamper_handle, _, _) = insert_file("tamper", b"good payload bytes", "bad.txt", "text/plain");
+        let tamper_p0 = crate::lez_chunk::hex_encode(&crate::lez_chunk::sha256(b"tamper-p-0"));
+        let bad_ix = crate::lez_chunk::Instruction::Piece {
+            root: crate::lez_chunk::build_bundle(b"good payload bytes", 64).unwrap().root,
+            index: 0,
+            total: 1,
+            data: b"evil payload bytes".to_vec(),
+        };
+        tx_map.insert(tamper_p0, make_tx_hex(&bad_ix));
+
+        // Start a minimal mock JSON-RPC server on loopback
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc_url = format!("http://{addr}/");
+        let tx_map_arc = Arc::new(tx_map);
+        let stop = Arc::new(Mutex::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let tx_bg = Arc::clone(&tx_map_arc);
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if *stop_bg.lock().unwrap() {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                let _ = reader.read_line(&mut line);
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let hash = req["params"][0].as_str().unwrap_or("");
+                let resp_json = if let Some(tx_hex) = tx_bg.get(hash) {
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "transaction": tx_hex, "block_id": 1 } })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null })
+                };
+                let resp_body = resp_json.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        // 2. HTML page with verified lezchunk PNG + SVG + missing blocked placeholder
+        let html_res = m
+            .fetch_lez_chunk_page_on_rpc(
+                &rpc_url,
+                &html_handle,
+                prog_str,
+                "lns://demo",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            )
+            .unwrap();
+        assert_eq!(html_res["mode"], "lez-chunk");
+        assert_eq!(html_res["kind"], "html");
+        assert_eq!(html_res["verified"], true);
+        assert_eq!(html_res["root"], html_root);
+        assert_eq!(html_res["title"], "LEZ Page");
+        assert!(html_res["image_data_map"][format!("lezchunk:{png_handle}")]["file_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://"));
+        assert_eq!(
+            html_res["image_data_map"][format!("lezchunk:{svg_handle}")]["kind"],
+            "svg"
+        );
+        assert_eq!(
+            html_res["image_data_map"][format!("lezchunk:{missing_handle}")]["blocked"],
+            true
+        );
+        assert_eq!(html_res["render_tree"]["skipped_unverified"], 1);
+
+        // 3. Standalone PNG
+        let png_res = m
+            .fetch_lez_chunk_page_on_rpc(
+                &rpc_url,
+                &png_handle,
+                prog_str,
+                "lns://pic",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            )
+            .unwrap();
+        assert_eq!(png_res["kind"], "image");
+        assert_eq!(png_res["from_cache"], true, "already cached by Merkle root from HTML view");
+
+        // 4. Standalone SVG
+        let svg_res = m
+            .fetch_lez_chunk_page_on_rpc(
+                &rpc_url,
+                &svg_handle,
+                prog_str,
+                "lns://icon",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            )
+            .unwrap();
+        assert_eq!(svg_res["kind"], "svg");
+
+        // 5. text/plain escapes HTML
+        let txt_res = m
+            .fetch_lez_chunk_page_on_rpc(
+                &rpc_url,
+                &txt_handle,
+                prog_str,
+                "lns://note",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            )
+            .unwrap();
+        assert_eq!(txt_res["kind"], "text");
+        assert!(txt_res["raw_html"].as_str().unwrap().contains("&lt;script&gt;"));
+
+        // 6. Binary download card + verified save to Downloads
+        let bin_res = m
+            .fetch_lez_chunk_page_on_rpc(
+                &rpc_url,
+                &bin_handle,
+                prog_str,
+                "lns://archive",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            )
+            .unwrap();
+        assert_eq!(bin_res["kind"], "binary");
+        assert_eq!(bin_res["can_save"], true);
+        assert_eq!(bin_res["downloads"][0]["filename"], "release.tar.gz");
+        assert_eq!(bin_res["downloads"][0]["root"], bin_root);
+
+        let dl_ok = m
+            .download_lez_chunk_file_in_dir(
+                &rpc_url,
+                &bin_handle,
+                prog_str,
+                &bin_root,
+                &bin_sha,
+                "release.tar.gz",
+                &dl_dir,
+            )
+            .unwrap();
+        assert_eq!(dl_ok["verified"], true);
+        assert_eq!(dl_ok["from_cache"], true);
+        assert_eq!(fs::read(dl_dir.join("release.tar.gz")).unwrap(), bin_data);
+
+        // Overwrite is refused
+        let dl_dup = m.download_lez_chunk_file_in_dir(
+            &rpc_url,
+            &bin_handle,
+            prog_str,
+            &bin_root,
+            &bin_sha,
+            "release.tar.gz",
+            &dl_dir,
+        );
+        assert!(dl_dup.is_err());
+
+        // 7. Tampered file fails with the exact required prefix
+        let bad_res = m.fetch_lez_chunk_page_on_rpc(
+            &rpc_url,
+            &tamper_handle,
+            prog_str,
+            "lns://bad",
+            960.0,
+            ColorScheme::Light,
+            MediaPrefs::default(),
+        );
+        let err_msg = bad_res.unwrap_err();
+        assert!(
+            err_msg.starts_with("This file failed its check on LEZ"),
+            "unexpected error: {err_msg}"
+        );
+
+        // Stop mock server cleanly
+        *stop.lock().unwrap() = true;
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

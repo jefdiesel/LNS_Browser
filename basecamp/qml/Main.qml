@@ -1145,6 +1145,7 @@ Item {
             staticDoc: null,
             pageData: null,
             siteInfo: null,
+            lezChunkInfo: null,
             notFoundState: null,
             storageError: null,
             noSiteState: null,
@@ -1220,6 +1221,7 @@ Item {
             staticDoc: null,
             pageData: null,
             siteInfo: null,
+            lezChunkInfo: null,
             notFoundState: null,
             storageError: null,
             noSiteState: null,
@@ -1392,7 +1394,7 @@ Item {
         }
         var dls = activeTabDownloads
         for (var i = 0; i < dls.length; i++) {
-            if (dls[i] && dls[i].href === s && (dls[i].cid || dls[i].path)) {
+            if (dls[i] && dls[i].href === s && (dls[i].cid || dls[i].path || dls[i].chunk_handle)) {
                 requestNativeDownload(dls[i])
                 return
             }
@@ -1401,9 +1403,19 @@ Item {
     }
 
     // Security (Finding 13): Downloads always show a one-click confirmation banner displaying
-    // the real validated filename, CID, and pinned SHA-256 before writing to ~/Downloads.
+    // the real validated filename, CID (or lez-chunk handle/root), and pinned SHA-256 before writing to ~/Downloads.
     function requestNativeDownload(item) {
         if (!item) return
+        if (item.chunk_handle || item.chunkHandle) {
+            var prepChunk = Logic.prepareDownloadConfirmation(item, downloadsDir, "", item.sha256 || "")
+            if (!prepChunk.ok) {
+                problem = prepChunk.error
+                return
+            }
+            problem = ""
+            pendingDownload = prepChunk
+            return
+        }
         var cid = String(item.cid || "")
         var relPath = String(item.path || "")
         var pinnedSha = String(item.sha256 || Logic.findPinnedSha256(cid, relPath, activeTab ? activeTab.pageData : null) || "")
@@ -1439,16 +1451,38 @@ Item {
         if (!req) return
         pendingDownload = null
         downloadBanner = {
-            cid: req.cid,
+            cid: req.cid || "",
+            chunkHandle: req.chunkHandle || "",
             relPath: req.relPath,
             filename: req.filename,
             pinnedSha256: req.sha256,
             path: req.path,
             status: "Downloading...",
-            message: "Fetching & verifying " + req.filename + " through LNS Browser Core...",
+            message: req.isLezChunk
+                ? ("Fetching & verifying " + req.filename + " on LEZ (lez-chunk)...")
+                : ("Fetching & verifying " + req.filename + " through LNS Browser Core..."),
             active: true,
             verified: false,
             failed: false,
+        }
+        if (req.isLezChunk) {
+            callCore(
+                "lns_browser_core",
+                "download_lez_chunk_file",
+                [req.chunkHandle, req.chunkProgram || "", req.root, req.sha256, req.filename],
+                function(info) {
+                    if (info && info.done) {
+                        onNativeDownloadFinished(true, info.filename || req.filename, info.path || req.path, !!info.verified, "Saved & verified " + (info.filename || req.filename) + " from LEZ to " + (info.path || "~/Downloads"))
+                    } else {
+                        onNativeDownloadFinished(false, req.filename, "", false, "This file failed its check on LEZ: unexpected download reply.")
+                    }
+                },
+                function(errMsg) {
+                    onNativeDownloadFinished(false, req.filename, "", false, String(errMsg || "This file failed its check on LEZ"))
+                },
+                90000
+            )
+            return
         }
         startCoreDownload(req.cid, req.sha256, req.relPath, req.filename, function(info) {
             if (info && info.done) {
@@ -1502,6 +1536,21 @@ Item {
         replaceTabAt(idx, Logic.errorTabState(tabs[idx], cid, path, message))
     }
 
+    function dispatchLezChunkError(tabId, navSeq, handle, path, message) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
+        if (Logic.isTransientBusyNotice(notice)) notice = ""
+        if (idx === activeTabIndex) {
+            badgeExpanded = false
+            badgeShrinkTimer.stop()
+        }
+        var rawMsg = String(message || "").trim()
+        var prefix = "This file failed its check on LEZ"
+        var fullMsg = rawMsg.indexOf(prefix) === 0 ? rawMsg : (rawMsg ? (prefix + ": " + rawMsg) : prefix)
+        replaceTabAt(idx, Logic.errorTabState(tabs[idx], "", path || "/", fullMsg, { isLezChunk: true, chunkHandle: handle || "" }))
+    }
+
     function dispatchNotFound(tabId, navSeq, requestedPath, siteBase, singlePage) {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
@@ -1543,7 +1592,8 @@ Item {
         // page, or a cached older version over the verified current one.
         if (!Logic.canAttachPageToTab(t, navSeq, meta)) return
         var isStale = !!(meta && meta.staleVersion)
-        var patchedDoc = Logic.patchStaticDocAssets(docObj, t.imageDataMap, t.fontUrlMap)
+        var effectiveImageMap = (meta && meta.imageDataMap) ? meta.imageDataMap : t.imageDataMap
+        var patchedDoc = Logic.patchStaticDocAssets(docObj, effectiveImageMap, t.fontUrlMap)
         patchedDoc = Logic.enrichStaticDocMediaSizes(patchedDoc, activeManifest)
         var inlineSvgWork = Logic.countStaticTreeSvgWork(patchedDoc ? patchedDoc.root : null)
         var nextBudget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
@@ -1559,6 +1609,9 @@ Item {
         // Security (Round 3 Finding 5): strip BiDi/control characters from every page title.
         var pageTitle = Logic.sanitizeDisplayText((patchedDoc && patchedDoc.title) ? patchedDoc.title : ((meta && meta.title) ? meta.title : ""), 200)
             || (t.host || t.url)
+        var pdDownloads = (meta && meta.downloads && meta.downloads.length > 0)
+            ? Logic.toArray(meta.downloads)
+            : Logic.toArray(patchedDoc && patchedDoc.downloads)
         var pd = {
             mode: (meta && meta.mode) ? meta.mode : (t.mode || "single"),
             cid: (meta && meta.cid) ? meta.cid : "",
@@ -1567,7 +1620,7 @@ Item {
             root_sha256: (meta && (meta.root_sha256 || meta.sha256)) ? (meta.root_sha256 || meta.sha256) : (t.rootSha256 || ""),
             verified: verified,
             files: Logic.toArray(meta && meta.files),
-            downloads: Logic.toArray(patchedDoc && patchedDoc.downloads),
+            downloads: pdDownloads,
         }
         var updatedMeta = Logic.updateTabHistoryMeta(t, pageTitle, t.kind === "lns" ? t.host : "")
         var updated = patchTabById(tabId, {
@@ -1576,6 +1629,7 @@ Item {
             staticDoc: patchedDoc,
             pageData: pd,
             siteInfo: siteInfoObj || t.siteInfo,
+            lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
             title: pageTitle,
             mode: pd.mode,
             rootCid: pd.root_cid,
@@ -1586,6 +1640,7 @@ Item {
             skippedUnverifiedCount: skippedCount,
             rawHtml: (meta && meta.rawHtml !== undefined) ? meta.rawHtml : t.rawHtml,
             stylesheetsMap: (meta && meta.stylesheetsMap) ? meta.stylesheetsMap : t.stylesheetsMap,
+            imageDataMap: effectiveImageMap,
             assetBudget: nextBudget,
             historyMeta: updatedMeta,
             notFoundState: null,
@@ -1601,7 +1656,7 @@ Item {
             badgeExpanded = false
             badgeShrinkTimer.stop()
         }
-        if (!isStale && verified && t.kind === "lns" && pd.mode !== "onchain-page" && pd.root_cid && Logic.isValidSha256(pd.root_sha256)) {
+        if (!isStale && verified && t.kind === "lns" && pd.mode !== "onchain-page" && pd.mode !== "lez-chunk" && pd.root_cid && Logic.isValidSha256(pd.root_sha256)) {
             var siteRec = Logic.normalizeVerifiedSiteRecord({
                 name: t.host,
                 root_cid: pd.root_cid,
@@ -1625,7 +1680,7 @@ Item {
                 visited_at: Math.floor(Date.now() / 1000)
             })
         }
-        if (updated) {
+        if (updated && pd.mode !== "lez-chunk") {
             queueStaticAssetsForTab(tabId, navSeq, patchedDoc)
         }
     }
@@ -2370,6 +2425,23 @@ Item {
                 return
             }
 
+            // Files stored permanently on LEZ via `lez-chunk` (`chunk` LNS record; no Storage needed)
+            if (info.chunkError) {
+                dispatchLezChunkError(tabId, navSeq, info.chunkHandle || "", parsed.path, "This file failed its check on LEZ: " + info.chunkError)
+                return
+            }
+            if (info.hasChunk) {
+                cacheRecordAvatarIfPresent(parsed.name, info)
+                pubName = parsed.name
+                readerSiteInfo = info
+                if (parsed.path !== "/" && parsed.path !== "/index.html") {
+                    dispatchNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
+                    return
+                }
+                fetchLezChunkPageNative(tabId, navSeq, info.chunkHandle, info.chunkProgram, parsed.siteBase, info, parsed.name)
+                return
+            }
+
             // Fallback: on-chain SetPage (HTML or < 10 KB lns-links/1)
             pageNameWithRetry(parsed.name, function(pg) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
@@ -2604,6 +2676,67 @@ Item {
             return
         }
         dispatchStorageError(tabId, navSeq, cid, reqPath, "No Logos Storage module is installed in Basecamp and no external Storage node is configured.")
+    }
+
+    function fetchLezChunkPageNative(tabId, navSeq, handle, programId, siteBase, siteInfoObj, requestedName) {
+        var cleanHandle = String(handle || "").trim().toLowerCase()
+        if (!Logic.isValidSha256(cleanHandle)) {
+            dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", "This file failed its check on LEZ: invalid 64-hex handle.")
+            return
+        }
+        setLoadStage(tabId, navSeq, { step: "lez_chunk", file: requestedName || Logic.shortHash(cleanHandle, 10, 6) })
+        var vpW = String(currentViewportWidth())
+        callCore(
+            "lns_browser_core",
+            "fetch_lez_chunk_page",
+            [cleanHandle, String(programId || ""), String(siteBase || ""), vpW, mediaSchemeParam],
+            function(data) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                if (!data || !data.verified || !data.render_tree) {
+                    dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", "This file failed its check on LEZ: core did not confirm verification.")
+                    return
+                }
+                var imgMap = Logic.createSafeMap()
+                if (data.image_data_map && typeof data.image_data_map === "object") {
+                    var iKeys = Object.keys(data.image_data_map)
+                    for (var i = 0; i < iKeys.length; i++) {
+                        Logic.safeMapSet(imgMap, iKeys[i], data.image_data_map[iKeys[i]])
+                    }
+                }
+                attachNativeStaticPage(tabId, navSeq, data.render_tree, {
+                    mode: "lez-chunk",
+                    title: data.title || "",
+                    cid: "",
+                    root_cid: "",
+                    sha256: data.file_sha256 || data.sha256 || "",
+                    root_sha256: data.root || "",
+                    verified: true,
+                    onChainVerified: false,
+                    skippedUnverified: Number((data.render_tree && data.render_tree.skipped_unverified) || 0),
+                    files: [],
+                    downloads: Logic.toArray(data.downloads),
+                    rawHtml: data.raw_html || "",
+                    stylesheetsMap: Logic.createSafeMap(),
+                    imageDataMap: imgMap,
+                    lezChunkInfo: {
+                        handle: String(data.handle || cleanHandle),
+                        root: String(data.root || ""),
+                        file_sha256: String(data.file_sha256 || data.sha256 || ""),
+                        size: Number(data.size || 0),
+                        pieces: Number(data.pieces || 0),
+                        mime: String(data.mime || ""),
+                        filename: String(data.filename || ""),
+                        program_id: String(data.program_id || programId || ""),
+                        from_cache: !!data.from_cache
+                    }
+                }, siteInfoObj)
+            },
+            function(err) {
+                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", err)
+            },
+            90000
+        )
     }
 
     // ── Cached Last Verified Version (Stale-While-Revalidate) & Retries ──
@@ -3282,7 +3415,9 @@ Item {
             if (!cur || cur.navSeq !== navSeq) return
             var patched = Logic.patchStaticDocAssets(doc, cur.imageDataMap, cur.fontUrlMap)
             patchTabById(tabId, { staticDoc: patched })
-            queueStaticAssetsForTab(tabId, navSeq, patched)
+            if (cur.mode !== "lez-chunk") {
+                queueStaticAssetsForTab(tabId, navSeq, patched)
+            }
         }, function() {}, 15000)
     }
 
@@ -5981,7 +6116,7 @@ Item {
                                 id: verBadge
                                 visible: root.activeBadge.visible
                                 readonly property bool big: (root.badgeExpanded || activeFocus) && root.activeBadge.verified
-                                implicitWidth: (root.activeBadge.verified && !big && !root.activeBadge.direct) ? px(20) : verTxt.implicitWidth + px(14)
+                                implicitWidth: (root.activeBadge.verified && !big && !root.activeBadge.lezChunk && !root.activeBadge.direct) ? px(20) : verTxt.implicitWidth + px(14)
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
@@ -6377,9 +6512,14 @@ Item {
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
                         text: root.pendingDownload
-                            ? ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
-                                + "  ·  CID: " + Logic.shortHash(root.pendingDownload.cid, 10, 6)
-                                + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8))
+                            ? (root.pendingDownload.isLezChunk
+                                ? ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
+                                    + "  ·  Handle: " + Logic.shortHash(root.pendingDownload.chunkHandle, 10, 6)
+                                    + "  ·  Root: " + Logic.shortHash(root.pendingDownload.root, 10, 6)
+                                    + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8))
+                                : ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
+                                    + "  ·  CID: " + Logic.shortHash(root.pendingDownload.cid, 10, 6)
+                                    + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8)))
                             : ""
                         color: root.ink; font.family: root.mono; font.pixelSize: px(11)
                         Accessible.role: Accessible.StaticText
@@ -7826,19 +7966,30 @@ Item {
                             implicitHeight: seCol.implicitHeight + px(32)
                             radius: px(12); color: root.card; border.color: root.alarm
                             Accessible.role: Accessible.AlertMessage
-                            Accessible.name: "Storage fetch failed"
+                            Accessible.name: (root.activeTab && root.activeTab.storageError && root.activeTab.storageError.isLezChunk)
+                                ? "This file failed its check on LEZ"
+                                : "Storage fetch failed"
                             Accessible.description: seMsgTxt.text
 
                             ColumnLayout {
                                 id: seCol
                                 anchors.fill: parent; anchors.margins: px(16); spacing: px(10)
-                                Text { textFormat: Text.PlainText; text: "Storage fetch failed"; color: root.alarm; font.pixelSize: px(17); font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1" }
+                                Text {
+                                    textFormat: Text.PlainText
+                                    text: (root.activeTab && root.activeTab.storageError && root.activeTab.storageError.isLezChunk)
+                                        ? "This file failed its check on LEZ"
+                                        : "Storage fetch failed"
+                                    color: root.alarm; font.pixelSize: px(17); font.bold: true
+                                    Accessible.role: Accessible.Heading; Accessible.name: text; Accessible.description: "Heading level 1"
+                                }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WrapAnywhere
                                     textFormat: Text.PlainText
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(11)
                                     text: (root.activeTab && root.activeTab.storageError)
-                                        ? ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : ""))
+                                        ? (root.activeTab.storageError.isLezChunk
+                                            ? (root.activeTab.storageError.chunkHandle ? ("Handle: " + root.activeTab.storageError.chunkHandle) : ("Path: " + root.activeTab.storageError.path))
+                                            : ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : "")))
                                         : ""
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
@@ -8673,7 +8824,9 @@ Item {
                                     color: root.activeBadge.verified ? root.good : (root.activeBadge.stale ? root.brass : root.dim)
                                     font.bold: true; font.pixelSize: px(12)
                                     text: root.activeBadge.verified
-                                        ? "✓ Verified against LNS record SHA-256 commitment"
+                                        ? (root.activeBadge.lezChunk
+                                            ? "✓ Verified on LEZ (lez-chunk)"
+                                            : "✓ Verified against LNS record SHA-256 commitment")
                                         : (root.activeBadge.stale
                                             ? "Showing older version (verified against this name's previous record; current record is still loading or unavailable)"
                                             : "Unverified (no verified SHA-256 commitment loaded)")
@@ -8707,12 +8860,14 @@ Item {
                                     text: "Renderer: LNS Static Profile v1 (Qt Quick)\n"
                                         + "Site:     " + (root.activeTab ? root.activeTab.siteBase : "") + "\n"
                                         + "Mode:     " + root.activeTabMode + "\n"
-                                        + (root.activeTab && root.activeTab.rootCid ? ("Root CID:\n" + root.activeTab.rootCid + "\n") : "")
-                                        + (root.activeTab && root.activeTab.rootSha256 ? ("Root SHA-256:\n" + root.activeTab.rootSha256) : "")
-                                        + (root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.targetRootCid
-                                            ? ("\nPending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
-                                                + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
-                                            : "")
+                                        + (root.activeTab && root.activeTab.mode === "lez-chunk" && root.activeTab.lezChunkInfo
+                                            ? (Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo) + "\n")
+                                            : ((root.activeTab && root.activeTab.rootCid ? ("Root CID:\n" + root.activeTab.rootCid + "\n") : "")
+                                                + (root.activeTab && root.activeTab.rootSha256 ? ("Root SHA-256:\n" + root.activeTab.rootSha256) : "")
+                                                + (root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.targetRootCid
+                                                    ? ("\nPending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
+                                                        + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
+                                                    : "")))
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -8787,7 +8942,9 @@ Item {
                     Item { Layout.fillWidth: true }
                     Text {
                         textFormat: Text.PlainText
-                        text: "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified"
+                        text: (root.activeTab && root.activeTab.mode === "lez-chunk" && root.activeTab.verified)
+                            ? "on LEZ (lez-chunk) · LNS Static Profile v1 · Native Qt Quick · Zero JS · Verified"
+                            : "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified"
                         color: root.dim
                         font.family: root.mono
                         font.pixelSize: px(10)
