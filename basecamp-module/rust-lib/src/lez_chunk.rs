@@ -817,7 +817,7 @@ pub fn decode_public_root_call(raw_tx: &[u8]) -> Result<([u8; 32], Vec<u8>), Str
     let mut r = R { b: raw_tx, p: 0 };
     match r.take(1, "the variant")?[0] {
         0 => {}
-        1 => return Err("transaction is a private LEZ transaction, not a public one".into()),
+        1 => return Err("transaction is not a public LEZ transaction (it is private)".into()),
         v => return Err(format!("transaction has unknown variant {v}")),
     }
     let n = r.count("actors", 65)?;

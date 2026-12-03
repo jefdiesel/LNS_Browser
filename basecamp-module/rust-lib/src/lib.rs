@@ -7665,14 +7665,9 @@ mod tests {
         // Helper to build a Borsh public LEZ tx for the testnet program
         let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
         let prog_bytes = crate::lez_chunk::base58_decode_32(prog_str).unwrap();
+        // The real LEZ v0.4.1 answer: base64 of a Borsh LeeTransaction::Public.
         let make_tx_hex = |ix: &crate::lez_chunk::Instruction| -> String {
-            let payload = crate::lez_chunk::encode_instruction_borsh(ix);
-            let mut raw = Vec::new();
-            raw.push(0u8); // LeeTransaction::Public
-            raw.extend_from_slice(&prog_bytes);
-            raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            raw.extend_from_slice(&payload);
-            crate::lez_chunk::hex_encode(&raw)
+            crate::lez_chunk::base64_encode(&crate::lez_chunk::encode_public_tx_borsh([0x11u8; 32], prog_bytes, 0, ix))
         };
 
         let mut tx_map: HashMap<String, String> = HashMap::new();
@@ -7784,7 +7779,7 @@ mod tests {
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let hash = req["params"][0].as_str().unwrap_or("");
                 let resp_json = if let Some(tx_hex) = tx_bg.get(hash) {
-                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "transaction": tx_hex, "block_id": 1 } })
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": [tx_hex, 1] })
                 } else {
                     json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null })
                 };
