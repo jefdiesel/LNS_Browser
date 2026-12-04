@@ -7652,6 +7652,7 @@ mod tests {
             ("chunktech", "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"),
             ("roykeane", "4d0e28ecd389c49387b5fc26d745719552a1d98fbefd7c54407bdbe6f47df560"),
             ("fuckthisthing", "c9d8d8108875208661ad605d969324b52f3eb2475d949f186ab9a828eaecf82e"),
+            ("e2e1204", "22746a2a33909b217c4781e830971dc9faf9fe6327ed075af89eb70c72c80dca"),
         ] {
             let t = std::time::Instant::now();
             let r = m.fetch_lez_chunk_page_on_rpc(
