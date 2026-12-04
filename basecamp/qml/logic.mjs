@@ -1049,13 +1049,52 @@ export function isCandidateAvatarDataUrl(raw) {
   return /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(s);
 }
 
+// lez-chunk CIDs: CIDv1, multicodec 0x300c01 (lez-chunk manifest), sha2-256 (0x12, 32 bytes) of the
+// manifest transaction (= its LEZ tx hash), base58btc with the prefix "z". No BigInt (QML's engine).
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const LEZ_CHUNK_CID_PREFIX = [0x01, 0x81, 0x98, 0xc0, 0x01, 0x12, 0x20];
+
+function base58Bytes(text) {
+  const bytes = [0];
+  for (let i = 0; i < text.length; i++) {
+    let carry = B58_ALPHABET.indexOf(text[i]);
+    if (carry < 0) return null;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (let i = 0; i < text.length && text[i] === "1"; i++) bytes.push(0);
+  return bytes.reverse().slice(bytes.length > 1 && bytes[bytes.length - 1] === 0 && text[0] !== "1" ? 1 : 0);
+}
+
+/** The manifest transaction hash (64 hex) inside a lez-chunk CID, or "" for any other CID. */
+export function lezChunkHashFromCid(cid) {
+  if (typeof cid !== "string" || cid.length < 2 || cid.length > 80 || cid[0] !== "z") return "";
+  const raw = base58Bytes(cid.slice(1));
+  if (!raw || raw.length !== LEZ_CHUNK_CID_PREFIX.length + 32) return "";
+  for (let i = 0; i < LEZ_CHUNK_CID_PREFIX.length; i++) {
+    if (raw[i] !== LEZ_CHUNK_CID_PREFIX[i]) return "";
+  }
+  let hex = "";
+  for (let i = LEZ_CHUNK_CID_PREFIX.length; i < raw.length; i++) hex += (raw[i] < 16 ? "0" : "") + raw[i].toString(16);
+  return hex;
+}
+
 export function extractSiteInfo(record, requestedName) {
   const texts = (record && record.texts) || {};
   const rawCid =
     typeof texts.cid === "string"
       ? texts.cid.trim().replace(/^cid\s*(?:=|:\/\/|:)\s*/i, "")
       : "";
-  const cid = CID_RE.test(rawCid) ? rawCid : "";
+  // A lez-chunk CID in the cid record means the file lives in LEZ transactions, not Logos Storage.
+  const lezChunkFromCid = lezChunkHashFromCid(rawCid);
+  const cid = !lezChunkFromCid && CID_RE.test(rawCid) ? rawCid : "";
   const sha256 =
     typeof texts["cid.sha256"] === "string" && SHA256_RE.test(texts["cid.sha256"])
       ? texts["cid.sha256"].toLowerCase()
@@ -1066,7 +1105,9 @@ export function extractSiteInfo(record, requestedName) {
   let chunkHandle = "";
   let chunkProgram = "";
   let chunkError = "";
-  if (rawChunk) {
+  if (lezChunkFromCid) {
+    chunkHandle = lezChunkFromCid;
+  } else if (rawChunk) {
     if (SHA256_RE.test(rawChunk)) {
       chunkHandle = rawChunk.toLowerCase();
     } else {

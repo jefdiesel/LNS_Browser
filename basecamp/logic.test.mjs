@@ -260,6 +260,7 @@ import {
   storagePeersKey,
 } from "./qml/logic.mjs";
 import { addressInput, gatewayLinkToLns } from "./qml/logic.mjs";
+import * as Logic from "./qml/logic.mjs";
 import {
   A11Y_TEXT_NAME_MAX,
   computeEnsureVisibleX,
@@ -4789,4 +4790,21 @@ test("0.5.2 lez-chunk: record parsing, badge, page info, image patching, downloa
   assert.ok(mainQml.includes("This file failed its check on LEZ"));
   assert.ok(mainQml.includes("on LEZ (lez-chunk)"));
   assert.ok(mainQml.includes("Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo)"));
+});
+
+test("0.5.3: a lez-chunk CID in the cid record is read from LEZ, other CIDs stay Storage", () => {
+  assert.equal(
+    Logic.lezChunkHashFromCid("zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp"),
+    "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5",
+  );
+  assert.equal(Logic.lezChunkHashFromCid("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA"), "");
+  assert.equal(Logic.lezChunkHashFromCid("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"), "");
+  assert.equal(Logic.lezChunkHashFromCid("z111"), "");
+  const site = Logic.extractSiteInfo({ texts: { cid: "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp" } }, "chunktech");
+  assert.equal(site.cid, "");
+  assert.equal(site.chunkHandle, "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5");
+  assert.equal(site.hasChunk, true);
+  const storage = Logic.extractSiteInfo({ texts: { cid: "zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA", "cid.sha256": "a".repeat(64) } }, "site");
+  assert.equal(storage.hasChunk, false);
+  assert.notEqual(storage.cid, "");
 });
