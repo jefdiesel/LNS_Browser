@@ -2385,6 +2385,16 @@ Item {
         activeNavSeq = navSeq
         readerSiteBase = parsed.siteBase
 
+        if (parsed.kind === "cid" && Logic.lezChunkHashFromCid(parsed.cid)) {
+            // A lez-chunk CID pins its own file: the manifest transaction it names carries the Merkle
+            // root and the file SHA-256, and the core checks every piece against them.
+            if (parsed.path !== "/" && parsed.path !== "/index.html") {
+                dispatchNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
+                return
+            }
+            fetchLezChunkPageNative(tabId, navSeq, Logic.lezChunkHashFromCid(parsed.cid), "", parsed.siteBase, null, "")
+            return
+        }
         if (parsed.kind === "cid") {
             // Security (Finding 6): Direct cid:// URLs carry no pinned SHA-256 hash; refuse to draw unverified bytes.
             dispatchStorageError(

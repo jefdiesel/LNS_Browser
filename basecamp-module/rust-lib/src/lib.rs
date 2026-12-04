@@ -7641,6 +7641,38 @@ mod tests {
     }
 
     #[test]
+    /// Live: the real ChunkTech uploads on the LEZ v0.4.1 testnet open in the browser.
+    /// `LNS_LIVE=1 cargo test live_testnet_lez_chunk_names -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_testnet_lez_chunk_names() {
+        let (mut m, _base) = round3_test_browser("lez-live-net");
+        let prog = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        for (name, handle) in [
+            ("chunktech", "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"),
+            ("roykeane", "4d0e28ecd389c49387b5fc26d745719552a1d98fbefd7c54407bdbe6f47df560"),
+            ("fuckthisthing", "c9d8d8108875208661ad605d969324b52f3eb2475d949f186ab9a828eaecf82e"),
+        ] {
+            let t = std::time::Instant::now();
+            let r = m.fetch_lez_chunk_page_on_rpc(
+                "https://testnet.lez.logos.co/",
+                handle,
+                prog,
+                &format!("lns://{name}"),
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+            );
+            match r {
+                Ok(v) => {
+                    println!("{name}: kind={} verified={} title={} in {:?}", v["kind"], v["verified"], v["title"], t.elapsed());
+                    assert_eq!(v["verified"], true, "{name}");
+                }
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+    }
+
     fn lez_chunk_page_render_images_text_binary_download_and_network_profile() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;

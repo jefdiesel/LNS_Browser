@@ -4808,3 +4808,21 @@ test("0.5.3: a lez-chunk CID in the cid record is read from LEZ, other CIDs stay
   assert.equal(storage.hasChunk, false);
   assert.notEqual(storage.cid, "");
 });
+
+test("0.5.4: a pasted lez-chunk CID (bare or cid://) opens the file on LEZ; other inputs unchanged", () => {
+  const cid = "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp";
+  const bare = parseUrl(cid);
+  assert.equal(bare.ok, true);
+  assert.equal(bare.kind, "cid");
+  assert.equal(bare.cid, cid);
+  assert.equal(bare.path, "/");
+  assert.equal(parseUrl("  " + cid + "  ").kind, "cid");
+  assert.equal(parseUrl("cid://" + cid).kind, "cid");
+  assert.equal(Logic.lezChunkHashFromCid(bare.cid), "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5");
+  // Names and Storage CIDs keep their old routes.
+  assert.equal(parseUrl("zebra").kind, "lns");
+  assert.equal(parseUrl("lns://chunktech").kind, "lns");
+  assert.equal(parseUrl("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA").ok, false);
+  const mainQml = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "qml", "Main.qml"), "utf8");
+  assert.ok(mainQml.includes('parsed.kind === "cid" && Logic.lezChunkHashFromCid(parsed.cid)'));
+});

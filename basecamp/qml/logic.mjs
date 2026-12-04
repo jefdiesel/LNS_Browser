@@ -1009,6 +1009,14 @@ export function parseUrl(raw) {
     return res;
   }
 
+  // A bare lez-chunk CID (as ChunkTech shows it, `z…`) opens that file on LEZ: the CID names the
+  // manifest transaction, which pins the Merkle root and the file's SHA-256, so it checks itself.
+  {
+    const sep = s.search(/[/?#]/);
+    const head = sep === -1 ? s : s.slice(0, sep);
+    if (lezChunkHashFromCid(head)) return parseUrl("cid://" + s);
+  }
+
   let body = s;
   if (/^lns:\/\//i.test(body)) body = body.slice(6);
   else if (/^lns:/i.test(body)) body = body.slice(4);
