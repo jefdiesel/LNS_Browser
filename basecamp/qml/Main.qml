@@ -1394,7 +1394,7 @@ Item {
         }
         var dls = activeTabDownloads
         for (var i = 0; i < dls.length; i++) {
-            if (dls[i] && dls[i].href === s && (dls[i].cid || dls[i].path || dls[i].chunk_handle)) {
+            if (dls[i] && dls[i].href === s && (dls[i].cid || dls[i].path)) {
                 requestNativeDownload(dls[i])
                 return
             }
@@ -1403,19 +1403,9 @@ Item {
     }
 
     // Security (Finding 13): Downloads always show a one-click confirmation banner displaying
-    // the real validated filename, CID (or lez-chunk handle/root), and pinned SHA-256 before writing to ~/Downloads.
+    // the real validated filename, CID, source, and pinned SHA-256 before writing to ~/Downloads.
     function requestNativeDownload(item) {
         if (!item) return
-        if (item.chunk_handle || item.chunkHandle) {
-            var prepChunk = Logic.prepareDownloadConfirmation(item, downloadsDir, "", item.sha256 || "")
-            if (!prepChunk.ok) {
-                problem = prepChunk.error
-                return
-            }
-            problem = ""
-            pendingDownload = prepChunk
-            return
-        }
         var cid = String(item.cid || "")
         var relPath = String(item.path || "")
         var pinnedSha = String(item.sha256 || Logic.findPinnedSha256(cid, relPath, activeTab ? activeTab.pageData : null) || "")
@@ -1450,43 +1440,26 @@ Item {
         var req = pendingDownload
         if (!req) return
         pendingDownload = null
+        var isLez = req.source === "LEZ" || Boolean(Logic.lezChunkHashFromCid(req.cid))
         downloadBanner = {
             cid: req.cid || "",
-            chunkHandle: req.chunkHandle || "",
             relPath: req.relPath,
             filename: req.filename,
             pinnedSha256: req.sha256,
+            source: isLez ? "LEZ" : "Logos Storage",
             path: req.path,
             status: "Downloading...",
-            message: req.isLezChunk
+            message: isLez
                 ? ("Fetching & verifying " + req.filename + " on LEZ (lez-chunk)...")
                 : ("Fetching & verifying " + req.filename + " through LNS Browser Core..."),
             active: true,
             verified: false,
             failed: false,
         }
-        if (req.isLezChunk) {
-            callCore(
-                "lns_browser_core",
-                "download_lez_chunk_file",
-                [req.chunkHandle, req.chunkProgram || "", req.root, req.sha256, req.filename],
-                function(info) {
-                    if (info && info.done) {
-                        onNativeDownloadFinished(true, info.filename || req.filename, info.path || req.path, !!info.verified, "Saved & verified " + (info.filename || req.filename) + " from LEZ to " + (info.path || "~/Downloads"))
-                    } else {
-                        onNativeDownloadFinished(false, req.filename, "", false, "This file failed its check on LEZ: unexpected download reply.")
-                    }
-                },
-                function(errMsg) {
-                    onNativeDownloadFinished(false, req.filename, "", false, String(errMsg || "This file failed its check on LEZ"))
-                },
-                90000
-            )
-            return
-        }
         startCoreDownload(req.cid, req.sha256, req.relPath, req.filename, function(info) {
             if (info && info.done) {
-                onNativeDownloadFinished(true, info.filename || req.filename, info.path || req.path, !!info.verified, "Saved & verified " + (info.filename || req.filename) + " to " + (info.path || "~/Downloads"))
+                var fromLabel = (info.source === "LEZ" || isLez) ? " from LEZ" : ""
+                onNativeDownloadFinished(true, info.filename || req.filename, info.path || req.path, !!info.verified, "Saved & verified " + (info.filename || req.filename) + fromLabel + " to " + (info.path || "~/Downloads"))
             } else if (info) {
                 downloadBanner = Object.assign({}, downloadBanner, {
                     path: info.path || req.path,
@@ -1524,7 +1497,7 @@ Item {
     }
 
     // ── Dispatch Helpers (Native Static Profile Tab) ─────────────────────
-    function dispatchStorageError(tabId, navSeq, cid, path, message) {
+    function dispatchStorageError(tabId, navSeq, cid, path, message, extra) {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
         if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
@@ -1533,22 +1506,13 @@ Item {
             badgeExpanded = false
             badgeShrinkTimer.stop()
         }
-        replaceTabAt(idx, Logic.errorTabState(tabs[idx], cid, path, message))
-    }
-
-    function dispatchLezChunkError(tabId, navSeq, handle, path, message) {
-        var idx = findTabIndexById(tabId)
-        if (idx === -1) return
-        if (navSeq !== -1 && tabs[idx].navSeq !== navSeq) return
-        if (Logic.isTransientBusyNotice(notice)) notice = ""
-        if (idx === activeTabIndex) {
-            badgeExpanded = false
-            badgeShrinkTimer.stop()
+        var ex = extra && typeof extra === "object" ? extra : null
+        var msg = String(message || "").trim()
+        if (ex && ex.isLezChunk) {
+            var prefix = "This file failed its check on LEZ"
+            msg = msg.indexOf(prefix) === 0 ? msg : (msg ? (prefix + ": " + msg) : prefix)
         }
-        var rawMsg = String(message || "").trim()
-        var prefix = "This file failed its check on LEZ"
-        var fullMsg = rawMsg.indexOf(prefix) === 0 ? rawMsg : (rawMsg ? (prefix + ": " + rawMsg) : prefix)
-        replaceTabAt(idx, Logic.errorTabState(tabs[idx], "", path || "/", fullMsg, { isLezChunk: true, chunkHandle: handle || "" }))
+        replaceTabAt(idx, Logic.errorTabState(tabs[idx], cid, path, msg, ex))
     }
 
     function dispatchNotFound(tabId, navSeq, requestedPath, siteBase, singlePage) {
@@ -1612,10 +1576,18 @@ Item {
         var pdDownloads = (meta && meta.downloads && meta.downloads.length > 0)
             ? Logic.toArray(meta.downloads)
             : Logic.toArray(patchedDoc && patchedDoc.downloads)
+        var pdCid = (meta && meta.cid) ? meta.cid : ""
+        var pdRootCid = (meta && (meta.root_cid || meta.cid)) ? (meta.root_cid || meta.cid) : (t.rootCid || "")
+        var pdMode = (meta && meta.mode) ? meta.mode : (t.mode || "single")
+        var pdSource = (meta && meta.source) ? String(meta.source) : (
+            (Logic.lezChunkHashFromCid(pdCid) || (meta && meta.lezChunkInfo)) ? "LEZ"
+            : (pdMode === "onchain-page" ? "LEZ" : "Logos Storage")
+        )
         var pd = {
-            mode: (meta && meta.mode) ? meta.mode : (t.mode || "single"),
-            cid: (meta && meta.cid) ? meta.cid : "",
-            root_cid: (meta && (meta.root_cid || meta.cid)) ? (meta.root_cid || meta.cid) : (t.rootCid || ""),
+            mode: pdMode,
+            source: pdSource,
+            cid: pdCid,
+            root_cid: pdRootCid,
             sha256: (meta && meta.sha256) ? meta.sha256 : "",
             root_sha256: (meta && (meta.root_sha256 || meta.sha256)) ? (meta.root_sha256 || meta.sha256) : (t.rootSha256 || ""),
             verified: verified,
@@ -1632,6 +1604,7 @@ Item {
             lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
             title: pageTitle,
             mode: pd.mode,
+            source: pd.source,
             rootCid: pd.root_cid,
             rootSha256: pd.root_sha256,
             verified: verified,
@@ -1656,7 +1629,7 @@ Item {
             badgeExpanded = false
             badgeShrinkTimer.stop()
         }
-        if (!isStale && verified && t.kind === "lns" && pd.mode !== "onchain-page" && pd.mode !== "lez-chunk" && pd.root_cid && Logic.isValidSha256(pd.root_sha256)) {
+        if (!isStale && verified && t.kind === "lns" && pd.mode !== "onchain-page" && !Logic.lezChunkHashFromCid(pd.root_cid) && pd.root_cid && Logic.isValidSha256(pd.root_sha256)) {
             var siteRec = Logic.normalizeVerifiedSiteRecord({
                 name: t.host,
                 root_cid: pd.root_cid,
@@ -1680,7 +1653,7 @@ Item {
                 visited_at: Math.floor(Date.now() / 1000)
             })
         }
-        if (updated && pd.mode !== "lez-chunk") {
+        if (updated) {
             queueStaticAssetsForTab(tabId, navSeq, patchedDoc)
         }
     }
@@ -1885,8 +1858,13 @@ Item {
     }
 
     function startCoreDownload(cid, pinnedSha256, relPath, filename, onStarted, onError) {
-        if (!Logic.isValidSha256(pinnedSha256)) {
+        if (!Logic.isEntryPinOk(cid, pinnedSha256)) {
             if (onError) onError("Unverified file skipped: download requires a pinned 64-hex SHA-256 hash.")
+            return
+        }
+        if (Logic.lezChunkHashFromCid(cid)) {
+            // lez-chunk CIDs route strictly to LEZ — never probe or contact Logos Storage.
+            startCoreDownloadWithRoute(cid, pinnedSha256, relPath, filename, onStarted, onError, "lez")
             return
         }
         withStorageRoute(String(cid || ""), function(route) {
@@ -2385,18 +2363,14 @@ Item {
         activeNavSeq = navSeq
         readerSiteBase = parsed.siteBase
 
-        if (parsed.kind === "cid" && Logic.lezChunkHashFromCid(parsed.cid)) {
-            // A lez-chunk CID pins its own file: the manifest transaction it names carries the Merkle
-            // root and the file SHA-256, and the core checks every piece against them.
-            if (parsed.path !== "/" && parsed.path !== "/index.html") {
-                dispatchNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
+        if (parsed.kind === "cid") {
+            if (Logic.lezChunkHashFromCid(parsed.cid)) {
+                // A lez-chunk CID self-verifies via its LEZ manifest tx (Merkle root + file SHA-256)
+                // and goes through the exact same root/folder/manifest/single-file path as any other CID.
+                fetchCidPageNative(tabId, navSeq, parsed.cid, "", parsed.siteBase, parsed.path, "", null, "")
                 return
             }
-            fetchLezChunkPageNative(tabId, navSeq, Logic.lezChunkHashFromCid(parsed.cid), "", parsed.siteBase, null, "")
-            return
-        }
-        if (parsed.kind === "cid") {
-            // Security (Finding 6): Direct cid:// URLs carry no pinned SHA-256 hash; refuse to draw unverified bytes.
+            // Security (Finding 6): Direct Storage cid:// URLs carry no pinned SHA-256 hash; refuse to draw unverified bytes.
             dispatchStorageError(
                 tabId,
                 navSeq,
@@ -2417,8 +2391,12 @@ Item {
             // Security (Round 3 Finding 1): bind the record to the name the user asked for
             // (parsed.name), never the RPC-supplied record.name.
             var info = Logic.extractSiteInfo(record, parsed.name)
+            if (info.chunkError) {
+                dispatchStorageError(tabId, navSeq, info.cid || "", parsed.path, "This file failed its check on LEZ: " + info.chunkError, { isLezChunk: true })
+                return
+            }
             if (info.hasSite) {
-                if (!Logic.isValidSha256(info.sha256)) {
+                if (!Logic.isEntryPinOk(info.cid, info.sha256)) {
                     dispatchStorageError(
                         tabId,
                         navSeq,
@@ -2432,23 +2410,6 @@ Item {
                 pubName = parsed.name
                 readerSiteInfo = info
                 fetchCidPageNative(tabId, navSeq, info.cid, info.sha256, parsed.siteBase, parsed.path, info.siteType, info, parsed.name)
-                return
-            }
-
-            // Files stored permanently on LEZ via `lez-chunk` (`chunk` LNS record; no Storage needed)
-            if (info.chunkError) {
-                dispatchLezChunkError(tabId, navSeq, info.chunkHandle || "", parsed.path, "This file failed its check on LEZ: " + info.chunkError)
-                return
-            }
-            if (info.hasChunk) {
-                cacheRecordAvatarIfPresent(parsed.name, info)
-                pubName = parsed.name
-                readerSiteInfo = info
-                if (parsed.path !== "/" && parsed.path !== "/index.html") {
-                    dispatchNotFound(tabId, navSeq, parsed.path, parsed.siteBase, true)
-                    return
-                }
-                fetchLezChunkPageNative(tabId, navSeq, info.chunkHandle, info.chunkProgram, parsed.siteBase, info, parsed.name)
                 return
             }
 
@@ -2470,24 +2431,15 @@ Item {
                             dispatchStorageError(tabId, navSeq, "", parsed.path, "Invalid on-chain lns-links/1 list: " + parsedRoot.error)
                             return
                         }
-                        if (storageBackend === "basecamp" && !basecampStorageReady) {
-                            dispatchStorageError(tabId, navSeq, "", parsed.path, root.storageStartingMessage)
-                            if (!basecampStorageStarting) startBasecampStorage()
-                            return
-                        }
-                        if (storageBackend === "none") {
-                            dispatchStorageError(tabId, navSeq, "", parsed.path, "On-chain links list requires Basecamp's Storage module or an external Storage node.")
-                            return
-                        }
                         readerSiteInfo = info
-                        if (storageBackend === "basecamp") {
+                        if (storageBackend === "basecamp" && basecampStorageReady) {
                             connectStoragePeers(function() {
                                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                                 startLinksWalk(tabId, navSeq, parsedRoot, parsed.siteBase, parsed.path, "", Logic.sha256HexUtf8(pg.text), true, info)
                             })
                             return
                         }
-                        dispatchStorageError(tabId, navSeq, "", parsed.path, "On-chain links list in static mode requires Basecamp's built-in Storage module.")
+                        startLinksWalk(tabId, navSeq, parsedRoot, parsed.siteBase, parsed.path, "", Logic.sha256HexUtf8(pg.text), true, info)
                         return
                     }
 
@@ -2528,21 +2480,129 @@ Item {
     }
 
     function fetchCidPageNative(tabId, navSeq, cid, expectedSha256, siteBase, path, siteType, siteInfoObj, requestedName) {
-        if (!Logic.isValidSha256(expectedSha256)) {
+        var expLower = String(expectedSha256 || "").trim().toLowerCase()
+        var isLezCid = Boolean(Logic.lezChunkHashFromCid(cid))
+        if (!Logic.isEntryPinOk(cid, expLower)) {
             dispatchStorageError(tabId, navSeq, cid, path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
             return
         }
-        var expLower = String(expectedSha256).trim().toLowerCase()
         var reqPath = path || "/"
+        var chunkProgram = (siteInfoObj && siteInfoObj.chunkProgram) ? String(siteInfoObj.chunkProgram) : ""
         // Security (Round 3 Finding 1): the last verified version is looked up ONLY by the LNS name
         // the user navigated to (parsed.name), never by anything the RPC returned.
         var savedSite = requestedName
             ? Logic.getLastVerifiedSiteForName(lastVerifiedSites, requestedName)
             : null
-        var canTryStale = Logic.hasDifferentVerifiedRoot(savedSite, expLower)
+        var canTryStale = !isLezCid && Logic.hasDifferentVerifiedRoot(savedSite, expLower)
 
-        if (storageBackend === "basecamp") {
-            if (!basecampStorageReady) {
+        if (storageBackend === "http" && storageApiInput.trim() !== "" && !(isLezCid && chunkProgram !== "")) {
+            if (isLezCid) {
+                setLoadStage(tabId, navSeq, { step: "lez_chunk", file: requestedName || Logic.shortHash(cid, 10, 6) })
+            }
+            var runHttpFetch = function(showingStale) {
+                var vpW = String(currentViewportWidth())
+                callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, mediaSchemeParam], function(data) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    var verifiedHttp = !!(data && !data.not_found && data.verified && (data.render_tree || (data.kind === "binary" && data.can_save && Logic.isEntryPinOk(data.cid || cid, data.sha256))))
+                    // Security (Round 3 Finding 2): a verified new version replaces the cached older one
+                    // under a fresh navSeq, so a late render of the older version cannot overwrite it.
+                    var outSeq = navSeq
+                    if (showingStale && verifiedHttp) {
+                        outSeq = startFreshNavSeqForTab(tabId, { rawHtml: "" })
+                        if (outSeq < 0) return
+                    }
+                    if (data && data.not_found) {
+                        dispatchNotFound(tabId, navSeq, data.path || reqPath, siteBase, !!data.single_page)
+                        return
+                    }
+                    if (data && data.render_tree && data.verified) {
+                        var imgMap = Logic.createSafeMap()
+                        if (data.image_data_map && typeof data.image_data_map === "object") {
+                            var iKeys = Object.keys(data.image_data_map)
+                            for (var ii = 0; ii < iKeys.length; ii++) {
+                                Logic.safeMapSet(imgMap, iKeys[ii], data.image_data_map[iKeys[ii]])
+                            }
+                        }
+                        var dataSource = String(data.source || (Logic.lezChunkHashFromCid(data.cid || cid) ? "LEZ" : "Logos Storage"))
+                        attachNativeStaticPage(tabId, outSeq, data.render_tree, {
+                            mode: data.mode || "single",
+                            source: dataSource,
+                            title: data.title || "",
+                            cid: data.cid || cid,
+                            root_cid: data.root_cid || cid,
+                            sha256: data.sha256 || "",
+                            root_sha256: data.root_sha256 || "",
+                            verified: true,
+                            onChainVerified: false,
+                            skippedUnverified: Number(data.skipped_unverified || 0),
+                            files: Logic.toArray(data.files),
+                            downloads: Logic.toArray(data.downloads),
+                            rawHtml: data.raw_html || "",
+                            stylesheetsMap: data.stylesheets_map || Logic.createSafeMap(),
+                            imageDataMap: imgMap,
+                            lezChunkInfo: data.lez_chunk || null,
+                        }, siteInfoObj)
+                        // The HTTP Storage backend is always a direct fetch; LEZ content is not fetched via Storage.
+                        if (dataSource !== "LEZ") {
+                            noteFetchRoute(tabId, outSeq, "direct")
+                        }
+                    } else if (data && data.kind === "binary" && data.can_save && data.verified && Logic.isEntryPinOk(data.cid || cid, data.sha256)) {
+                        var binName = Logic.sanitizeFilenameDisplay(data.filename || "download.bin") || "download.bin"
+                        var binCid = String(data.cid || cid)
+                        var binSha = String(data.sha256 || "").trim().toLowerCase()
+                        var binSource = String(data.source || (Logic.lezChunkHashFromCid(binCid) ? "LEZ" : "Logos Storage"))
+                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
+                        if (binSource !== "LEZ") noteFetchRoute(tabId, outSeq, "direct")
+                        renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
+                            mode: data.mode || "links",
+                            source: binSource,
+                            title: binName,
+                            cid: binCid,
+                            root_cid: data.root_cid || cid,
+                            sha256: binSha,
+                            root_sha256: data.root_sha256 || expLower,
+                            verified: true,
+                            onChainVerified: false,
+                            siteBase: siteBase,
+                            path: data.path || reqPath,
+                            files: Logic.toArray(data.files),
+                            lezChunkInfo: data.lez_chunk || null,
+                        }, siteInfoObj)
+                    } else if (showingStale) {
+                        var sIdx = findTabIndexById(tabId)
+                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
+                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], "verification_failed", "Core did not confirm SHA-256 verification."))
+                        }
+                    } else {
+                        dispatchStorageError(tabId, navSeq, cid, reqPath, "Unverified file skipped — core did not confirm SHA-256 verification.", isLezCid ? { isLezChunk: true } : null)
+                    }
+                }, function(err) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (showingStale) {
+                        var sIdx = findTabIndexById(tabId)
+                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
+                            var failKind = Logic.isNonRetryableStorageError(err) ? "verification_failed" : "failed"
+                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], failKind, String(err || "")))
+                        }
+                        return
+                    }
+                    dispatchStorageError(tabId, navSeq, cid, reqPath, err, isLezCid ? { isLezChunk: true } : null)
+                }, 90000)
+            }
+            if (canTryStale && bridgeReady) {
+                tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
+                    runHttpFetch(false)
+                }, false, siteType || "", function() {
+                    runHttpFetch(true)
+                })
+                return
+            }
+            runHttpFetch(false)
+            return
+        }
+
+        if (storageBackend === "basecamp" || isLezCid) {
+            if (!isLezCid && !basecampStorageReady) {
                 if (canTryStale && bridgeReady) {
                     // Round 3 Finding 7: show the cached older version now and start the background
                     // fetch of the newer one as soon as the Storage node is ready (Retry stays visible).
@@ -2556,10 +2616,12 @@ Item {
                 if (!basecampStorageStarting) startBasecampStorage()
                 return
             }
-            var cachedRoot = Logic.getCachedLinksEntry(linksCache, cid, expLower)
-            if (cachedRoot.hit) {
-                startLinksWalk(tabId, navSeq, cachedRoot.list, siteBase, reqPath, cid, cachedRoot.sha256, true, siteInfoObj)
-                return
+            if (Logic.isValidSha256(expLower)) {
+                var cachedRoot = Logic.getCachedLinksEntry(linksCache, cid, expLower)
+                if (cachedRoot.hit) {
+                    startLinksWalk(tabId, navSeq, cachedRoot.list, siteBase, reqPath, cid, cachedRoot.sha256, true, siteInfoObj)
+                    return
+                }
             }
             var startForegroundFetch = function(skipDisk) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
@@ -2567,6 +2629,7 @@ Item {
                     purpose: siteType === "links" ? "links_dir" : "page",
                     siteType: siteType || "",
                     requestedPath: reqPath,
+                    chunkProgram: chunkProgram,
                     attempt: 0,
                     skipDiskCache: !!skipDisk
                 })
@@ -2594,159 +2657,12 @@ Item {
             startForegroundFetch(false)
             return
         }
-        if (storageBackend === "http" && storageApiInput.trim() !== "") {
-            var runHttpFetch = function(showingStale) {
-                var vpW = String(currentViewportWidth())
-                callCore("lns_browser_core", "fetch_static_site", [cid, expLower, siteBase, reqPath, vpW, mediaSchemeParam], function(data) {
-                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                    var verifiedHttp = !!(data && !data.not_found && data.verified && (data.render_tree || (data.kind === "binary" && data.can_save && Logic.isValidSha256(data.sha256))))
-                    // Security (Round 3 Finding 2): a verified new version replaces the cached older one
-                    // under a fresh navSeq, so a late render of the older version cannot overwrite it.
-                    var outSeq = navSeq
-                    if (showingStale && verifiedHttp) {
-                        outSeq = startFreshNavSeqForTab(tabId, { rawHtml: "" })
-                        if (outSeq < 0) return
-                    }
-                    if (data && data.not_found) {
-                        dispatchNotFound(tabId, navSeq, data.path || reqPath, siteBase, !!data.single_page)
-                        return
-                    }
-                    if (data && data.kind === "binary" && data.can_save && data.verified && Logic.isValidSha256(data.sha256)) {
-                        var binName = Logic.sanitizeFilenameDisplay(data.filename || "download.bin") || "download.bin"
-                        var binCid = String(data.cid || cid)
-                        var binSha = String(data.sha256).trim().toLowerCase()
-                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
-                        noteFetchRoute(tabId, outSeq, "direct")
-                        renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
-                            mode: data.mode || "links",
-                            title: binName,
-                            cid: binCid,
-                            root_cid: data.root_cid || cid,
-                            sha256: binSha,
-                            root_sha256: data.root_sha256 || expLower,
-                            verified: true,
-                            onChainVerified: false,
-                            siteBase: siteBase,
-                            path: data.path || reqPath,
-                            files: Logic.toArray(data.files),
-                        }, siteInfoObj)
-                        return
-                    }
-                    if (data && data.render_tree && data.verified) {
-                        attachNativeStaticPage(tabId, outSeq, data.render_tree, {
-                            mode: data.mode || "single",
-                            title: data.title || "",
-                            cid: data.cid || cid,
-                            root_cid: data.root_cid || cid,
-                            sha256: data.sha256 || "",
-                            root_sha256: data.root_sha256 || "",
-                            verified: true,
-                            onChainVerified: false,
-                            skippedUnverified: Number(data.skipped_unverified || 0),
-                            files: Logic.toArray(data.files),
-                            rawHtml: data.raw_html || "",
-                            stylesheetsMap: data.stylesheets_map || Logic.createSafeMap(),
-                        }, siteInfoObj)
-                        // The HTTP Storage backend is always a direct fetch.
-                        noteFetchRoute(tabId, outSeq, "direct")
-                    } else if (showingStale) {
-                        var sIdx = findTabIndexById(tabId)
-                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
-                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], "verification_failed", "Core did not confirm SHA-256 verification."))
-                        }
-                    } else {
-                        dispatchStorageError(tabId, navSeq, cid, reqPath, "Unverified file skipped — core did not confirm SHA-256 verification.")
-                    }
-                }, function(err) {
-                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                    if (showingStale) {
-                        var sIdx = findTabIndexById(tabId)
-                        if (sIdx !== -1 && tabs[sIdx].navSeq === navSeq && tabs[sIdx].staleVersion) {
-                            var failKind = Logic.isNonRetryableStorageError(err) ? "verification_failed" : "failed"
-                            replaceTabAt(sIdx, Logic.keepStaleOnUpdateFailureTabState(tabs[sIdx], failKind, String(err || "")))
-                        }
-                        return
-                    }
-                    dispatchStorageError(tabId, navSeq, cid, reqPath, err)
-                }, 65000)
-            }
-            if (canTryStale && bridgeReady) {
-                tryRenderCachedStaleVersion(tabId, navSeq, savedSite, cid, expLower, siteBase, reqPath, siteInfoObj, function() {
-                    runHttpFetch(false)
-                }, false, siteType || "", function() {
-                    runHttpFetch(true)
-                })
-                return
-            }
-            runHttpFetch(false)
-            return
-        }
+
         if (storageBackend === "checking") {
             dispatchStorageError(tabId, navSeq, cid, reqPath, "Logos Storage is still initializing. Wait a moment and click Retry.")
             return
         }
         dispatchStorageError(tabId, navSeq, cid, reqPath, "No Logos Storage module is installed in Basecamp and no external Storage node is configured.")
-    }
-
-    function fetchLezChunkPageNative(tabId, navSeq, handle, programId, siteBase, siteInfoObj, requestedName) {
-        var cleanHandle = String(handle || "").trim().toLowerCase()
-        if (!Logic.isValidSha256(cleanHandle)) {
-            dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", "This file failed its check on LEZ: invalid 64-hex handle.")
-            return
-        }
-        setLoadStage(tabId, navSeq, { step: "lez_chunk", file: requestedName || Logic.shortHash(cleanHandle, 10, 6) })
-        var vpW = String(currentViewportWidth())
-        callCore(
-            "lns_browser_core",
-            "fetch_lez_chunk_page",
-            [cleanHandle, String(programId || ""), String(siteBase || ""), vpW, mediaSchemeParam],
-            function(data) {
-                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                if (!data || !data.verified || !data.render_tree) {
-                    dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", "This file failed its check on LEZ: core did not confirm verification.")
-                    return
-                }
-                var imgMap = Logic.createSafeMap()
-                if (data.image_data_map && typeof data.image_data_map === "object") {
-                    var iKeys = Object.keys(data.image_data_map)
-                    for (var i = 0; i < iKeys.length; i++) {
-                        Logic.safeMapSet(imgMap, iKeys[i], data.image_data_map[iKeys[i]])
-                    }
-                }
-                attachNativeStaticPage(tabId, navSeq, data.render_tree, {
-                    mode: "lez-chunk",
-                    title: data.title || "",
-                    cid: "",
-                    root_cid: "",
-                    sha256: data.file_sha256 || data.sha256 || "",
-                    root_sha256: data.root || "",
-                    verified: true,
-                    onChainVerified: false,
-                    skippedUnverified: Number((data.render_tree && data.render_tree.skipped_unverified) || 0),
-                    files: [],
-                    downloads: Logic.toArray(data.downloads),
-                    rawHtml: data.raw_html || "",
-                    stylesheetsMap: Logic.createSafeMap(),
-                    imageDataMap: imgMap,
-                    lezChunkInfo: {
-                        handle: String(data.handle || cleanHandle),
-                        root: String(data.root || ""),
-                        file_sha256: String(data.file_sha256 || data.sha256 || ""),
-                        size: Number(data.size || 0),
-                        pieces: Number(data.pieces || 0),
-                        mime: String(data.mime || ""),
-                        filename: String(data.filename || ""),
-                        program_id: String(data.program_id || programId || ""),
-                        from_cache: !!data.from_cache
-                    }
-                }, siteInfoObj)
-            },
-            function(err) {
-                if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
-                dispatchLezChunkError(tabId, navSeq, cleanHandle, "/", err)
-            },
-            90000
-        )
     }
 
     // ── Cached Last Verified Version (Stale-While-Revalidate) & Retries ──
@@ -3075,12 +2991,14 @@ Item {
                 handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Folder nesting exceeds limit", true)
                 return
             }
-            if (!Logic.isValidSha256(step.sha256)) {
+            if (!Logic.isEntryPinOk(step.cid, step.sha256)) {
                 handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Unverified file skipped — subfolder has no pinned SHA-256 hash.", true)
                 return
             }
             walk.stepIndex = step.nextIndex
-            var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+            var cachedSub = Logic.isValidSha256(step.sha256)
+                ? Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                : { hit: false }
             if (cachedSub.hit) {
                 advanceBackgroundLinksWalk(bg, cachedSub.list)
                 return
@@ -3088,7 +3006,7 @@ Item {
             bg.attempt = 0
             bg.nextFetch = {
                 cid: step.cid,
-                expectedSha256: step.sha256,
+                expectedSha256: step.sha256 || "",
                 path: bg.requestedPath,
                 manifestFiles: null,
                 opts: {
@@ -3098,10 +3016,10 @@ Item {
                     bgUpdate: bg
                 }
             }
-            startBasecampDownload(bg.tabId, bg.navSeq, step.cid, step.sha256, bg.siteBase, bg.requestedPath, null, true, bg.nextFetch.opts)
+            startBasecampDownload(bg.tabId, bg.navSeq, step.cid, step.sha256 || "", bg.siteBase, bg.requestedPath, null, true, bg.nextFetch.opts)
             return
         }
-        if (!Logic.isValidSha256(step.entry.sha256)) {
+        if (!Logic.isEntryPinOk(step.entry.cid, step.entry.sha256)) {
             handleBackgroundUpdateFailure({ tabId: bg.tabId, navSeq: bg.navSeq, bgUpdate: bg }, "Unverified file skipped — entry has no pinned SHA-256 hash.", true)
             return
         }
@@ -3110,10 +3028,11 @@ Item {
             var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p><p><a href=\"cid://" + step.entry.cid + "\" download=\"" + Logic.escapeHtml(step.entry.name) + "\">Download " + Logic.escapeHtml(step.entry.name) + "</a></p></body></html>"
             swapInVerifiedBackgroundUpdate(bg, binHtml, {
                 mode: "links",
+                source: Logic.lezChunkHashFromCid(step.entry.cid) ? "LEZ" : "Logos Storage",
                 title: step.entry.name,
                 cid: step.entry.cid,
                 root_cid: bg.targetRootCid,
-                sha256: step.entry.sha256.toLowerCase(),
+                sha256: String(step.entry.sha256 || "").toLowerCase(),
                 root_sha256: bg.targetRootSha,
                 verified: true,
                 onChainVerified: false,
@@ -3210,14 +3129,14 @@ Item {
                     dispatchNotFound(bg.tabId, bg.navSeq, wantPath, bg.siteBase, false)
                     return
                 }
-                if (!Logic.isValidSha256(entry.sha256)) {
+                if (!Logic.isEntryPinOk(entry.cid, entry.sha256)) {
                     handleBackgroundUpdateFailure(dl, "Unverified file skipped — manifest entry has no pinned SHA-256 hash.", true)
                     return
                 }
                 bg.attempt = 0
                 bg.nextFetch = {
                     cid: entry.cid,
-                    expectedSha256: entry.sha256,
+                    expectedSha256: entry.sha256 || "",
                     path: wantPath,
                     manifestFiles: filesList,
                     opts: {
@@ -3229,7 +3148,7 @@ Item {
                         bgUpdate: bg
                     }
                 }
-                startBasecampDownload(bg.tabId, bg.navSeq, entry.cid, entry.sha256, bg.siteBase, wantPath, filesList, true, bg.nextFetch.opts)
+                startBasecampDownload(bg.tabId, bg.navSeq, entry.cid, entry.sha256 || "", bg.siteBase, wantPath, filesList, true, bg.nextFetch.opts)
                 return
             }
             if (bg.requestedPath && bg.requestedPath !== "/" && bg.requestedPath !== "/index.html") {
@@ -3245,6 +3164,7 @@ Item {
         }
         swapInVerifiedBackgroundUpdate(bg, text, {
             mode: dl.fromLinks ? "links" : (dl.manifestFiles ? "manifest" : "single"),
+            source: dl.source || (Logic.lezChunkHashFromCid(dl.cid) ? "LEZ" : "Logos Storage"),
             title: dl.folderTitle || "",
             cid: dl.cid,
             root_cid: bg.targetRootCid,
@@ -3254,7 +3174,8 @@ Item {
             onChainVerified: false,
             siteBase: bg.siteBase,
             path: dl.path,
-            files: dl.manifestFiles || []
+            files: dl.manifestFiles || [],
+            lezChunkInfo: dl.lezChunkInfo || null,
         })
     }
 
@@ -3425,9 +3346,7 @@ Item {
             if (!cur || cur.navSeq !== navSeq) return
             var patched = Logic.patchStaticDocAssets(doc, cur.imageDataMap, cur.fontUrlMap)
             patchTabById(tabId, { staticDoc: patched })
-            if (cur.mode !== "lez-chunk") {
-                queueStaticAssetsForTab(tabId, navSeq, patched)
-            }
+            queueStaticAssetsForTab(tabId, navSeq, patched)
         }, function() {}, 15000)
     }
 
@@ -3491,18 +3410,20 @@ Item {
                 dispatchStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, "Folder nesting exceeds limit")
                 return
             }
-            if (!Logic.isValidSha256(step.sha256)) {
+            if (!Logic.isEntryPinOk(step.cid, step.sha256)) {
                 activeWalk = null
                 dispatchStorageError(walk.tabId, walk.navSeq, step.cid, walk.requestedPath, "Unverified file skipped — subfolder has no pinned SHA-256 hash.")
                 return
             }
             walk.stepIndex = step.nextIndex
-            var cachedSub = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+            var cachedSub = Logic.isValidSha256(step.sha256)
+                ? Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                : { hit: false }
             if (cachedSub.hit) {
                 advanceLinksWalk(cachedSub.list)
                 return
             }
-            startBasecampDownload(walk.tabId, walk.navSeq, step.cid, step.sha256, walk.siteBase, walk.requestedPath, null, walk.rootVerified, {
+            startBasecampDownload(walk.tabId, walk.navSeq, step.cid, step.sha256 || "", walk.siteBase, walk.requestedPath, null, walk.rootVerified, {
                 purpose: "links_dir",
                 requestedPath: walk.requestedPath,
                 stagePath: "/" + walk.segments.slice(0, walk.stepIndex).join("/")
@@ -3513,19 +3434,21 @@ Item {
         // 0.4.13: warm the rest of this folder (and the site's root folder) for the next click.
         pendingPrewarm = { tabId: walk.tabId, navSeq: walk.navSeq, lists: [list, activeRootList] }
         runPendingPrewarm()
-        if (!Logic.isValidSha256(step.entry.sha256)) {
+        if (!Logic.isEntryPinOk(step.entry.cid, step.entry.sha256)) {
             dispatchStorageError(walk.tabId, walk.navSeq, step.entry.cid, step.resolvedPath, "Unverified file skipped — entry has no pinned SHA-256 hash.")
             return
         }
         var sidebarFiles = folderEntriesToSidebar(step.canonicalDir, step.folderEntries)
         if (Logic.isBinaryDownloadPath(step.resolvedPath)) {
+            var binSource = Logic.lezChunkHashFromCid(step.entry.cid) ? "LEZ" : "Logos Storage"
             var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p><p><a href=\"cid://" + step.entry.cid + "\" download=\"" + Logic.escapeHtml(step.entry.name) + "\">Download " + Logic.escapeHtml(step.entry.name) + "</a></p></body></html>"
             renderHtmlStatic(walk.tabId, walk.navSeq, binHtml, Logic.createSafeMap(), {
                 mode: "links",
+                source: binSource,
                 title: step.entry.name,
                 cid: step.entry.cid,
                 root_cid: walk.rootCid,
-                sha256: step.entry.sha256,
+                sha256: step.entry.sha256 || "",
                 root_sha256: walk.rootSha256,
                 verified: walk.rootVerified,
                 onChainVerified: false,
@@ -3535,7 +3458,7 @@ Item {
             }, walk.siteInfo)
             return
         }
-        startBasecampDownload(walk.tabId, walk.navSeq, step.entry.cid, step.entry.sha256, walk.siteBase, step.resolvedPath, sidebarFiles, walk.rootVerified, {
+        startBasecampDownload(walk.tabId, walk.navSeq, step.entry.cid, step.entry.sha256 || "", walk.siteBase, step.resolvedPath, sidebarFiles, walk.rootVerified, {
             purpose: "page",
             fromLinks: true,
             rootCid: walk.rootCid,
@@ -3918,7 +3841,8 @@ Item {
         var extra = opts || {}
         var purpose = extra.purpose || "page"
         var expLower = String(expectedSha256 || "").trim().toLowerCase()
-        if (!Logic.isValidSha256(expLower)) {
+        var isLezCid = Boolean(Logic.lezChunkHashFromCid(cid))
+        if (!Logic.isEntryPinOk(cid, expLower)) {
             if (purpose === "asset" && extra.task) {
                 noteSkippedUnverifiedAsset(tabId, navSeq)
                 failPrefetchTask(extra.task)
@@ -3932,12 +3856,12 @@ Item {
             dispatchStorageError(tabId, navSeq, cid, extra.requestedPath || path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
             return
         }
-        // Per-asset byte caps (Finding 16)
+        // Per-asset byte caps (Finding 16; lez-chunk pages/files use the 8 MiB browser cap)
         var maxBytes = 4 * 1024 * 1024
         if (purpose === "links_dir" || purpose === "asset_dir") {
             maxBytes = Logic.MAX_LINKS_LIST_BYTES
         } else if (purpose === "page") {
-            maxBytes = 512 * 1024
+            maxBytes = isLezCid ? (8 * 1024 * 1024) : (512 * 1024)
         } else if (extra.assetKind === "css") {
             maxBytes = 256 * 1024
         } else if (extra.assetKind === "image" && Logic.isSvgPath(path)) {
@@ -3950,6 +3874,12 @@ Item {
             tabId: tabId,
             navSeq: navSeq,
             cid: cid,
+            isLezCid: isLezCid,
+            source: isLezCid ? "LEZ" : "Logos Storage",
+            chunkProgram: String(extra.chunkProgram || (readerSiteInfo && readerSiteInfo.chunkProgram) || ""),
+            contentType: "",
+            filename: "",
+            lezChunkInfo: null,
             sessionId: cid,
             expectedSha256: expLower,
             siteBase: siteBase,
@@ -3979,7 +3909,7 @@ Item {
         }
 
         // Security (Finding 6 & Round 2 New 8): Only coalesce concurrent fetches when tab,
-        // navSeq, CID, purpose, assetKind, AND valid 64-hex expectedSha256 all match identically.
+        // navSeq, CID, purpose, assetKind, AND valid expectedSha256 all match identically.
         // Never overwrite an active same-CID slot for any purpose (`asset`, `asset_dir`, `page`, `links_dir`).
         var checkActiveConflictOrCoalesce = function() {
             var coal = Logic.findCoalesceableDownload(activeDownloads, dl)
@@ -4034,6 +3964,70 @@ Item {
                 return
             }
             if (checkActiveConflictOrCoalesce()) return
+
+            if (isLezCid) {
+                // lez-chunk CID: route strictly to LEZ via fetch_cid_blob — NEVER contact Logos Storage.
+                if (dl.stageFile) setLoadStage(tabId, navSeq, { step: "lez_chunk", file: dl.stageFile })
+                callCore("lns_browser_core", "fetch_cid_blob", [cid, expLower, String(maxBytes), dl.chunkProgram], function(res) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (!res || typeof res.base64 !== "string") {
+                        var badMsg = "This file failed its check on LEZ: empty reply from core."
+                        if (purpose === "asset") { noteSkippedUnverifiedAsset(tabId, navSeq); failAssetDownloadWaiters(dl); return }
+                        if (purpose === "asset_dir") { failDirResolveWaiters(dl.dirWaitKey); return }
+                        if (dl.bgUpdate) { handleBackgroundUpdateFailure(dl, badMsg, true); return }
+                        activeWalk = null
+                        dispatchStorageError(tabId, navSeq, cid, dl.requestedPath || path || "/", badMsg, { isLezChunk: true })
+                        return
+                    }
+                    dl.source = String(res.source || "LEZ")
+                    dl.contentType = String(res.content_type || "")
+                    dl.filename = String(res.filename || "")
+                    dl.lezChunkInfo = res.lez_chunk || null
+                    var bytes = Logic.base64ToBytes(res.base64)
+                    finishBasecampDownloadBytes(dl, bytes, !!res.from_cache)
+                }, function(err) {
+                    if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+                    if (purpose === "asset") {
+                        noteSkippedUnverifiedAsset(tabId, navSeq)
+                        failAssetDownloadWaiters(dl)
+                        return
+                    }
+                    if (purpose === "asset_dir") {
+                        failDirResolveWaiters(dl.dirWaitKey)
+                        return
+                    }
+                    if (dl.bgUpdate) {
+                        handleBackgroundUpdateFailure(dl, String(err || "LEZ fetch failed"), true)
+                        return
+                    }
+                    activeWalk = null
+                    dispatchStorageError(tabId, navSeq, cid, dl.requestedPath || path || "/", err, { isLezChunk: true })
+                }, 90000)
+                return
+            }
+
+            if (storageBackend !== "basecamp" || !basecampStorageReady) {
+                var noStorMsg = storageBackend === "basecamp"
+                    ? root.storageStartingMessage
+                    : "No Logos Storage module is installed in Basecamp and no external Storage node is configured."
+                if (purpose === "asset") {
+                    failAssetDownloadWaiters(dl)
+                    return
+                }
+                if (purpose === "asset_dir") {
+                    failDirResolveWaiters(dl.dirWaitKey)
+                    return
+                }
+                if (dl.bgUpdate) {
+                    handleBackgroundUpdateFailure(dl, noStorMsg, false)
+                    return
+                }
+                activeWalk = null
+                dispatchStorageError(tabId, navSeq, cid, dl.requestedPath || path || "/", noStorMsg)
+                if (storageBackend === "basecamp" && !basecampStorageStarting) startBasecampStorage()
+                return
+            }
+
             ensurePeersThen(tabId, navSeq, function() {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 if (checkActiveConflictOrCoalesce()) return
@@ -4061,8 +4055,9 @@ Item {
             })
         }
 
-        // Check persistent verified on-disk cache strictly by SHA-256 (never by CID alone)
-        if (!extra.skipDiskCache && bridgeReady && (purpose === "page" || purpose === "links_dir" || purpose === "asset_dir")) {
+        // Check persistent verified on-disk cache strictly by SHA-256 (never by CID alone).
+        // lez-chunk CIDs already check the Merkle-root verified disk cache inside fetch_cid_blob.
+        if (!isLezCid && !extra.skipDiskCache && bridgeReady && Logic.isValidSha256(expLower) && (purpose === "page" || purpose === "links_dir" || purpose === "asset_dir")) {
             callCore("lns_browser_core", "cache_get_verified", ["", expLower, "blob"], function(res) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 if (res && res.hit && typeof res.base64 === "string" && res.base64.length > 0) {
@@ -4208,7 +4203,11 @@ Item {
             return
         }
         var actualHash = Logic.sha256HexBytes(allBytes)
-        if (!Logic.isValidSha256(dl.expectedSha256) || actualHash !== dl.expectedSha256.toLowerCase()) {
+        var isLezCid = Boolean(Logic.lezChunkHashFromCid(dl.cid))
+        var pinInvalid = dl.expectedSha256
+            ? (!Logic.isValidSha256(dl.expectedSha256) || actualHash !== dl.expectedSha256.toLowerCase())
+            : !isLezCid
+        if (pinInvalid) {
             if (dl.purpose === "asset") {
                 noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
                 failAssetDownloadWaiters(dl)
@@ -4227,7 +4226,8 @@ Item {
             activeWalk = null
             dispatchStorageError(
                 dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || dl.path || "/",
-                mismatchMsg
+                mismatchMsg,
+                isLezCid ? { isLezChunk: true } : null
             )
             return
         }
@@ -4312,11 +4312,11 @@ Item {
                     dispatchNotFound(dl.tabId, dl.navSeq, wantPath, dl.siteBase, false)
                     return
                 }
-                if (!Logic.isValidSha256(entry.sha256)) {
+                if (!Logic.isEntryPinOk(entry.cid, entry.sha256)) {
                     dispatchStorageError(dl.tabId, dl.navSeq, entry.cid, wantPath, "Unverified file skipped — manifest entry has no pinned SHA-256 hash.")
                     return
                 }
-                startBasecampDownload(dl.tabId, dl.navSeq, entry.cid, entry.sha256, dl.siteBase, wantPath, filesList, verified, {
+                startBasecampDownload(dl.tabId, dl.navSeq, entry.cid, entry.sha256 || "", dl.siteBase, wantPath, filesList, verified, {
                     purpose: "page",
                     rootCid: dl.cid,
                     rootSha256: actualHash,
@@ -4330,14 +4330,16 @@ Item {
             }
         }
 
-        // Persist verified page HTML/Markdown to disk cache (never write unverified bytes)
+        // Persist verified page blob to disk cache (never write unverified bytes)
         if (!fromDiskCache) {
             persistVerifiedBlobToDisk("", allBytes, actualHash, "blob")
         }
 
+        var pageSource = dl.source || (isLezCid ? "LEZ" : "Logos Storage")
         var pageMeta = {
             mode: dl.fromLinks ? "links" : (dl.manifestFiles ? "manifest" : "single"),
-            title: dl.folderTitle || "",
+            source: pageSource,
+            title: dl.folderTitle || Logic.sanitizeFilenameDisplay(dl.filename || "") || "",
             cid: dl.cid,
             root_cid: dl.rootCid || dl.cid,
             sha256: actualHash,
@@ -4346,18 +4348,146 @@ Item {
             onChainVerified: false,
             siteBase: dl.siteBase,
             path: dl.path,
-            files: dl.manifestFiles || []
+            files: dl.manifestFiles || [],
+            lezChunkInfo: dl.lezChunkInfo || null,
         }
+
+        // Unified MIME handling for standalone/single-file and folder-entry blobs (images, SVGs, plain text, binary)
+        var bareMime = String(dl.contentType || "").split(";")[0].trim().toLowerCase()
+        var sniffedRaster = Logic.sniffImageMimeBytes(allBytes)
+        var isDeclaredRaster = bareMime === "image/png" || bareMime === "image/jpeg" || bareMime === "image/gif" || bareMime === "image/webp"
+        var effRasterMime = isDeclaredRaster ? bareMime : ((!bareMime || bareMime === "application/octet-stream") ? sniffedRaster : "")
+
+        if (effRasterMime) {
+            if (isDeclaredRaster && sniffedRaster !== bareMime) {
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", "file bytes do not match declared MIME `" + bareMime + "`", isLezCid ? { isLezChunk: true } : null)
+                return
+            }
+            var dims = Logic.validateImageDimensions(allBytes)
+            if (!dims.ok) {
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", dims.error || "invalid image dimensions", isLezCid ? { isLezChunk: true } : null)
+                return
+            }
+            var imgTitle = Logic.sanitizeFilenameDisplay(dl.filename || "") || ("Image " + dl.cid.slice(0, 12))
+            var escImgTitle = Logic.escapeHtml(imgTitle)
+            var imgWrapHtml = "<!doctype html><html><head><title>" + escImgTitle + "</title><style>body{margin:0;padding:24px;text-align:center;}img{max-width:100%;height:auto;}</style></head><body><img src=\"cid://" + dl.cid + "\" alt=\"" + escImgTitle + "\"></body></html>"
+            var imgB64 = Logic.bytesToBase64(allBytes)
+            callCore("lns_browser_core", "cache_put_verified", ["", imgB64, actualHash, "image"], function(cRes) {
+                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                var imgMap = Logic.createSafeMap()
+                if (cRes && cRes.file_url && String(cRes.file_url).indexOf("file://") === 0) {
+                    Logic.safeMapSet(imgMap, "cid://" + dl.cid, {
+                        file_url: String(cRes.file_url),
+                        natural_width: Number(cRes.width || dims.width || 0) || null,
+                        natural_height: Number(cRes.height || dims.height || 0) || null,
+                    })
+                }
+                renderHtmlStatic(dl.tabId, dl.navSeq, imgWrapHtml, Logic.createSafeMap(), Object.assign({}, pageMeta, {
+                    title: imgTitle,
+                    imageDataMap: imgMap,
+                }), readerSiteInfo)
+            }, function(errMsg) {
+                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", errMsg || "Could not cache image", isLezCid ? { isLezChunk: true } : null)
+            }, 15000)
+            return
+        }
+
+        if (bareMime === "image/svg+xml" || Logic.isSvgPath(dl.path)) {
+            if (allBytes.length > 65536 || !Logic.isSvgBytes(allBytes) || !strictDecoded.ok) {
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", "file bytes are not a valid SVG image (max 64 KiB)", isLezCid ? { isLezChunk: true } : null)
+                return
+            }
+            var svgTitle = Logic.sanitizeFilenameDisplay(dl.filename || "") || ("SVG " + dl.cid.slice(0, 12))
+            var escSvgTitle = Logic.escapeHtml(svgTitle)
+            var svgWrapHtml = "<!doctype html><html><head><title>" + escSvgTitle + "</title><style>body{margin:0;padding:24px;text-align:center;}</style></head><body><img src=\"cid://" + dl.cid + "\" alt=\"" + escSvgTitle + "\"></body></html>"
+            var finishSvg = function(svgPatch) {
+                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                if (!svgPatch || svgPatch.kind !== "svg" || Logic.toArray(svgPatch.ops).length === 0) {
+                    dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", "SVG contains unsafe or unsupported content", isLezCid ? { isLezChunk: true } : null)
+                    return
+                }
+                var svgMap = Logic.createSafeMap()
+                Logic.safeMapSet(svgMap, "cid://" + dl.cid, svgPatch)
+                renderHtmlStatic(dl.tabId, dl.navSeq, svgWrapHtml, Logic.createSafeMap(), Object.assign({}, pageMeta, {
+                    title: svgTitle,
+                    imageDataMap: svgMap,
+                }), readerSiteInfo)
+            }
+            var defaultFill = colorSchemeName === "dark" ? "#e7e2d9" : "#1b1a17"
+            if (bridgeReady) {
+                callCore("lns_browser_core", "parse_svg_bytes", [strictDecoded.text, defaultFill], finishSvg, function() {
+                    finishSvg(Logic.parseStandaloneSvgToNodePatch(strictDecoded.text, defaultFill))
+                }, 8000)
+            } else {
+                finishSvg(Logic.parseStandaloneSvgToNodePatch(strictDecoded.text, defaultFill))
+            }
+            return
+        }
+
+        if (bareMime === "text/plain") {
+            if (!strictDecoded.ok) {
+                dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", "text/plain file is not valid UTF-8", isLezCid ? { isLezChunk: true } : null)
+                return
+            }
+            var txtTitle = Logic.sanitizeFilenameDisplay(dl.filename || "") || ("Text " + dl.cid.slice(0, 12))
+            var txtHtml = "<!doctype html><html><head><title>" + Logic.escapeHtml(txtTitle) + "</title></head><body><pre><code>" + Logic.escapeHtml(strictDecoded.text) + "</code></pre></body></html>"
+            renderHtmlStatic(dl.tabId, dl.navSeq, txtHtml, Logic.createSafeMap(), Object.assign({}, pageMeta, { title: txtTitle }), readerSiteInfo)
+            return
+        }
+
+        var isTextOrMarkup = !bareMime
+            || bareMime === "text/html"
+            || bareMime === "application/xhtml+xml"
+            || bareMime === "text/markdown"
+            || bareMime === "text/x-markdown"
+            || bareMime === "application/json"
+            || bareMime.indexOf("text/") === 0
+        if (!isTextOrMarkup || !strictDecoded.ok) {
+            var rawCandidateName = Logic.sanitizeFilenameDisplay(dl.filename || "")
+            var nameCheck = rawCandidateName ? Logic.validateSaveFilename(rawCandidateName) : { ok: false }
+            var safeBinName = nameCheck.ok ? nameCheck.filename : ("file-" + dl.cid.slice(0, 12) + ".bin")
+            var escBinName = Logic.escapeHtml(safeBinName)
+            var escBinMime = Logic.escapeHtml(bareMime || "application/octet-stream")
+            var dlHref = "cid://" + dl.cid
+            var binCardHtml = "<!doctype html><html><head><title>" + escBinName + "</title><style>"
+                + "body{margin:0;padding:32px 24px;}"
+                + ".card{max-width:640px;margin:0 auto;padding:24px;border:1px solid #8884;border-radius:10px;}"
+                + ".meta{font-family:monospace;font-size:13px;word-break:break-all;}"
+                + ".dlbtn{display:inline-block;margin-top:12px;padding:10px 16px;border-radius:6px;background:#1e66f5;color:#ffffff;text-decoration:none;font-weight:600;}"
+                + "</style></head><body><div class=\"card\">"
+                + "<h1>" + escBinName + "</h1>"
+                + "<p>Verified file from " + Logic.escapeHtml(pageSource) + ". This MIME type (<code>" + escBinMime + "</code>) is not rendered inline; you can save the verified file to your Downloads folder.</p>"
+                + "<p class=\"meta\">Size: " + allBytes.length + " bytes</p>"
+                + "<p class=\"meta\">CID: " + Logic.escapeHtml(dl.cid) + "</p>"
+                + "<p class=\"meta\">SHA-256: " + actualHash + "</p>"
+                + "<p><a class=\"dlbtn\" href=\"" + dlHref + "\" download=\"" + escBinName + "\">Save to Downloads</a></p>"
+                + "</div></body></html>"
+            renderHtmlStatic(dl.tabId, dl.navSeq, binCardHtml, Logic.createSafeMap(), Object.assign({}, pageMeta, {
+                title: safeBinName,
+                downloads: [{
+                    href: dlHref,
+                    cid: dl.cid,
+                    sha256: actualHash,
+                    source: pageSource,
+                    filename: safeBinName,
+                    label: safeBinName,
+                }],
+            }), readerSiteInfo)
+            return
+        }
+
         beginHtmlRenderWithParallelAssets(dl.tabId, dl.navSeq, text, pageMeta, readerSiteInfo)
     }
 
     // ── Bounded Parallel Prefetch & Fast HTML+CSS First Paint ────────────
     function beginHtmlRenderWithParallelAssets(tabId, navSeq, rawHtml, meta, siteInfoObj) {
         var canFetchSiteAssets = (storageBackend === "basecamp" && basecampStorageReady)
+            || Boolean(activeRootList || activeManifest || (meta && meta.source === "LEZ"))
         var htmlSheets = canFetchSiteAssets ? Logic.extractHtmlStylesheetRefs(rawHtml, meta.path || "/") : []
         var htmlImages = canFetchSiteAssets ? Logic.extractHtmlImageRefs(rawHtml, meta.path || "/") : []
 
-        // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
+        // Security (Findings 6 & 11): Never fetch arbitrary unpinned Storage `cid://` subresources.
         var fetchableSheets = []
         for (var i = 0; i < htmlSheets.length; i++) {
             var s = htmlSheets[i]
@@ -4372,6 +4502,10 @@ Item {
         var fetchableImages = []
         for (var j = 0; j < htmlImages.length; j++) {
             var im = htmlImages[j]
+            if (im.src_chunk && im.src_cid && Logic.lezChunkHashFromCid(im.src_cid)) {
+                fetchableImages.push(im)
+                continue
+            }
             if (im.src_cid) {
                 noteSkippedUnverifiedAsset(tabId, navSeq)
                 continue
@@ -4387,7 +4521,7 @@ Item {
                 Logic.enqueuePrefetchTask(prefetchPool, {
                     kind: "image",
                     key: fetchableImages[k].key,
-                    srcCid: "",
+                    srcCid: fetchableImages[k].src_chunk ? (fetchableImages[k].src_cid || "") : "",
                     srcPath: fetchableImages[k].src_path || "",
                     tabId: tabId,
                     navSeq: navSeq,
@@ -4429,7 +4563,7 @@ Item {
             Logic.enqueuePrefetchTask(prefetchPool, {
                 kind: "image",
                 key: fetchableImages[imIdx].key,
-                srcCid: "",
+                srcCid: fetchableImages[imIdx].src_chunk ? (fetchableImages[imIdx].src_cid || "") : "",
                 srcPath: fetchableImages[imIdx].src_path || "",
                 tabId: tabId,
                 navSeq: navSeq,
@@ -4477,14 +4611,16 @@ Item {
 
     // ── Verified Site Sub-Asset Queue (Stylesheets, Images, `@font-face` Fonts) ─
     function queueStaticAssetsForTab(tabId, navSeq, doc) {
-        if (storageBackend !== "basecamp" || !basecampStorageReady || !doc) return
+        if (!doc) return
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
         var t = tabs[idx]
         if (!t || t.navSeq !== navSeq) return
+        if (storageBackend === "http" && !Logic.isLezSource(t)) return
+        if (!((storageBackend === "basecamp" && basecampStorageReady) || activeRootList || activeManifest || Logic.isLezSource(t))) return
         if (!prefetchPool) prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
 
-        // 1. Linked site stylesheets (site-local verified paths only; refuse unpinned cid://)
+        // 1. Linked site stylesheets (site-local verified paths only; refuse unpinned Storage cid://)
         var sheets = Logic.toArray(doc.stylesheets)
         for (var i = 0; i < sheets.length; i++) {
             var sKey = Logic.assetRefKey(sheets[i])
@@ -4505,11 +4641,27 @@ Item {
             }
         }
 
-        // 2. Site images (raster -> verified file://, SVG -> safe Canvas ops; refuse unpinned cid://)
+        // 2. Site images (raster -> verified file://, SVG -> safe Canvas ops; refuse unpinned Storage cid://)
         var imgs = Logic.toArray(doc.images)
         for (var j = 0; j < imgs.length; j++) {
             var iKey = Logic.assetRefKey(imgs[j])
             if (!iKey || Logic.safeMapGet(t.imageDataMap, iKey) !== undefined) continue
+            if (imgs[j].src_chunk) {
+                var chunkImgCid = Logic.cidFromLezChunkHash(imgs[j].src_chunk)
+                if (chunkImgCid) {
+                    Logic.enqueuePrefetchTask(prefetchPool, {
+                        kind: "image",
+                        key: iKey,
+                        srcCid: chunkImgCid,
+                        srcPath: "",
+                        tabId: tabId,
+                        navSeq: navSeq,
+                    })
+                } else {
+                    noteSkippedUnverifiedAsset(tabId, navSeq)
+                }
+                continue
+            }
             if (imgs[j].src_cid) {
                 noteSkippedUnverifiedAsset(tabId, navSeq)
                 continue
@@ -4526,7 +4678,7 @@ Item {
             }
         }
 
-        // 3. Site `@font-face` fonts (verified file:// only; refuse unpinned cid://)
+        // 3. Site `@font-face` fonts (verified file:// only; refuse unpinned Storage cid://)
         var fts = Logic.toArray(doc.fonts)
         for (var k = 0; k < fts.length; k++) {
             if (!fts[k] || fts[k].file_url) continue
@@ -4586,16 +4738,21 @@ Item {
             completePrefetchTask(task)
             return
         }
-        // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
+        // Security (Findings 6 & 11): Never fetch arbitrary unpinned Storage `cid://` subresources.
+        // Self-verifying `lez-chunk` CIDs (from `lezchunk:<hex>` image refs) verify via LEZ manifest+Merkle root.
         if (task.srcCid) {
+            if (Logic.lezChunkHashFromCid(task.srcCid)) {
+                startAssetCidDownload(task, task.srcCid, "")
+                return
+            }
             noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
             failPrefetchTask(task)
             return
         }
         if (task.srcPath && activeManifest && activeManifest.files) {
             var mEntry = activeManifest.files[task.srcPath]
-            if (mEntry && mEntry.cid && Logic.isValidSha256(mEntry.sha256)) {
-                startAssetCidDownload(task, mEntry.cid, mEntry.sha256)
+            if (mEntry && mEntry.cid && Logic.isEntryPinOk(mEntry.cid, mEntry.sha256)) {
+                startAssetCidDownload(task, mEntry.cid, mEntry.sha256 || "")
                 return
             }
             noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
@@ -4625,12 +4782,12 @@ Item {
         }
         var step = Logic.stepLinksResolve(list, task.segments, task.stepIndex, task.trailingSlash)
         if (step.action === "found") {
-            if (!Logic.isValidSha256(step.entry.sha256)) {
+            if (!Logic.isEntryPinOk(step.entry.cid, step.entry.sha256)) {
                 noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
                 failPrefetchTask(task)
                 return
             }
-            startAssetCidDownload(task, step.entry.cid, step.entry.sha256)
+            startAssetCidDownload(task, step.entry.cid, step.entry.sha256 || "")
             return
         }
         if (step.action === "fetch_dir") {
@@ -4639,25 +4796,27 @@ Item {
                 failPrefetchTask(task)
                 return
             }
-            if (!Logic.isValidSha256(step.sha256)) {
+            if (!Logic.isEntryPinOk(step.cid, step.sha256)) {
                 noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
                 failPrefetchTask(task)
                 return
             }
             task.stepIndex = step.nextIndex
-            var cachedDir = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+            var cachedDir = Logic.isValidSha256(step.sha256)
+                ? Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                : { hit: false }
             if (cachedDir.hit) {
                 stepAssetResolveTask(task, cachedDir.list)
                 return
             }
-            var waitKey = step.cid + "|" + step.sha256.toLowerCase()
+            var waitKey = step.cid + "|" + String(step.sha256 || "").toLowerCase()
             var waiting = Logic.safeMapGet(pendingDirResolves, waitKey)
             if (waiting) {
                 waiting.push(task)
                 return
             }
             Logic.safeMapSet(pendingDirResolves, waitKey, [task])
-            startBasecampDownload(task.tabId, task.navSeq, step.cid, step.sha256, readerSiteBase, "/" + task.segments.join("/"), null, false, {
+            startBasecampDownload(task.tabId, task.navSeq, step.cid, step.sha256 || "", readerSiteBase, "/" + task.segments.join("/"), null, false, {
                 purpose: "asset_dir",
                 dirWaitKey: waitKey,
             })
@@ -4707,26 +4866,26 @@ Item {
             onError("Refused media path: only verified same-site files are allowed.")
             return
         }
-        // 1. Verified SiteManifest (has CID, pinned SHA-256, and declared file size)
+        // 1. Verified SiteManifest (has CID, pinned SHA-256 or self-verifying lez-chunk CID, and declared file size)
         if (activeManifest && activeManifest.files) {
             var mEnt = Logic.safeMapGet(activeManifest.files, relPath)
             if (!mEnt || !mEnt.cid) {
                 onError("Media file " + relPath + " was not found in the verified site manifest.")
                 return
             }
-            if (!Logic.isValidSha256(mEnt.sha256)) {
+            if (!Logic.isEntryPinOk(mEnt.cid, mEnt.sha256)) {
                 onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
                 return
             }
             onResolved({
                 cid: String(mEnt.cid),
-                sha256: String(mEnt.sha256).trim().toLowerCase(),
+                sha256: String(mEnt.sha256 || "").trim().toLowerCase(),
                 size: Number(mEnt.size || 0)
             })
             return
         }
 
-        // 2. Verified `lns-links/1` root list (walk subfolders with pinned SHA-256 verification)
+        // 2. Verified `lns-links/1` root list (walk subfolders with pinned SHA-256 or self-verifying lez-chunk CID)
         if (activeRootList) {
             var norm = Logic.normalizePath(relPath)
             if (!norm.ok) {
@@ -4743,13 +4902,13 @@ Item {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 var step = Logic.stepLinksResolve(list, walkState.segments, walkState.stepIndex, walkState.trailingSlash)
                 if (step.action === "found" && step.entry) {
-                    if (!Logic.isValidSha256(step.entry.sha256)) {
+                    if (!Logic.isEntryPinOk(step.entry.cid, step.entry.sha256)) {
                         onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
                         return
                     }
                     onResolved({
                         cid: String(step.entry.cid),
-                        sha256: String(step.entry.sha256).trim().toLowerCase(),
+                        sha256: String(step.entry.sha256 || "").trim().toLowerCase(),
                         size: Number(step.entry.size || 0)
                     })
                     return
@@ -4760,21 +4919,23 @@ Item {
                         onError("Site folder nesting exceeds safety limit.")
                         return
                     }
-                    if (!Logic.isValidSha256(step.sha256)) {
+                    if (!Logic.isEntryPinOk(step.cid, step.sha256)) {
                         onError("Unverified media skipped: parent folder has no pinned SHA-256 hash.")
                         return
                     }
                     walkState.stepIndex = step.nextIndex
-                    var cachedDir = Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                    var cachedDir = Logic.isValidSha256(step.sha256)
+                        ? Logic.getCachedLinksEntry(linksCache, step.cid, step.sha256)
+                        : { hit: false }
                     if (cachedDir.hit) {
                         stepWalk(cachedDir.list)
                         return
                     }
-                    if (storageBackend !== "basecamp") {
+                    if (storageBackend !== "basecamp" && !Logic.lezChunkHashFromCid(step.cid)) {
                         onError("Media subfolder resolution requires Basecamp Storage or a site manifest.")
                         return
                     }
-                    var waitKey = step.cid + "|" + step.sha256.toLowerCase()
+                    var waitKey = step.cid + "|" + String(step.sha256 || "").toLowerCase()
                     var waiter = {
                         onDir: function(parsedDir) { stepWalk(parsedDir) },
                         onError: function(errMsg) { onError(errMsg) }
@@ -4785,7 +4946,7 @@ Item {
                         return
                     }
                     Logic.safeMapSet(pendingDirResolves, waitKey, [waiter])
-                    startBasecampDownload(tabId, navSeq, step.cid, step.sha256, readerSiteBase, relPath, null, false, {
+                    startBasecampDownload(tabId, navSeq, step.cid, step.sha256 || "", readerSiteBase, relPath, null, false, {
                         purpose: "asset_dir",
                         dirWaitKey: waitKey
                     })
@@ -4802,13 +4963,13 @@ Item {
         for (var i = 0; i < pageFiles.length; i++) {
             var f = pageFiles[i]
             if (f && String(f.path || "") === relPath) {
-                if (!f.cid || !Logic.isValidSha256(f.sha256)) {
+                if (!f.cid || !Logic.isEntryPinOk(f.cid, f.sha256)) {
                     onError("Unverified media skipped: " + relPath + " has no pinned SHA-256 hash.")
                     return
                 }
                 onResolved({
                     cid: String(f.cid),
-                    sha256: String(f.sha256).trim().toLowerCase(),
+                    sha256: String(f.sha256 || "").trim().toLowerCase(),
                     size: Number(f.size || 0)
                 })
                 return
@@ -4828,18 +4989,21 @@ Item {
         captionsPanelOpen = true
         if (!Logic.isSameSiteMediaPath(trackPath)) { captionsFailed("Only captions from this site can be shown."); return }
         if (!bridgeReady) { captionsFailed("The browser core is not loaded."); return }
-        if (storageBackend === "none") { captionsFailed("No Logos Storage backend is available."); return }
-        if (storageBackend === "basecamp" && !basecampStorageReady) { captionsFailed(root.storageStartingMessage); return }
         var tabId = root.activeNavTabId
         var navSeq = root.activeNavSeq
         resolveSameSiteMediaEntry(trackPath, tabId, navSeq, function(entry) {
             if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
+            var isLezEntry = Boolean(Logic.lezChunkHashFromCid(entry.cid))
+            if (!isLezEntry) {
+                if (storageBackend === "none") { captionsFailed("No Logos Storage backend is available."); return }
+                if (storageBackend === "basecamp" && !basecampStorageReady) { captionsFailed(root.storageStartingMessage); return }
+            }
             var fetchWithRoute = function(route) {
                 if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                 callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, "captions", String(entry.size || 0), route === "private" ? "true" : "false"], function(info) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     if (info && info.done) {
-                        if (info.mode !== "reused") noteFetchRoute(tabId, navSeq, route)
+                        if (info.mode !== "reused" && info.source !== "LEZ" && !isLezEntry) noteFetchRoute(tabId, navSeq, route)
                         showVerifiedCaptions(trackPath, info.vtt_text ? String(info.vtt_text) : "")
                         return
                     }
@@ -4872,6 +5036,11 @@ Item {
                     }
                     captionsFailed(String(errMsg || "Could not load the captions."))
                 }, 60000)
+            }
+            if (isLezEntry) {
+                // lez-chunk CIDs route strictly to LEZ — never probe or contact Logos Storage.
+                fetchWithRoute("lez")
+                return
             }
             var start = function() {
                 withStorageRoute(entry.cid, fetchWithRoute, function(refusal) {
@@ -4958,14 +5127,6 @@ Item {
             setMediaState(srcPath, { status: "error", error: "Run inside Basecamp with `lns_browser_core` loaded." })
             return
         }
-        if (storageBackend === "none") {
-            setMediaState(srcPath, { status: "error", error: "No Logos Storage backend is available to fetch media." })
-            return
-        }
-        if (storageBackend === "basecamp" && !basecampStorageReady) {
-            setMediaState(srcPath, { status: "error", error: root.storageStartingMessage })
-            return
-        }
         var tabId = root.activeNavTabId
         var navSeq = root.activeNavSeq
         var kind = mediaKind === "audio" ? "audio" : "video"
@@ -4985,6 +5146,17 @@ Item {
         })
         resolveSameSiteMediaEntry(srcPath, tabId, navSeq, function(entry) {
             if (!current()) return
+            var isLezEntry = Boolean(Logic.lezChunkHashFromCid(entry.cid))
+            if (!isLezEntry) {
+                if (storageBackend === "none") {
+                    setMediaState(srcPath, { status: "error", error: "No Logos Storage backend is available to fetch media." })
+                    return
+                }
+                if (storageBackend === "basecamp" && !basecampStorageReady) {
+                    setMediaState(srcPath, { status: "error", error: root.storageStartingMessage })
+                    return
+                }
+            }
             var knownSize = Number(entry.size || declaredSize || 0)
             var capCheck = Logic.checkMediaSizeCap(knownSize, root.maxMediaMb)
             if (!capCheck.allowed) {
@@ -4994,14 +5166,14 @@ Item {
             var fetchWithRoute = function(route) {
                 if (!current()) return
                 var total = Number(manifestSizes[entry.cid] || knownSize || 0)
-                setMediaState(srcPath, { stage: "download", stageStartedAt: Date.now(), bytes: 0, total: total })
+                setMediaState(srcPath, { stage: isLezEntry ? "lez_chunk" : "download", stageStartedAt: Date.now(), bytes: 0, total: total })
                 callCore("lns_browser_core", "fetch_verified_media", [entry.cid, entry.sha256, kind, String(knownSize), route === "private" ? "true" : "false"], function(info) {
                     if (!current()) {
                         if (info && info.media_id) callCore("lns_browser_core", "abort_staged_media", [String(info.media_id)], function() {}, function() {}, 5000)
                         return
                     }
                     if (info && info.done) {
-                        if (info.mode !== "reused") noteFetchRoute(tabId, navSeq, route)
+                        if (info.mode !== "reused" && info.source !== "LEZ" && !isLezEntry) noteFetchRoute(tabId, navSeq, route)
                         openVerifiedMedia(srcPath, info, tabId, navSeq)
                         return
                     }
@@ -5035,6 +5207,11 @@ Item {
                     }
                     setMediaState(srcPath, { status: "error", error: String(errMsg || "Media fetch failed.") })
                 }, 120000)
+            }
+            if (isLezEntry) {
+                // lez-chunk CIDs route strictly to LEZ — never probe or contact Logos Storage.
+                fetchWithRoute("lez")
+                return
             }
             var startCoreFetch = function() {
                 if (!current()) return
@@ -5105,15 +5282,16 @@ Item {
             completePrefetchTask(task)
             return
         }
-        if (!Logic.isValidSha256(expectedSha)) {
+        var expSha = String(expectedSha || "").trim().toLowerCase()
+        if (!Logic.isEntryPinOk(cid, expSha)) {
             noteSkippedUnverifiedAsset(task.tabId, task.navSeq)
             failPrefetchTask(task)
             return
         }
-        var expSha = String(expectedSha).trim().toLowerCase()
+        var hasSha = Logic.isValidSha256(expSha)
 
         // 1. In-memory verified cache check (strictly keyed by lowercased 64-hex SHA-256)
-        if (task.kind === "image") {
+        if (hasSha && task.kind === "image") {
             var imgHit = Logic.getCachedImageEntry(imageCache, cid, expSha)
             if (imgHit.hit) {
                 if (imgHit.svg) {
@@ -5134,7 +5312,7 @@ Item {
                 }
             }
         }
-        if (task.kind === "font") {
+        if (hasSha && task.kind === "font") {
             var fEntry = Logic.safeMapGet(fontCache, expSha)
             if (fEntry && fEntry.file_url && fEntry.sha256 === expSha && Logic.isPrivateSiteFontName(fEntry.private_family)) {
                 applyVerifiedFontToTab(task.tabId, task.navSeq, task.key, { file_url: fEntry.file_url, private_family: fEntry.private_family })
@@ -5142,7 +5320,7 @@ Item {
                 return
             }
         }
-        if (task.kind === "css") {
+        if (hasSha && task.kind === "css") {
             var cEntry = Logic.safeMapGet(cssCache, expSha)
             if (cEntry && typeof cEntry.text === "string" && cEntry.sha256 === expSha) {
                 onCssAssetResolved(task.tabId, task.navSeq, task.key, cEntry.text)
@@ -5166,7 +5344,7 @@ Item {
         }
 
         // 2. Persistent verified disk cache check (strictly by SHA-256; core re-hashes on every read)
-        if (bridgeReady) {
+        if (hasSha && bridgeReady) {
             var isSvg = task.kind === "image" && Logic.isSvgPath(task.srcPath)
             var diskKind = task.kind === "font" ? "font" : (task.kind === "image" && !isSvg ? "image" : "blob")
             callCore("lns_browser_core", "cache_get_verified", ["", expSha, diskKind], function(res) {
@@ -5219,15 +5397,18 @@ Item {
             return
         }
         var kind = dl.assetKind
+        var isLezCid = Boolean(Logic.lezChunkHashFromCid(dl.cid))
         var rawWaiters = (dl.waiters && dl.waiters.length > 0)
             ? dl.waiters
             : [{ kind: kind, key: dl.assetKey, tabId: dl.tabId, navSeq: dl.navSeq, taskId: "", expectedSha256: dl.expectedSha256 }]
-        // Security (Finding 6): Verify every waiter's pinned SHA-256 individually against actualHash.
+        // Security (Finding 6): Verify every waiter's pinned SHA-256 individually against actualHash
+        // (self-verifying lez-chunk CIDs allow an empty pin, while any provided pin MUST match).
         var waiters = []
         for (var wi = 0; wi < rawWaiters.length; wi++) {
             var wt = rawWaiters[wi]
             var wExp = String((wt && wt.expectedSha256) || "").trim().toLowerCase()
-            if (Logic.isValidSha256(wExp) && wExp === actualHash) {
+            var waiterOk = wExp ? (Logic.isValidSha256(wExp) && wExp === actualHash) : isLezCid
+            if (waiterOk) {
                 waiters.push(wt)
             } else {
                 noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
@@ -6522,14 +6703,10 @@ Item {
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
                         text: root.pendingDownload
-                            ? (root.pendingDownload.isLezChunk
-                                ? ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
-                                    + "  ·  Handle: " + Logic.shortHash(root.pendingDownload.chunkHandle, 10, 6)
-                                    + "  ·  Root: " + Logic.shortHash(root.pendingDownload.root, 10, 6)
-                                    + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8))
-                                : ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
-                                    + "  ·  CID: " + Logic.shortHash(root.pendingDownload.cid, 10, 6)
-                                    + "  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8)))
+                            ? ("Confirm download to ~/Downloads: " + Logic.sanitizeFilenameDisplay(root.pendingDownload.filename)
+                                + (root.pendingDownload.source ? ("  ·  Source: " + root.pendingDownload.source) : "")
+                                + "  ·  CID: " + Logic.shortHash(root.pendingDownload.cid, 10, 6)
+                                + (root.pendingDownload.sha256 ? ("  ·  SHA-256: " + Logic.shortHash(root.pendingDownload.sha256, 12, 8)) : ""))
                             : ""
                         color: root.ink; font.family: root.mono; font.pixelSize: px(11)
                         Accessible.role: Accessible.StaticText
@@ -7997,9 +8174,7 @@ Item {
                                     textFormat: Text.PlainText
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(11)
                                     text: (root.activeTab && root.activeTab.storageError)
-                                        ? (root.activeTab.storageError.isLezChunk
-                                            ? (root.activeTab.storageError.chunkHandle ? ("Handle: " + root.activeTab.storageError.chunkHandle) : ("Path: " + root.activeTab.storageError.path))
-                                            : ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : "")))
+                                        ? ("Path: " + root.activeTab.storageError.path + (root.activeTab.storageError.cid ? ("\nCID:  " + root.activeTab.storageError.cid) : ""))
                                         : ""
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
@@ -8869,15 +9044,15 @@ Item {
                                     color: root.ink; font.family: root.mono; font.pixelSize: px(10)
                                     text: "Renderer: LNS Static Profile v1 (Qt Quick)\n"
                                         + "Site:     " + (root.activeTab ? root.activeTab.siteBase : "") + "\n"
+                                        + "Source:   " + (root.activeBadge.lezChunk ? "LEZ" : (root.activeTab && root.activeTab.mode === "onchain-page" ? "LEZ (on-chain)" : (root.activeTab && root.activeTab.source ? root.activeTab.source : "Logos Storage"))) + "\n"
                                         + "Mode:     " + root.activeTabMode + "\n"
-                                        + (root.activeTab && root.activeTab.mode === "lez-chunk" && root.activeTab.lezChunkInfo
-                                            ? (Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo) + "\n")
-                                            : ((root.activeTab && root.activeTab.rootCid ? ("Root CID:\n" + root.activeTab.rootCid + "\n") : "")
-                                                + (root.activeTab && root.activeTab.rootSha256 ? ("Root SHA-256:\n" + root.activeTab.rootSha256) : "")
-                                                + (root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.targetRootCid
-                                                    ? ("\nPending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
-                                                        + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
-                                                    : "")))
+                                        + (root.activeTab && root.activeTab.rootCid ? ("Root CID:\n" + root.activeTab.rootCid + "\n") : "")
+                                        + (root.activeTab && root.activeTab.rootSha256 ? ("Root SHA-256:\n" + root.activeTab.rootSha256 + "\n") : "")
+                                        + (root.activeTab && root.activeTab.lezChunkInfo ? (Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo) + "\n") : "")
+                                        + (root.activeTab && root.activeTab.staleVersion && root.activeTab.staleVersion.targetRootCid
+                                            ? ("Pending Newer Root CID:\n" + root.activeTab.staleVersion.targetRootCid
+                                                + "\nPending Newer Root SHA-256:\n" + root.activeTab.staleVersion.targetRootSha256)
+                                            : "")
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -8952,7 +9127,7 @@ Item {
                     Item { Layout.fillWidth: true }
                     Text {
                         textFormat: Text.PlainText
-                        text: (root.activeTab && root.activeTab.mode === "lez-chunk" && root.activeTab.verified)
+                        text: (root.activeBadge.lezChunk && root.activeBadge.verified)
                             ? "on LEZ (lez-chunk) · LNS Static Profile v1 · Native Qt Quick · Zero JS · Verified"
                             : "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified"
                         color: root.dim

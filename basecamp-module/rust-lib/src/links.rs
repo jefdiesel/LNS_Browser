@@ -592,7 +592,8 @@ where
                 return Err(format!("Folder nesting exceeds limit ({MAX_LINKS_DEPTH})"));
             }
             let expected_sha = entry.sha256.as_deref().filter(|s| is_valid_sha256(s));
-            if expected_sha.is_none() {
+            let is_self_verifying = crate::lez_chunk::is_lez_chunk_cid(&entry.cid);
+            if expected_sha.is_none() && !is_self_verifying {
                 folders_verified = false;
             }
             let cache_key = expected_sha.map(|s| s.to_ascii_lowercase());

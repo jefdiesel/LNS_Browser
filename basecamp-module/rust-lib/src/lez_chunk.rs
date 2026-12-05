@@ -67,6 +67,10 @@ const RPC_TIMEOUT_SECS: u64 = 20;
 /// User-facing prefix for every failed `lez-chunk` check.
 pub const LEZ_CHECK_FAIL_PREFIX: &str = "This file failed its check on LEZ";
 
+/// CIDv1 prefix for `lez-chunk` manifest CIDs:
+/// `0x01` (CIDv1) | `0x81 0x98 0xc0 0x01` (multicodec `0x300c01`, uvarint) | `0x12 0x20` (sha2-256, 32 bytes).
+pub const LEZ_CHUNK_CID_PREFIX: [u8; 7] = [0x01, 0x81, 0x98, 0xc0, 0x01, 0x12, 0x20];
+
 const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 pub fn lez_check_err(reason: impl std::fmt::Display) -> String {
@@ -529,11 +533,11 @@ pub fn pattern_mod251(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
-/// Decodes a Base58-encoded 32-byte LEZ `AccountId`.
-pub fn base58_decode_32(text: &str) -> Result<[u8; 32], String> {
+/// Decodes a Base58btc string into raw bytes (bounded to <= 128 chars).
+pub fn base58_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
     let s = text.trim();
-    if s.is_empty() || s.len() > 44 {
-        return Err(format!("invalid base58 account id length: {}", s.len()));
+    if s.is_empty() || s.len() > 128 {
+        return Err(format!("invalid base58 length: {}", s.len()));
     }
     let leading_ones = s.chars().take_while(|&c| c == '1').count();
     let mut buf: Vec<u8> = vec![0u8];
@@ -556,22 +560,14 @@ pub fn base58_decode_32(text: &str) -> Result<[u8; 32], String> {
     let mut out = Vec::with_capacity(leading_ones + (buf.len() - first_nz));
     out.resize(leading_ones, 0u8);
     out.extend_from_slice(&buf[first_nz..]);
-    if out.len() != 32 {
-        return Err(format!(
-            "base58 account id decoded to {} bytes, expected 32",
-            out.len()
-        ));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    Ok(arr)
+    Ok(out)
 }
 
-/// Encodes a 32-byte LEZ `AccountId` as Base58.
-pub fn base58_encode_32(bytes: &[u8; 32]) -> String {
+/// Encodes arbitrary bytes as Base58btc.
+pub fn base58_encode_bytes(bytes: &[u8]) -> String {
     let leading_zeros = bytes.iter().take_while(|&&b| b == 0).count();
     let mut num = bytes[leading_zeros..].to_vec();
-    let mut chars: Vec<u8> = Vec::with_capacity(44);
+    let mut chars: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
     let alphabet = BASE58_ALPHABET.as_bytes();
     while !num.is_empty() {
         let mut rem: u32 = 0;
@@ -595,6 +591,65 @@ pub fn base58_encode_32(bytes: &[u8; 32]) -> String {
         out.push(c as char);
     }
     out
+}
+
+/// Decodes a Base58-encoded 32-byte LEZ `AccountId`.
+pub fn base58_decode_32(text: &str) -> Result<[u8; 32], String> {
+    let s = text.trim();
+    if s.is_empty() || s.len() > 44 {
+        return Err(format!("invalid base58 account id length: {}", s.len()));
+    }
+    let out = base58_decode_bytes(s)?;
+    if out.len() != 32 {
+        return Err(format!(
+            "base58 account id decoded to {} bytes, expected 32",
+            out.len()
+        ));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    Ok(arr)
+}
+
+/// Encodes a 32-byte LEZ `AccountId` as Base58.
+pub fn base58_encode_32(bytes: &[u8; 32]) -> String {
+    base58_encode_bytes(bytes)
+}
+
+/// Extracts the 64-hex manifest transaction hash from a `lez-chunk` CID (`z` + base58btc of
+/// `LEZ_CHUNK_CID_PREFIX || tx_hash`), or returns `None` for any other CID kind.
+pub fn hash_from_cid(cid: &str) -> Option<String> {
+    let s = cid.trim();
+    if s.len() < 2 || s.len() > 80 || !s.starts_with('z') {
+        return None;
+    }
+    let raw = base58_decode_bytes(&s[1..]).ok()?;
+    if raw.len() != LEZ_CHUNK_CID_PREFIX.len() + 32 {
+        return None;
+    }
+    if raw[..LEZ_CHUNK_CID_PREFIX.len()] != LEZ_CHUNK_CID_PREFIX {
+        return None;
+    }
+    Some(hex_encode(&raw[LEZ_CHUNK_CID_PREFIX.len()..]))
+}
+
+/// Returns true iff `cid` is a valid `lez-chunk` CID (`multicodec 0x300c01`).
+pub fn is_lez_chunk_cid(cid: &str) -> bool {
+    hash_from_cid(cid).is_some()
+}
+
+/// Builds the canonical `lez-chunk` CID (`z…`) for a 32-byte manifest transaction hash.
+pub fn cid_from_hash(hash: &[u8; 32]) -> String {
+    let mut raw = [0u8; 39];
+    raw[..LEZ_CHUNK_CID_PREFIX.len()].copy_from_slice(&LEZ_CHUNK_CID_PREFIX);
+    raw[LEZ_CHUNK_CID_PREFIX.len()..].copy_from_slice(hash);
+    format!("z{}", base58_encode_bytes(&raw))
+}
+
+/// Builds the canonical `lez-chunk` CID (`z…`) from a 64-hex manifest transaction hash.
+pub fn cid_from_hash_hex(hex: &str) -> Result<String, String> {
+    let arr = hex_decode_32(hex)?;
+    Ok(cid_from_hash(&arr))
 }
 
 // ── Self-Contained Borsh Codec for `Instruction` / `Manifest` ───────────────
@@ -948,10 +1003,209 @@ pub fn extract_instruction_from_rpc_result(result: &Value, expected_program: &[u
 
 // ── LEZ JSON-RPC Client & Full Fetch-and-Verify Pipeline ────────────────────
 
+/// Transport abstraction for fetching a decoded `lez-chunk` transaction instruction by its
+/// 64-hex LEZ transaction hash. Implemented by `LezChunkClient` over JSON-RPC and by in-memory
+/// fakes in unit tests (no network required).
+pub trait LezTxFetcher: Sync {
+    fn fetch_tx_instruction(
+        &self,
+        tx_hash_hex: &str,
+        expected_program: &[u8; 32],
+    ) -> Result<Instruction, String>;
+}
+
 #[derive(Clone)]
 pub struct LezChunkClient {
     rpc_url: String,
     agent: ureq::Agent,
+}
+
+impl LezTxFetcher for LezChunkClient {
+    fn fetch_tx_instruction(
+        &self,
+        tx_hash_hex: &str,
+        expected_program: &[u8; 32],
+    ) -> Result<Instruction, String> {
+        LezChunkClient::fetch_tx_instruction(self, tx_hash_hex, expected_program)
+    }
+}
+
+/// Fetches ONLY the manifest transaction for `handle_hex` and returns its validated `total_size`
+/// without downloading any piece transactions (used for media size probes).
+pub fn probe_manifest_size_with_fetcher<F: LezTxFetcher>(
+    fetcher: &F,
+    handle_hex: &str,
+    program_id: &str,
+) -> Result<u64, String> {
+    let handle = handle_hex.trim().to_ascii_lowercase();
+    hex_decode_32(&handle)
+        .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
+    let clean_program = program_id.trim();
+    if clean_program.is_empty() {
+        return Err(lez_check_err(
+            "no lez-chunk program id is configured on this network profile or LNS record",
+        ));
+    }
+    let expected_program = base58_decode_32(clean_program)
+        .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
+    let manifest_ix = fetcher
+        .fetch_tx_instruction(&handle, &expected_program)
+        .map_err(lez_check_err)?;
+    let manifest = match manifest_ix {
+        Instruction::Manifest(m) => m,
+        Instruction::Piece { .. } => {
+            return Err(lez_check_err(
+                "handle points to a Piece transaction, expected a Manifest",
+            ));
+        }
+    };
+    validate_manifest(&manifest).map_err(lez_check_err)?;
+    Ok(manifest.total_size)
+}
+
+/// Fetches and verifies a `lez-chunk` file through any `LezTxFetcher` (`LezChunkClient` or
+/// in-memory test fake), enforcing browser limits (`<= min(max_bytes, 8 MiB)`,
+/// `<= piece_budget_remaining` pieces, `<= 4` concurrent fetches) and Merkle-root disk caching.
+pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
+    fetcher: &F,
+    handle_hex: &str,
+    program_id: &str,
+    piece_budget_remaining: usize,
+    max_bytes: u64,
+    cache: &mut VerifiedDiskCache,
+) -> Result<VerifiedLezChunk, String> {
+    let handle = handle_hex.trim().to_ascii_lowercase();
+    hex_decode_32(&handle)
+        .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
+
+    let clean_program = program_id.trim();
+    if clean_program.is_empty() {
+        return Err(lez_check_err(
+            "no lez-chunk program id is configured on this network profile or LNS record",
+        ));
+    }
+    let expected_program = base58_decode_32(clean_program)
+        .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
+
+    // 1. Fetch & verify manifest transaction
+    let manifest_ix = fetcher
+        .fetch_tx_instruction(&handle, &expected_program)
+        .map_err(lez_check_err)?;
+    let manifest = match manifest_ix {
+        Instruction::Manifest(m) => m,
+        Instruction::Piece { .. } => {
+            return Err(lez_check_err(
+                "handle points to a Piece transaction, expected a Manifest",
+            ));
+        }
+    };
+    validate_manifest(&manifest).map_err(lez_check_err)?;
+
+    // 2. Enforce browser limits BEFORE fetching any pieces
+    let effective_max = max_bytes.min(MAX_BROWSER_FILE_BYTES);
+    if manifest.total_size > MAX_BROWSER_FILE_BYTES {
+        return Err(lez_check_err(format!(
+            "file size ({} bytes) exceeds the 8 MiB browser limit",
+            manifest.total_size
+        )));
+    }
+    if manifest.total_size > effective_max {
+        return Err(lez_check_err(format!(
+            "file size ({} bytes) exceeds the {effective_max}-byte limit",
+            manifest.total_size
+        )));
+    }
+    let effective_budget = piece_budget_remaining.min(MAX_BROWSER_PIECES_PER_VIEW);
+    if (manifest.total as usize) > effective_budget {
+        return Err(lez_check_err(format!(
+            "file requires {} pieces, exceeding the {MAX_BROWSER_PIECES_PER_VIEW}-piece per-page limit ({effective_budget} remaining)",
+            manifest.total
+        )));
+    }
+
+    let root_hex = hex_encode(&manifest.root);
+    let file_sha256_hex = hex_encode(&manifest.file_sha256);
+
+    // 3. Check verified disk cache by Merkle root (re-verifies SHA-256 & Merkle root on read)
+    if let Some(cached_bytes) = cache.get_verified_lez_chunk(
+        &root_hex,
+        &file_sha256_hex,
+        manifest.total_size,
+        manifest.piece_size,
+    ) {
+        return Ok(VerifiedLezChunk {
+            handle,
+            program_id: clean_program.to_owned(),
+            manifest,
+            root_hex,
+            file_sha256_hex,
+            bytes: cached_bytes,
+            from_cache: true,
+        });
+    }
+
+    // 4. Fetch all piece transactions with at most 4 RPC calls in flight
+    let expected_root = manifest.root;
+    let expected_total = manifest.total;
+    let piece_jobs: Vec<(u32, String)> = manifest
+        .piece_txs
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| (i as u32, hex_encode(tx)))
+        .collect();
+
+    let fetched: Vec<Result<PieceData, String>> =
+        run_bounded_parallel(piece_jobs, MAX_CONCURRENT_RPC, |(idx, tx_hex)| {
+            let ix = fetcher.fetch_tx_instruction(&tx_hex, &expected_program)?;
+            let piece = PieceData::from_instruction(ix)?;
+            if piece.root != expected_root {
+                return Err(format!(
+                    "piece {idx} root mismatch: got {}, expected {}",
+                    hex_encode(&piece.root),
+                    hex_encode(&expected_root)
+                ));
+            }
+            if piece.index != idx {
+                return Err(format!(
+                    "piece {idx} index mismatch: got {}, expected {idx}",
+                    piece.index
+                ));
+            }
+            if piece.total != expected_total {
+                return Err(format!(
+                    "piece {idx} total mismatch: got {}, expected {expected_total}",
+                    piece.total
+                ));
+            }
+            validate_piece(piece.index, piece.total, &piece.data)?;
+            Ok(piece)
+        });
+
+    let mut pieces = Vec::with_capacity(fetched.len());
+    for item in fetched {
+        pieces.push(item.map_err(lez_check_err)?);
+    }
+
+    // 5. Verify every leaf, Merkle root, total_size, and whole-file SHA-256
+    let bytes = verify_and_reassemble(&manifest, &pieces).map_err(lez_check_err)?;
+
+    // 6. Cache verified bytes by root (best-effort when disk cache is configured)
+    let _ = cache.put_verified_lez_chunk(
+        &bytes,
+        &root_hex,
+        &file_sha256_hex,
+        manifest.piece_size,
+    );
+
+    Ok(VerifiedLezChunk {
+        handle,
+        program_id: clean_program.to_owned(),
+        manifest,
+        root_hex,
+        file_sha256_hex,
+        bytes,
+        from_cache: false,
+    })
 }
 
 impl LezChunkClient {
@@ -1018,6 +1272,16 @@ impl LezChunkClient {
         extract_instruction_from_rpc_result(result, expected_program)
     }
 
+    /// Probes a `lez-chunk` manifest's declared byte size without downloading any pieces.
+    #[allow(dead_code)]
+    pub fn probe_manifest_size(
+        &self,
+        handle_hex: &str,
+        program_id: &str,
+    ) -> Result<u64, String> {
+        probe_manifest_size_with_fetcher(self, handle_hex, program_id)
+    }
+
     /// Fetches a `lez-chunk` file by its 64-hex manifest handle, verifies every manifest and piece
     /// invariant (public tx, `to.program_account_id`, Merkle leaves & root, `total_size`, whole-file
     /// SHA-256), enforces browser limits (`<= 8 MiB`, `<= piece_budget_remaining` pieces, `<= 4`
@@ -1029,130 +1293,14 @@ impl LezChunkClient {
         piece_budget_remaining: usize,
         cache: &mut VerifiedDiskCache,
     ) -> Result<VerifiedLezChunk, String> {
-        let handle = handle_hex.trim().to_ascii_lowercase();
-        hex_decode_32(&handle)
-            .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
-
-        let clean_program = program_id.trim();
-        if clean_program.is_empty() {
-            return Err(lez_check_err(
-                "no lez-chunk program id is configured on this network profile or LNS record",
-            ));
-        }
-        let expected_program = base58_decode_32(clean_program)
-            .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
-
-        // 1. Fetch & verify manifest transaction
-        let manifest_ix = self
-            .fetch_tx_instruction(&handle, &expected_program)
-            .map_err(lez_check_err)?;
-        let manifest = match manifest_ix {
-            Instruction::Manifest(m) => m,
-            Instruction::Piece { .. } => {
-                return Err(lez_check_err(
-                    "handle points to a Piece transaction, expected a Manifest",
-                ));
-            }
-        };
-        validate_manifest(&manifest).map_err(lez_check_err)?;
-
-        // 2. Enforce browser limits BEFORE fetching any pieces
-        if manifest.total_size > MAX_BROWSER_FILE_BYTES {
-            return Err(lez_check_err(format!(
-                "file size ({} bytes) exceeds the 8 MiB browser limit",
-                manifest.total_size
-            )));
-        }
-        if (manifest.total as usize) > piece_budget_remaining {
-            return Err(lez_check_err(format!(
-                "file requires {} pieces, exceeding the {MAX_BROWSER_PIECES_PER_VIEW}-piece per-page limit ({piece_budget_remaining} remaining)",
-                manifest.total
-            )));
-        }
-
-        let root_hex = hex_encode(&manifest.root);
-        let file_sha256_hex = hex_encode(&manifest.file_sha256);
-
-        // 3. Check verified disk cache by Merkle root (re-verifies SHA-256 & Merkle root on read)
-        if let Some(cached_bytes) = cache.get_verified_lez_chunk(
-            &root_hex,
-            &file_sha256_hex,
-            manifest.total_size,
-            manifest.piece_size,
-        ) {
-            return Ok(VerifiedLezChunk {
-                handle,
-                program_id: clean_program.to_owned(),
-                manifest,
-                root_hex,
-                file_sha256_hex,
-                bytes: cached_bytes,
-                from_cache: true,
-            });
-        }
-
-        // 4. Fetch all piece transactions with at most 4 RPC calls in flight
-        let expected_root = manifest.root;
-        let expected_total = manifest.total;
-        let piece_jobs: Vec<(u32, String)> = manifest
-            .piece_txs
-            .iter()
-            .enumerate()
-            .map(|(i, tx)| (i as u32, hex_encode(tx)))
-            .collect();
-
-        let fetched: Vec<Result<PieceData, String>> =
-            run_bounded_parallel(piece_jobs, MAX_CONCURRENT_RPC, |(idx, tx_hex)| {
-                let ix = self.fetch_tx_instruction(&tx_hex, &expected_program)?;
-                let piece = PieceData::from_instruction(ix)?;
-                if piece.root != expected_root {
-                    return Err(format!(
-                        "piece {idx} root mismatch: got {}, expected {}",
-                        hex_encode(&piece.root),
-                        hex_encode(&expected_root)
-                    ));
-                }
-                if piece.index != idx {
-                    return Err(format!(
-                        "piece {idx} index mismatch: got {}, expected {idx}",
-                        piece.index
-                    ));
-                }
-                if piece.total != expected_total {
-                    return Err(format!(
-                        "piece {idx} total mismatch: got {}, expected {expected_total}",
-                        piece.total
-                    ));
-                }
-                validate_piece(piece.index, piece.total, &piece.data)?;
-                Ok(piece)
-            });
-
-        let mut pieces = Vec::with_capacity(fetched.len());
-        for item in fetched {
-            pieces.push(item.map_err(lez_check_err)?);
-        }
-
-        // 5. Verify every leaf, Merkle root, total_size, and whole-file SHA-256
-        let bytes = verify_and_reassemble(&manifest, &pieces).map_err(lez_check_err)?;
-
-        // 6. Cache verified bytes by root (best-effort when disk cache is configured)
-        let _ = cache.put_verified_lez_chunk(
-            &bytes,
-            &root_hex,
-            &file_sha256_hex,
-            manifest.piece_size,
-        );
-
-        Ok(VerifiedLezChunk {
-            handle,
-            program_id: clean_program.to_owned(),
-            manifest,
-            root_hex,
-            file_sha256_hex,
-            bytes,
-            from_cache: false,
-        })
+        fetch_and_verify_with_fetcher(
+            self,
+            handle_hex,
+            program_id,
+            piece_budget_remaining,
+            MAX_BROWSER_FILE_BYTES,
+            cache,
+        )
     }
 }
 
@@ -1615,6 +1763,82 @@ mod tests {
         assert!(extract_instruction_from_rpc_result(&Value::Null, &program).unwrap_err().contains("not found"));
         // base64 round trip.
         assert_eq!(base64_encode(&raw), text);
+    }
+
+    #[test]
+    fn lez_chunk_cid_encode_decode_roundtrip_and_non_chunk_rejection() {
+        let hash_hex = "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5";
+        let expected_cid = "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp";
+
+        assert_eq!(hash_from_cid(expected_cid).as_deref(), Some(hash_hex));
+        assert!(is_lez_chunk_cid(expected_cid));
+        assert_eq!(cid_from_hash_hex(hash_hex).unwrap(), expected_cid);
+        assert_eq!(
+            cid_from_hash(&hex_decode_32(hash_hex).unwrap()),
+            expected_cid
+        );
+
+        // Zero hash & all-FF hash roundtrip cleanly
+        let zero = [0u8; 32];
+        let zero_hex = "0".repeat(64);
+        let zero_cid = cid_from_hash(&zero);
+        assert!(zero_cid.starts_with('z'));
+        assert_eq!(hash_from_cid(&zero_cid).as_deref(), Some(zero_hex.as_str()));
+
+        let ones = [0xffu8; 32];
+        let ones_hex = "f".repeat(64);
+        let ones_cid = cid_from_hash(&ones);
+        assert_eq!(hash_from_cid(&ones_cid).as_deref(), Some(ones_hex.as_str()));
+
+        // Storage CIDs and malformed strings are never recognized as lez-chunk CIDs
+        assert!(!is_lez_chunk_cid("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert!(!is_lez_chunk_cid("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"));
+        assert!(!is_lez_chunk_cid("z111"));
+        assert!(!is_lez_chunk_cid(""));
+        assert_eq!(hash_from_cid("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA"), None);
+    }
+
+    #[test]
+    fn probe_manifest_size_reads_only_manifest_without_fetching_pieces() {
+        struct ManifestOnlyFetcher {
+            manifest_handle: String,
+            manifest: Manifest,
+        }
+        impl LezTxFetcher for ManifestOnlyFetcher {
+            fn fetch_tx_instruction(
+                &self,
+                tx_hash_hex: &str,
+                _expected_program: &[u8; 32],
+            ) -> Result<Instruction, String> {
+                if tx_hash_hex == self.manifest_handle {
+                    Ok(Instruction::Manifest(self.manifest.clone()))
+                } else {
+                    panic!("probe_manifest_size must not fetch piece tx {tx_hash_hex}");
+                }
+            }
+        }
+
+        let payload = b"hello world media probe";
+        let bundle = build_bundle(payload, 65_536).unwrap();
+        let manifest_handle = hex_encode(&sha256(b"probe-manifest"));
+        let manifest = Manifest {
+            version: FORMAT_VERSION,
+            root: bundle.root,
+            total_size: bundle.total_size,
+            piece_size: bundle.piece_size,
+            total: bundle.total,
+            file_sha256: bundle.file_sha256,
+            filename: "clip.mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            piece_txs: vec![sha256(b"piece-0-should-not-be-fetched")],
+        };
+        let fetcher = ManifestOnlyFetcher {
+            manifest_handle: manifest_handle.clone(),
+            manifest,
+        };
+        let prog = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let sz = probe_manifest_size_with_fetcher(&fetcher, &manifest_handle, prog).unwrap();
+        assert_eq!(sz, payload.len() as u64);
     }
 
 }

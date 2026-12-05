@@ -31,7 +31,11 @@ use crate::cache::{
     VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES, MAX_CONCURRENT_PREFETCH,
     MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES,
 };
-use crate::lez_chunk::{lez_check_err, LezChunkClient, MAX_BROWSER_PIECES_PER_VIEW};
+use crate::lez_chunk::{
+    cid_from_hash_hex, fetch_and_verify_with_fetcher, hash_from_cid, is_lez_chunk_cid,
+    lez_check_err, LezChunkClient, LezTxFetcher, MAX_BROWSER_FILE_BYTES,
+    MAX_BROWSER_PIECES_PER_VIEW,
+};
 use crate::links::{
     clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text,
     is_valid_lns_name, is_valid_sha256, parse_links_list, resolve_links_tree, CachedLinksList,
@@ -47,8 +51,8 @@ use crate::static_render::{
     MAX_PAGE_SVG_PATH_BYTES,
 };
 use crate::storage::{
-    mime_for_path, sha256_hex, sniff_content_type, try_parse_manifest, SiteManifest, StorageClient,
-    DEFAULT_STORAGE_API,
+    is_valid_cid, mime_for_path, sha256_hex, sniff_content_type, try_parse_manifest, SiteManifest,
+    StorageClient, DEFAULT_STORAGE_API, MAX_DOWNLOAD_BYTES,
 };
 
 /// The trait `logos-module-builder` generates Qt/C++ bindings from.
@@ -282,29 +286,17 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// so in plain words. Pick another profile with `config_set({"network": "<name>"})`.
     fn network_get(&mut self) -> String;
 
-    /// Fetches a file stored permanently on LEZ via `lez-chunk` using its 64-hex manifest handle,
-    /// verifies every piece and manifest against LEZ, enforces browser limits (<= 8 MiB, <= 128
-    /// pieces per page view, <= 4 concurrent RPC calls), caches verified bytes by Merkle root,
-    /// and returns a native LNS Static Profile v1 render tree (or verified download card).
-    fn fetch_lez_chunk_page(
+    /// Fetches a single CID through the unified byte layer: `lez-chunk` CIDs go ONLY to LEZ
+    /// (self-verifying manifest -> Merkle root -> file SHA-256, plus optional parent-pinned
+    /// `expected_sha256` check), never to Logos Storage; other CIDs require a pinned 64-hex
+    /// `expected_sha256` and go to HTTP Storage when configured. Returns base64 bytes, verified
+    /// SHA-256, content type, filename, and `"source": "LEZ" | "Logos Storage"`.
+    fn fetch_cid_blob(
         &mut self,
-        handle: String,
-        program_id: String,
-        site_base: String,
-        viewport_width: String,
-        color_scheme: String,
-    ) -> String;
-
-    /// Saves a verified `lez-chunk` file into `$HOME/Downloads` after user confirmation.
-    /// Verifies both Merkle `expected_root` and whole-file `expected_sha256` before moving to
-    /// Downloads, reusing the root-keyed verified cache when available.
-    fn download_lez_chunk_file(
-        &mut self,
-        handle: String,
-        program_id: String,
-        expected_root: String,
+        cid: String,
         expected_sha256: String,
-        filename: String,
+        max_bytes: String,
+        program_id: String,
     ) -> String;
 
     /// Called once the module is wired to the Basecamp host.
@@ -1170,11 +1162,292 @@ fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn resolve_image_blocks_from_storage(
+/// Provenance of verified bytes returned by the unified CID byte layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobOrigin {
+    Storage,
+    Lez,
+}
+
+impl BlobOrigin {
+    fn source_label(self) -> &'static str {
+        match self {
+            Self::Storage => "Logos Storage",
+            Self::Lez => "LEZ",
+        }
+    }
+}
+
+/// Optional `lez-chunk` metadata carried alongside verified bytes when a blob came from LEZ.
+#[derive(Debug, Clone)]
+struct LezBlobMeta {
+    handle: String,
+    program_id: String,
+    root_hex: String,
+    file_sha256_hex: String,
+    size: u64,
+    piece_size: u32,
+    pieces: u32,
+    filename: String,
+    mime: String,
+    from_cache: bool,
+}
+
+impl LezBlobMeta {
+    fn to_json(&self) -> Value {
+        json!({
+            "handle": self.handle,
+            "program_id": self.program_id,
+            "root": self.root_hex,
+            "file_sha256": self.file_sha256_hex,
+            "size": self.size,
+            "piece_size": self.piece_size,
+            "pieces": self.pieces,
+            "filename": clean_display_text(&self.filename, 256),
+            "mime": clean_display_text(&self.mime, 128),
+            "from_cache": self.from_cache,
+        })
+    }
+}
+
+/// Verified blob returned by the unified CID byte layer.
+#[derive(Debug, Clone)]
+struct VerifiedCidBlob {
+    bytes: Vec<u8>,
+    sha256: String,
+    content_type: String,
+    origin: BlobOrigin,
+    lez_meta: Option<LezBlobMeta>,
+}
+
+/// Byte-layer backend for non-`lez-chunk` CIDs (Logos Storage).
+trait StorageByteSource: Sync {
+    fn fetch_storage(
+        &self,
+        cid: &str,
+        expected_sha256: &str,
+        expected_size: Option<usize>,
+        max_bytes: usize,
+    ) -> Result<crate::storage::Downloaded, String>;
+}
+
+struct HttpStorageSource {
+    storage_api: String,
+    private_only: bool,
+}
+
+impl StorageByteSource for HttpStorageSource {
+    fn fetch_storage(
+        &self,
+        cid: &str,
+        expected_sha256: &str,
+        expected_size: Option<usize>,
+        max_bytes: usize,
+    ) -> Result<crate::storage::Downloaded, String> {
+        if is_lez_chunk_cid(cid) {
+            return Err(format!(
+                "Refused to send lez-chunk CID `{cid}` to Logos Storage"
+            ));
+        }
+        if self.private_only {
+            return Err(PRIVATE_ROUTE_UNAVAILABLE.to_owned());
+        }
+        StorageClient::new(&self.storage_api).download_capped(
+            cid,
+            Some(expected_sha256),
+            expected_size,
+            max_bytes,
+        )
+    }
+}
+
+/// Byte-layer backend for `lez-chunk` CIDs (LEZ transactions only).
+struct LezSource<'a, L: LezTxFetcher> {
+    fetcher: &'a L,
+    program_id: &'a str,
+}
+
+/// Validates a CID + optional SHA-256 pin pair:
+/// - `lez-chunk` CIDs self-verify via manifest -> Merkle root -> file SHA-256, so a missing pin
+///   is allowed (`Ok(None)`), while a non-empty pin must be valid 64-hex and will be enforced.
+/// - All other CIDs (Logos Storage) MUST carry a valid 64-hex SHA-256 pin.
+fn validate_entry_pin(cid: &str, expected_sha256: Option<&str>) -> Result<Option<String>, String> {
+    let trimmed_sha = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
+    if is_lez_chunk_cid(cid) {
+        match trimmed_sha {
+            None => Ok(None),
+            Some(s) if is_valid_sha256(s) => Ok(Some(s.to_ascii_lowercase())),
+            Some(_) => Err(lez_check_err("invalid pinned 64-hex SHA-256 hash")),
+        }
+    } else {
+        match trimmed_sha {
+            Some(s) if is_valid_sha256(s) => Ok(Some(s.to_ascii_lowercase())),
+            _ => Err("Unverified file skipped: missing pinned 64-hex SHA-256 hash".to_owned()),
+        }
+    }
+}
+
+/// Unified CID byte layer: routes `lez-chunk` CIDs strictly to LEZ (never to Logos Storage) and
+/// all other CIDs to Logos Storage. Checks any parent-pinned SHA-256 on both paths.
+#[allow(clippy::too_many_arguments)]
+fn fetch_cid_blob_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+    cid: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<usize>,
+    max_bytes: usize,
+    storage: &S,
+    lez: Option<&LezSource<'_, L>>,
+    piece_budget_remaining: &mut usize,
+    disk_cache: &mut VerifiedDiskCache,
+) -> Result<VerifiedCidBlob, String> {
+    let clean_cid = cid.trim();
+    if !is_valid_cid(clean_cid) {
+        return Err(format!("invalid CID `{clean_cid}`"));
+    }
+    let pinned_sha = validate_entry_pin(clean_cid, expected_sha256)?;
+
+    if let Some(handle) = hash_from_cid(clean_cid) {
+        // lez-chunk CID: NEVER contact Logos Storage.
+        let Some(lez_src) = lez else {
+            return Err(lez_check_err(
+                "no LEZ RPC URL or lez-chunk program id is configured on the active network profile",
+            ));
+        };
+        let verified = fetch_and_verify_with_fetcher(
+            lez_src.fetcher,
+            &handle,
+            lez_src.program_id,
+            *piece_budget_remaining,
+            (max_bytes as u64).min(MAX_BROWSER_FILE_BYTES),
+            disk_cache,
+        )?;
+        *piece_budget_remaining =
+            piece_budget_remaining.saturating_sub(verified.manifest.total as usize);
+        if let Some(exp_sz) = expected_size {
+            if verified.bytes.len() != exp_sz {
+                return Err(lez_check_err(format!(
+                    "file size mismatch for CID {clean_cid}: expected {exp_sz} bytes, got {}",
+                    verified.bytes.len()
+                )));
+            }
+        }
+        if let Some(ref exp) = pinned_sha {
+            if verified.file_sha256_hex != *exp {
+                return Err(lez_check_err(format!(
+                    "SHA-256 mismatch for CID {clean_cid}: expected {exp}, got {}",
+                    verified.file_sha256_hex
+                )));
+            }
+        }
+        let ct = if verified.manifest.mime.trim().is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            verified.manifest.mime.trim().to_owned()
+        };
+        let meta = LezBlobMeta {
+            handle: verified.handle,
+            program_id: verified.program_id,
+            root_hex: verified.root_hex,
+            file_sha256_hex: verified.file_sha256_hex.clone(),
+            size: verified.manifest.total_size,
+            piece_size: verified.manifest.piece_size,
+            pieces: verified.manifest.total,
+            filename: verified.manifest.filename,
+            mime: verified.manifest.mime,
+            from_cache: verified.from_cache,
+        };
+        return Ok(VerifiedCidBlob {
+            bytes: verified.bytes,
+            sha256: verified.file_sha256_hex,
+            content_type: ct,
+            origin: BlobOrigin::Lez,
+            lez_meta: Some(meta),
+        });
+    }
+
+    // Non-lez-chunk CID: Logos Storage only, with mandatory pinned 64-hex SHA-256.
+    let exp_lower = pinned_sha.expect("validate_entry_pin guarantees pinned sha256 for Storage CIDs");
+    if let CacheReadOutcome::Hit { bytes, sha256, .. } =
+        disk_cache.get_verified(&exp_lower, None, AssetKind::Blob)
+    {
+        let size_ok = bytes.len() <= max_bytes && expected_size.map_or(true, |sz| bytes.len() == sz);
+        if size_ok {
+            return Ok(VerifiedCidBlob {
+                bytes,
+                sha256,
+                content_type: "application/octet-stream".to_owned(),
+                origin: BlobOrigin::Storage,
+                lez_meta: None,
+            });
+        }
+    }
+    let dl = storage.fetch_storage(clean_cid, &exp_lower, expected_size, max_bytes)?;
+    if !dl.verified || dl.sha256 != exp_lower {
+        return Err(format!("Unverified file skipped for CID {clean_cid}"));
+    }
+    let _ = disk_cache.put_verified(&dl.bytes, &dl.sha256, AssetKind::Blob, None);
+    Ok(VerifiedCidBlob {
+        bytes: dl.bytes,
+        sha256: dl.sha256,
+        content_type: dl.content_type,
+        origin: BlobOrigin::Storage,
+        lez_meta: None,
+    })
+}
+
+fn resolve_blob_content_type(blob: &VerifiedCidBlob, path_hint: Option<&str>) -> String {
+    if blob.origin == BlobOrigin::Lez {
+        let bare = bare_mime_type(&blob.content_type);
+        if !bare.is_empty() {
+            return blob.content_type.clone();
+        }
+    }
+    let hint = path_hint
+        .map(mime_for_path)
+        .unwrap_or(blob.content_type.as_str());
+    let sniffed = sniff_content_type(&blob.bytes, hint);
+    if bare_mime_type(&sniffed) == "application/octet-stream" {
+        if let Some(img_mime) = sniff_raster_image_mime(&blob.bytes) {
+            return img_mime.to_owned();
+        }
+    }
+    sniffed
+}
+
+fn safe_download_filename_for_blob(blob: &VerifiedCidBlob, cid: &str, path_hint: &str) -> String {
+    if let Some(ref meta) = blob.lez_meta {
+        if !meta.filename.trim().is_empty() {
+            return safe_lez_chunk_download_filename(&meta.filename, &meta.handle);
+        }
+    }
+    if let Some(base) = Path::new(path_hint).file_name().and_then(|s| s.to_str()) {
+        let clean = clean_display_text(base, 200);
+        if validate_download_filename(&clean).is_ok() {
+            return clean;
+        }
+    }
+    format!("file-{}.bin", &cid[..cid.len().min(12)])
+}
+
+struct StaticRenderOutcome {
+    kind: String,
+    raw_html: String,
+    stylesheets_map: HashMap<String, String>,
+    image_data_map: serde_json::Map<String, Value>,
+    extra_downloads: Vec<Value>,
+    can_save: bool,
+    doc: StaticDocument,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_image_blocks_with_sources<S: StorageByteSource, L: LezTxFetcher>(
     blocks: &mut [RenderBlock],
-    client: &StorageClient,
+    storage: &S,
+    lez: Option<&LezSource<'_, L>>,
+    piece_budget_remaining: &mut usize,
     links_root: Option<&LinksList>,
     folder_cache: &mut HashMap<String, CachedLinksList>,
+    disk_cache: &mut VerifiedDiskCache,
 ) {
     const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
     let mut page_pixels_used: u64 = 0;
@@ -1182,22 +1455,23 @@ fn resolve_image_blocks_from_storage(
         if block.kind != "image" || block.data_uri.is_some() {
             continue;
         }
-        // Security (Findings 6 & 11): Never fetch unpinned `cid://` subresources.
+        // Security (Findings 6 & 11): Never fetch unpinned `cid://` Storage subresources.
         if block.src_cid.is_some() {
             continue;
         }
-        let target: Option<(String, String)> =
+        let target: Option<(String, Option<String>)> =
             if let (Some(ref img_path), Some(root)) = (&block.src_path, links_root) {
                 let outcome = resolve_links_tree(root, img_path, folder_cache, |dir_cid, dir_sha| {
-                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
-                        return Err(format!(
-                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
-                        ));
-                    };
-                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
-                    if !blob.verified {
-                        return Err(format!("Unverified subfolder {dir_cid}"));
-                    }
+                    let blob = fetch_cid_blob_with_sources(
+                        dir_cid,
+                        dir_sha,
+                        None,
+                        crate::links::MAX_LINKS_LIST_BYTES,
+                        storage,
+                        lez,
+                        piece_budget_remaining,
+                        disk_cache,
+                    )?;
                     let text = String::from_utf8(blob.bytes)
                         .map_err(|e| format!("invalid UTF-8 in subfolder {dir_cid}: {e}"))?;
                     let list = parse_links_list(&text)?;
@@ -1207,11 +1481,11 @@ fn resolve_image_blocks_from_storage(
                     })
                 });
                 match outcome {
-                    Ok(ResolveOutcome::Found(found)) if found.folders_verified => found
-                        .entry
-                        .sha256
-                        .filter(|s| is_valid_sha256(s))
-                        .map(|sha| (found.entry.cid, sha.to_ascii_lowercase())),
+                    Ok(ResolveOutcome::Found(found)) if found.folders_verified => {
+                        validate_entry_pin(&found.entry.cid, found.entry.sha256.as_deref())
+                            .ok()
+                            .map(|sha_opt| (found.entry.cid, sha_opt))
+                    }
                     _ => None,
                 }
             } else {
@@ -1221,8 +1495,17 @@ fn resolve_image_blocks_from_storage(
         let Some((cid, expected_sha)) = target else {
             continue;
         };
-        if let Ok(dl) = client.download(&cid, Some(&expected_sha), None) {
-            if dl.verified && dl.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+        if let Ok(dl) = fetch_cid_blob_with_sources(
+            &cid,
+            expected_sha.as_deref(),
+            None,
+            MAX_INLINE_IMAGE_BYTES,
+            storage,
+            lez,
+            piece_budget_remaining,
+            disk_cache,
+        ) {
+            if dl.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
                 if let Ok((w, h)) = validate_image_dimensions(&dl.bytes) {
                     let px = (w as u64).saturating_mul(h as u64);
                     if page_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS {
@@ -1528,76 +1811,47 @@ impl LnsBrowser {
         budget
     }
 
-    fn download_cid_cached(
-        &mut self,
-        client: &StorageClient,
-        cid: &str,
-        expected_sha256: Option<&str>,
-        expected_size: Option<usize>,
-    ) -> Result<crate::storage::Downloaded, String> {
-        let Some(exp) = expected_sha256.filter(|s| is_valid_sha256(s)) else {
-            return Err("Unverified file skipped: missing pinned 64-hex SHA-256 hash".to_owned());
-        };
-        if let CacheReadOutcome::Hit { bytes, sha256, .. } =
-            self.disk_cache.get_verified(exp, None, AssetKind::Blob)
-        {
-            let size_ok = expected_size.map_or(true, |sz| bytes.len() == sz);
-            if size_ok {
-                return Ok(crate::storage::Downloaded {
-                    bytes,
-                    sha256,
-                    content_type: "application/octet-stream".to_owned(),
-                    verified: true,
-                });
-            }
+    fn http_storage_source(&self) -> HttpStorageSource {
+        HttpStorageSource {
+            storage_api: self.storage_api.clone(),
+            private_only: self.private_only,
         }
-        let dl = client.download(cid, Some(exp), expected_size)?;
-        if !dl.verified {
-            return Err(format!("Unverified file skipped for CID {cid}"));
-        }
-        let _ = self
-            .disk_cache
-            .put_verified(&dl.bytes, &dl.sha256, AssetKind::Blob, None);
-        Ok(dl)
     }
 
-    fn resolve_asset_target(
-        client: &StorageClient,
+    fn active_lez_client(&self, program_override: &str) -> Result<(LezChunkClient, String), String> {
+        let (rpc_url, eff_program) = self.active_lez_chunk_target(program_override)?;
+        let client = LezChunkClient::new(&rpc_url)?;
+        Ok((client, eff_program))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_asset_target_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+        piece_budget_remaining: &mut usize,
         src_cid: Option<&str>,
         src_path: Option<&str>,
         links_root: Option<&LinksList>,
         manifest: Option<&SiteManifest>,
         folder_cache: &mut HashMap<String, CachedLinksList>,
         disk_cache: &mut VerifiedDiskCache,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, Option<String>)> {
         // Security (Findings 6 & 11): Never fetch arbitrary unpinned `cid://` subresources.
         if src_cid.is_some() {
             return None;
         }
         if let (Some(p), Some(root)) = (src_path, links_root) {
             let outcome = resolve_links_tree(root, p, folder_cache, |dir_cid, dir_sha| {
-                let Some(exp) = dir_sha.filter(|s| is_valid_sha256(s)) else {
-                    return Err(format!(
-                        "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
-                    ));
-                };
-                if let CacheReadOutcome::Hit { bytes, sha256, .. } =
-                    disk_cache.get_verified(exp, None, AssetKind::Blob)
-                {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        if let Ok(list) = parse_links_list(&text) {
-                            return Ok(CachedLinksList {
-                                list,
-                                sha256: Some(sha256),
-                            });
-                        }
-                    }
-                }
-                let blob = client.download(dir_cid, Some(exp), None)?;
-                if !blob.verified {
-                    return Err(format!("Unverified subfolder {dir_cid}"));
-                }
-                let _ = disk_cache.put_verified(&blob.bytes, &blob.sha256, AssetKind::Blob, None);
+                let blob = fetch_cid_blob_with_sources(
+                    dir_cid,
+                    dir_sha,
+                    None,
+                    crate::links::MAX_LINKS_LIST_BYTES,
+                    storage,
+                    lez,
+                    piece_budget_remaining,
+                    disk_cache,
+                )?;
                 let text = String::from_utf8(blob.bytes)
                     .map_err(|e| format!("invalid UTF-8 in subfolder {dir_cid}: {e}"))?;
                 let list = parse_links_list(&text)?;
@@ -1607,56 +1861,73 @@ impl LnsBrowser {
                 })
             });
             match outcome {
-                Ok(ResolveOutcome::Found(found)) if found.folders_verified => found
-                    .entry
-                    .sha256
-                    .filter(|s| is_valid_sha256(s))
-                    .map(|sha| (found.entry.cid, sha.to_ascii_lowercase())),
+                Ok(ResolveOutcome::Found(found)) if found.folders_verified => {
+                    validate_entry_pin(&found.entry.cid, found.entry.sha256.as_deref())
+                        .ok()
+                        .map(|sha_opt| (found.entry.cid, sha_opt))
+                }
                 _ => None,
             }
         } else if let (Some(p), Some(m)) = (src_path, manifest) {
             let norm = normalize_site_path(p);
             m.files.get(&norm).and_then(|e| {
-                e.sha256
-                    .as_deref()
-                    .filter(|s| is_valid_sha256(s))
-                    .map(|sha| (e.cid.clone(), sha.to_ascii_lowercase()))
+                validate_entry_pin(&e.cid, e.sha256.as_deref())
+                    .ok()
+                    .map(|sha_opt| (e.cid.clone(), sha_opt))
             })
         } else {
             None
         }
     }
 
-    fn populate_static_doc_assets(
+    #[allow(clippy::too_many_arguments)]
+    fn populate_static_doc_assets_with_sources<S: StorageByteSource, L: LezTxFetcher>(
         &mut self,
         doc: &mut StaticDocument,
-        client: &StorageClient,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+        piece_budget_remaining: &mut usize,
         links_root: Option<&LinksList>,
         manifest: Option<&SiteManifest>,
-    ) {
+    ) -> serde_json::Map<String, Value> {
         const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
         const MAX_SVG_ASSET_BYTES: usize = 64 * 1024;
         let mut budget = self.materialize_inline_assets(doc);
 
-        // 1. Resolve image targets & serve verified cache hits immediately
         let mut img_file_urls: HashMap<String, (String, u32, u32)> = HashMap::new();
         let mut img_svg_blocks: HashMap<String, RenderBlock> = HashMap::new();
-        let mut pending_imgs: Vec<(String, String, String)> = Vec::new();
+        let mut image_data_map = serde_json::Map::new();
+        let mut pending_storage_imgs: Vec<(String, String, String)> = Vec::new();
+        let mut pending_lez_imgs: Vec<(String, String, Option<String>, bool)> = Vec::new();
 
+        // 1. Resolve image targets (site-local paths + legacy `lezchunk:<hex>` refs)
         for img_ref in &doc.images {
             let key = img_ref
                 .src_path
                 .clone()
                 .or_else(|| img_ref.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                .or_else(|| img_ref.src_chunk.as_ref().map(|c| format!("lezchunk:{c}")))
                 .unwrap_or_default();
             if key.is_empty()
                 || img_file_urls.contains_key(&key)
                 || img_svg_blocks.contains_key(&key)
+                || image_data_map.contains_key(&key)
             {
                 continue;
             }
-            let Some((cid, expected_sha)) = Self::resolve_asset_target(
-                client,
+            if let Some(ref ch) = img_ref.src_chunk {
+                if let Ok(lez_cid) = cid_from_hash_hex(ch) {
+                    pending_lez_imgs.push((key, lez_cid, None, true));
+                } else {
+                    doc.skipped_unverified += 1;
+                    image_data_map.insert(key, json!({ "blocked": true }));
+                }
+                continue;
+            }
+            let Some((cid, expected_sha_opt)) = Self::resolve_asset_target_with_sources(
+                storage,
+                lez,
+                piece_budget_remaining,
                 img_ref.src_cid.as_deref(),
                 img_ref.src_path.as_deref(),
                 links_root,
@@ -1664,6 +1935,14 @@ impl LnsBrowser {
                 &mut self.folder_cache,
                 &mut self.disk_cache,
             ) else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            if is_lez_chunk_cid(&cid) {
+                pending_lez_imgs.push((key, cid, expected_sha_opt, false));
+                continue;
+            }
+            let Some(expected_sha) = expected_sha_opt else {
                 doc.skipped_unverified += 1;
                 continue;
             };
@@ -1691,6 +1970,8 @@ impl LnsBrowser {
                             if let Some(trimmed) =
                                 trim_svg_block_to_budget(block, &mut budget, &mut doc.truncated)
                             {
+                                image_data_map
+                                    .insert(key.clone(), svg_block_to_patch_json(&trimmed));
                                 img_svg_blocks.insert(key, trimmed);
                             }
                             continue;
@@ -1705,6 +1986,14 @@ impl LnsBrowser {
                         let px = (w as u64).saturating_mul(h as u64);
                         if budget.image_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS {
                             budget.image_pixels_used = budget.image_pixels_used.saturating_add(px);
+                            image_data_map.insert(
+                                key.clone(),
+                                json!({
+                                    "file_url": file_url,
+                                    "natural_width": w,
+                                    "natural_height": h,
+                                }),
+                            );
                             img_file_urls.insert(key, (file_url, w, h));
                         } else {
                             doc.truncated = true;
@@ -1713,11 +2002,12 @@ impl LnsBrowser {
                     }
                 }
             }
-            pending_imgs.push((key, cid, expected_sha));
+            pending_storage_imgs.push((key, cid, expected_sha));
         }
 
         // 2. Resolve font targets & serve verified cache hits immediately
-        let mut pending_fonts: Vec<(usize, String, String)> = Vec::new();
+        let mut pending_storage_fonts: Vec<(usize, String, String)> = Vec::new();
+        let mut pending_lez_fonts: Vec<(usize, String, Option<String>)> = Vec::new();
         let font_refs: Vec<(usize, Option<String>, Option<String>)> = doc
             .fonts
             .iter()
@@ -1726,8 +2016,10 @@ impl LnsBrowser {
             .map(|(idx, f)| (idx, f.src_cid.clone(), f.src_path.clone()))
             .collect();
         for (idx, src_cid, src_path) in font_refs {
-            let Some((cid, expected_sha)) = Self::resolve_asset_target(
-                client,
+            let Some((cid, expected_sha_opt)) = Self::resolve_asset_target_with_sources(
+                storage,
+                lez,
+                piece_budget_remaining,
                 src_cid.as_deref(),
                 src_path.as_deref(),
                 links_root,
@@ -1735,6 +2027,14 @@ impl LnsBrowser {
                 &mut self.folder_cache,
                 &mut self.disk_cache,
             ) else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            if is_lez_chunk_cid(&cid) {
+                pending_lez_fonts.push((idx, cid, expected_sha_opt));
+                continue;
+            }
+            let Some(expected_sha) = expected_sha_opt else {
                 doc.skipped_unverified += 1;
                 continue;
             };
@@ -1750,38 +2050,40 @@ impl LnsBrowser {
                     continue;
                 }
             }
-            pending_fonts.push((idx, cid, expected_sha));
+            pending_storage_fonts.push((idx, cid, expected_sha));
         }
 
-        // 3. Fetch missing images & fonts in bounded parallel (max 6 concurrent)
-        enum PendingAsset {
+        // 3a. Fetch missing Storage images & fonts in bounded parallel (max 6 concurrent)
+        enum PendingStorageAsset {
             Img(String, String, String),
             Font(usize, String, String),
         }
-        let mut batch: Vec<PendingAsset> =
-            Vec::with_capacity(pending_imgs.len() + pending_fonts.len());
-        for (k, cid, sha) in pending_imgs {
-            batch.push(PendingAsset::Img(k, cid, sha));
+        let mut storage_batch: Vec<PendingStorageAsset> =
+            Vec::with_capacity(pending_storage_imgs.len() + pending_storage_fonts.len());
+        for (k, cid, sha) in pending_storage_imgs {
+            storage_batch.push(PendingStorageAsset::Img(k, cid, sha));
         }
-        for (idx, cid, sha) in pending_fonts {
-            batch.push(PendingAsset::Font(idx, cid, sha));
+        for (idx, cid, sha) in pending_storage_fonts {
+            storage_batch.push(PendingStorageAsset::Font(idx, cid, sha));
         }
-        let storage_api = self.storage_api.clone();
-        let fetched = run_bounded_parallel(batch, MAX_CONCURRENT_PREFETCH, |item| {
-            let cl = StorageClient::new(&storage_api);
+        let fetched_storage = run_bounded_parallel(storage_batch, MAX_CONCURRENT_PREFETCH, |item| {
             match item {
-                PendingAsset::Img(key, cid, sha) => {
-                    let res = cl.download(&cid, Some(&sha), None).ok();
+                PendingStorageAsset::Img(key, cid, sha) => {
+                    let res = storage
+                        .fetch_storage(&cid, &sha, None, MAX_INLINE_IMAGE_BYTES)
+                        .ok();
                     (Some(key), None, res)
                 }
-                PendingAsset::Font(idx, cid, sha) => {
-                    let res = cl.download(&cid, Some(&sha), None).ok();
+                PendingStorageAsset::Font(idx, cid, sha) => {
+                    let res = storage
+                        .fetch_storage(&cid, &sha, None, MAX_INLINE_IMAGE_BYTES)
+                        .ok();
                     (None, Some(idx), res)
                 }
             }
         });
 
-        for (img_key_opt, font_idx_opt, dl_opt) in fetched {
+        for (img_key_opt, font_idx_opt, dl_opt) in fetched_storage {
             let Some(dl) = dl_opt else {
                 doc.skipped_unverified += 1;
                 continue;
@@ -1809,6 +2111,10 @@ impl LnsBrowser {
                                         &mut budget,
                                         &mut doc.truncated,
                                     ) {
+                                        image_data_map.insert(
+                                            key.clone(),
+                                            svg_block_to_patch_json(&trimmed),
+                                        );
                                         img_svg_blocks.insert(key, trimmed);
                                     }
                                 }
@@ -1827,6 +2133,14 @@ impl LnsBrowser {
                                 ) {
                                     budget.image_pixels_used =
                                         budget.image_pixels_used.saturating_add(px);
+                                    image_data_map.insert(
+                                        key.clone(),
+                                        json!({
+                                            "file_url": cached.file_url,
+                                            "natural_width": w,
+                                            "natural_height": h,
+                                        }),
+                                    );
                                     img_file_urls.insert(key, (cached.file_url, w, h));
                                 }
                             } else {
@@ -1845,27 +2159,150 @@ impl LnsBrowser {
             }
         }
 
+        // 3b. Fetch `lez-chunk` images & fonts strictly via LEZ (never Storage)
+        for (key, cid, sha_opt, is_chunk_src) in pending_lez_imgs {
+            if *piece_budget_remaining == 0 {
+                doc.skipped_unverified += 1;
+                doc.truncated = true;
+                if is_chunk_src {
+                    image_data_map.insert(key, json!({ "blocked": true }));
+                }
+                continue;
+            }
+            let Ok(blob) = fetch_cid_blob_with_sources(
+                &cid,
+                sha_opt.as_deref(),
+                None,
+                MAX_INLINE_IMAGE_BYTES,
+                storage,
+                lez,
+                piece_budget_remaining,
+                &mut self.disk_cache,
+            ) else {
+                doc.skipped_unverified += 1;
+                if is_chunk_src {
+                    image_data_map.insert(key, json!({ "blocked": true }));
+                }
+                continue;
+            };
+            let decl_mime = bare_mime_type(&blob.content_type);
+            let mut applied = false;
+            if blob.bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+                if (decl_mime == "image/svg+xml" || (decl_mime.is_empty() && is_svg_bytes(&blob.bytes)))
+                    && blob.bytes.len() <= MAX_SVG_ASSET_BYTES
+                    && is_svg_bytes(&blob.bytes)
+                {
+                    if let Ok(svg_str) = String::from_utf8(blob.bytes) {
+                        if let Some(block) = sanitize_standalone_svg(&svg_str, &doc.page_color) {
+                            if let Some(trimmed) =
+                                trim_svg_block_to_budget(block, &mut budget, &mut doc.truncated)
+                            {
+                                image_data_map
+                                    .insert(key.clone(), svg_block_to_patch_json(&trimmed));
+                                img_svg_blocks.insert(key.clone(), trimmed);
+                                applied = true;
+                            }
+                        }
+                    }
+                } else if let Some(sniffed) = sniff_raster_image_mime(&blob.bytes) {
+                    let mime_ok = decl_mime.is_empty()
+                        || decl_mime == "application/octet-stream"
+                        || decl_mime == sniffed;
+                    if mime_ok {
+                        if let Ok((w, h)) = validate_image_dimensions(&blob.bytes) {
+                            let px = (w as u64).saturating_mul(h as u64);
+                            if budget.image_pixels_used.saturating_add(px) <= MAX_PAGE_IMAGE_PIXELS
+                            {
+                                if let Ok(cached) = self.disk_cache.put_verified(
+                                    &blob.bytes,
+                                    &blob.sha256,
+                                    AssetKind::Image,
+                                    None,
+                                ) {
+                                    budget.image_pixels_used =
+                                        budget.image_pixels_used.saturating_add(px);
+                                    image_data_map.insert(
+                                        key.clone(),
+                                        json!({
+                                            "file_url": cached.file_url,
+                                            "natural_width": w,
+                                            "natural_height": h,
+                                        }),
+                                    );
+                                    img_file_urls.insert(key.clone(), (cached.file_url, w, h));
+                                    applied = true;
+                                }
+                            } else {
+                                doc.truncated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !applied {
+                doc.skipped_unverified += 1;
+                if is_chunk_src {
+                    image_data_map.insert(key, json!({ "blocked": true }));
+                }
+            }
+        }
+
+        for (idx, cid, sha_opt) in pending_lez_fonts {
+            if *piece_budget_remaining == 0 {
+                doc.skipped_unverified += 1;
+                doc.truncated = true;
+                continue;
+            }
+            let Ok(blob) = fetch_cid_blob_with_sources(
+                &cid,
+                sha_opt.as_deref(),
+                None,
+                MAX_INLINE_IMAGE_BYTES,
+                storage,
+                lez,
+                piece_budget_remaining,
+                &mut self.disk_cache,
+            ) else {
+                doc.skipped_unverified += 1;
+                continue;
+            };
+            if let Ok((file_url, _, private_family)) =
+                self.cache_verified_font_bytes(&blob.bytes, &blob.sha256, None)
+            {
+                doc.fonts[idx].file_url = Some(file_url);
+                doc.fonts[idx].private_family = Some(private_family);
+            }
+        }
+
         if !img_file_urls.is_empty() || !img_svg_blocks.is_empty() {
             apply_image_assets_to_node(&mut doc.root, &img_file_urls, &img_svg_blocks);
         }
+        mark_unresolved_chunk_images_blocked(&mut doc.root);
         if let Some(m) = manifest {
             apply_manifest_media_sizes(&mut doc.root, m);
         }
+        image_data_map
     }
 
-    fn render_static_bytes(
+    #[allow(clippy::too_many_arguments)]
+    fn render_static_bytes_with_sources<S: StorageByteSource, L: LezTxFetcher>(
         &mut self,
-        bytes: &[u8],
+        blob: &VerifiedCidBlob,
+        cid: &str,
         content_type: &str,
         site_base: &str,
         current_path: &str,
         viewport_width: f64,
         scheme: ColorScheme,
         media: MediaPrefs,
-        client: Option<&StorageClient>,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+        piece_budget_remaining: &mut usize,
         links_root: Option<&LinksList>,
         manifest: Option<&SiteManifest>,
-    ) -> (String, String, HashMap<String, String>, StaticDocument) {
+    ) -> Result<StaticRenderOutcome, String> {
+        const MAX_SVG_ASSET_BYTES: usize = 64 * 1024;
+        let bare = bare_mime_type(content_type);
         let lower = content_type.to_ascii_lowercase();
         let opts = RenderOptions {
             site_base: site_base.to_owned(),
@@ -1877,117 +2314,1102 @@ impl LnsBrowser {
         let mut stylesheets_map: HashMap<String, String> = HashMap::new();
         let mut skipped_css: usize = 0;
 
-        if lower.contains("html") {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            if let Some(cl) = client {
-                let mut pending_sheets: Vec<(String, String, String)> = Vec::new();
-                for sref in extract_stylesheet_refs(&text, site_base, current_path) {
-                    let key = sref
-                        .src_path
-                        .clone()
-                        .or_else(|| sref.src_cid.as_ref().map(|c| format!("cid://{c}")))
-                        .unwrap_or_default();
-                    if key.is_empty() || stylesheets_map.contains_key(&key) {
-                        continue;
+        if bare == "text/html" || bare == "application/xhtml+xml" || lower.contains("html") {
+            let text = if blob.origin == BlobOrigin::Lez {
+                String::from_utf8(blob.bytes.clone())
+                    .map_err(|_| lez_check_err("HTML file is not valid UTF-8"))?
+            } else {
+                String::from_utf8_lossy(&blob.bytes).into_owned()
+            };
+            let mut pending_storage_sheets: Vec<(String, String, String)> = Vec::new();
+            let mut pending_lez_sheets: Vec<(String, String, Option<String>)> = Vec::new();
+            for sref in extract_stylesheet_refs(&text, site_base, current_path) {
+                let key = sref
+                    .src_path
+                    .clone()
+                    .or_else(|| sref.src_cid.as_ref().map(|c| format!("cid://{c}")))
+                    .unwrap_or_default();
+                if key.is_empty() || stylesheets_map.contains_key(&key) {
+                    continue;
+                }
+                let Some((s_cid, expected_sha_opt)) = Self::resolve_asset_target_with_sources(
+                    storage,
+                    lez,
+                    piece_budget_remaining,
+                    sref.src_cid.as_deref(),
+                    sref.src_path.as_deref(),
+                    links_root,
+                    manifest,
+                    &mut self.folder_cache,
+                    &mut self.disk_cache,
+                ) else {
+                    skipped_css += 1;
+                    continue;
+                };
+                if is_lez_chunk_cid(&s_cid) {
+                    pending_lez_sheets.push((key, s_cid, expected_sha_opt));
+                    continue;
+                }
+                let Some(expected_sha) = expected_sha_opt else {
+                    skipped_css += 1;
+                    continue;
+                };
+                if let CacheReadOutcome::Hit { bytes, .. } =
+                    self.disk_cache
+                        .get_verified(&expected_sha, None, AssetKind::Blob)
+                {
+                    if bytes.len() <= crate::static_render::MAX_CSS_BYTES {
+                        if let Ok(css_str) = String::from_utf8(bytes) {
+                            stylesheets_map.insert(key, css_str);
+                            continue;
+                        }
                     }
-                    let Some((cid, expected_sha)) = Self::resolve_asset_target(
-                        cl,
-                        sref.src_cid.as_deref(),
-                        sref.src_path.as_deref(),
-                        links_root,
-                        manifest,
-                        &mut self.folder_cache,
-                        &mut self.disk_cache,
-                    ) else {
+                }
+                pending_storage_sheets.push((key, s_cid, expected_sha));
+            }
+            if !pending_storage_sheets.is_empty() {
+                let fetched_sheets = run_bounded_parallel(
+                    pending_storage_sheets,
+                    MAX_CONCURRENT_PREFETCH,
+                    |(key, s_cid, sha)| {
+                        let dl = storage
+                            .fetch_storage(
+                                &s_cid,
+                                &sha,
+                                None,
+                                crate::static_render::MAX_CSS_BYTES,
+                            )
+                            .ok();
+                        (key, dl)
+                    },
+                );
+                for (key, dl_opt) in fetched_sheets {
+                    let Some(dl) = dl_opt else {
                         skipped_css += 1;
                         continue;
                     };
-                    if let CacheReadOutcome::Hit { bytes, .. } =
-                        self.disk_cache.get_verified(&expected_sha, None, AssetKind::Blob)
-                    {
-                        if bytes.len() <= crate::static_render::MAX_CSS_BYTES {
-                            if let Ok(css_str) = String::from_utf8(bytes) {
-                                stylesheets_map.insert(key, css_str);
-                                continue;
-                            }
-                        }
+                    if !dl.verified {
+                        skipped_css += 1;
+                        continue;
                     }
-                    pending_sheets.push((key, cid, expected_sha));
-                }
-                if !pending_sheets.is_empty() {
-                    let storage_api = self.storage_api.clone();
-                    let fetched_sheets = run_bounded_parallel(
-                        pending_sheets,
-                        MAX_CONCURRENT_PREFETCH,
-                        |(key, cid, sha)| {
-                            let c = StorageClient::new(&storage_api);
-                            let dl = c.download(&cid, Some(&sha), None).ok();
-                            (key, dl)
-                        },
+                    let _ = self.disk_cache.put_verified(
+                        &dl.bytes,
+                        &dl.sha256,
+                        AssetKind::Blob,
+                        None,
                     );
-                    for (key, dl_opt) in fetched_sheets {
-                        let Some(dl) = dl_opt else {
-                            skipped_css += 1;
-                            continue;
-                        };
-                        if !dl.verified {
-                            skipped_css += 1;
-                            continue;
-                        }
-                        let _ = self.disk_cache.put_verified(
-                            &dl.bytes,
-                            &dl.sha256,
-                            AssetKind::Blob,
-                            None,
-                        );
-                        if dl.bytes.len() <= crate::static_render::MAX_CSS_BYTES {
-                            if let Ok(css_str) = String::from_utf8(dl.bytes) {
-                                stylesheets_map.insert(key, css_str);
-                            }
+                    if dl.bytes.len() <= crate::static_render::MAX_CSS_BYTES {
+                        if let Ok(css_str) = String::from_utf8(dl.bytes) {
+                            stylesheets_map.insert(key, css_str);
                         }
                     }
                 }
+            }
+            for (key, s_cid, sha_opt) in pending_lez_sheets {
+                if let Ok(sheet_blob) = fetch_cid_blob_with_sources(
+                    &s_cid,
+                    sha_opt.as_deref(),
+                    None,
+                    crate::static_render::MAX_CSS_BYTES,
+                    storage,
+                    lez,
+                    piece_budget_remaining,
+                    &mut self.disk_cache,
+                ) {
+                    if sheet_blob.bytes.len() <= crate::static_render::MAX_CSS_BYTES {
+                        if let Ok(css_str) = String::from_utf8(sheet_blob.bytes) {
+                            stylesheets_map.insert(key, css_str);
+                            continue;
+                        }
+                    }
+                }
+                skipped_css += 1;
             }
             let mut doc = render_static_html(&text, &stylesheets_map, &opts);
             doc.skipped_unverified += skipped_css;
-            if let Some(cl) = client {
-                self.populate_static_doc_assets(&mut doc, cl, links_root, manifest);
-            } else {
-                self.materialize_inline_assets(&mut doc);
-            }
-            return ("html".to_owned(), text, stylesheets_map, doc);
+            let image_data_map = self.populate_static_doc_assets_with_sources(
+                &mut doc,
+                storage,
+                lez,
+                piece_budget_remaining,
+                links_root,
+                manifest,
+            );
+            return Ok(StaticRenderOutcome {
+                kind: "html".to_owned(),
+                raw_html: text,
+                stylesheets_map,
+                image_data_map,
+                extra_downloads: Vec::new(),
+                can_save: false,
+                doc,
+            });
         }
 
-        if lower.contains("markdown") {
-            let text = String::from_utf8_lossy(bytes).into_owned();
+        if bare == "text/markdown" || bare == "text/x-markdown" || lower.contains("markdown") {
+            let text = String::from_utf8_lossy(&blob.bytes).into_owned();
             let mut doc = render_static_markdown(&text, &opts);
-            if let Some(cl) = client {
-                self.populate_static_doc_assets(&mut doc, cl, links_root, manifest);
-            } else {
-                self.materialize_inline_assets(&mut doc);
-            }
-            return ("markdown".to_owned(), text, stylesheets_map, doc);
+            let image_data_map = self.populate_static_doc_assets_with_sources(
+                &mut doc,
+                storage,
+                lez,
+                piece_budget_remaining,
+                links_root,
+                manifest,
+            );
+            return Ok(StaticRenderOutcome {
+                kind: "markdown".to_owned(),
+                raw_html: text,
+                stylesheets_map,
+                image_data_map,
+                extra_downloads: Vec::new(),
+                can_save: false,
+                doc,
+            });
         }
 
-        let (kind, wrapped_html) = if lower.starts_with("text/") || lower.contains("json") {
-            let text = String::from_utf8_lossy(bytes);
+        if matches!(
+            bare.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            let fail = |msg: String| {
+                if blob.origin == BlobOrigin::Lez {
+                    lez_check_err(msg)
+                } else {
+                    msg
+                }
+            };
+            if sniff_raster_image_mime(&blob.bytes) != Some(bare.as_str()) {
+                return Err(fail(format!(
+                    "file bytes do not match declared MIME `{bare}`"
+                )));
+            }
+            let (w, h) = validate_image_dimensions(&blob.bytes).map_err(fail)?;
+            let px = (w as u64).saturating_mul(h as u64);
+            if px > MAX_PAGE_IMAGE_PIXELS {
+                return Err(fail(
+                    "image dimensions exceed the browser pixel budget".to_owned(),
+                ));
+            }
+            let display_name = blob
+                .lez_meta
+                .as_ref()
+                .map(|m| m.filename.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| clean_display_text(s, 200))
+                .or_else(|| {
+                    Path::new(current_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| clean_display_text(s, 200))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| format!("Image {}", &cid[..cid.len().min(12)]));
+            let esc_title = escape_html_text(&display_name);
+            let wrapped_html = format!(
+                "<!doctype html><html><head><title>{esc_title}</title><style>body{{margin:0;padding:24px;text-align:center;}}img{{max-width:100%;height:auto;}}</style></head><body><img src=\"cid://{cid}\" alt=\"{esc_title}\"></body></html>"
+            );
+            let mut doc = render_static_html(&wrapped_html, &stylesheets_map, &opts);
+            let mut image_data_map = serde_json::Map::new();
+            let key = format!("cid://{cid}");
+            if let Ok(cached) = self.disk_cache.put_verified(
+                &blob.bytes,
+                &blob.sha256,
+                AssetKind::Image,
+                None,
+            ) {
+                let mut img_file_urls = HashMap::new();
+                img_file_urls.insert(key.clone(), (cached.file_url.clone(), w, h));
+                image_data_map.insert(
+                    key,
+                    json!({
+                        "file_url": cached.file_url,
+                        "natural_width": w,
+                        "natural_height": h,
+                    }),
+                );
+                apply_image_assets_to_node(&mut doc.root, &img_file_urls, &HashMap::new());
+            } else {
+                let data_uri = format!("data:{bare};base64,{}", base64_encode(&blob.bytes));
+                let mut stack: Vec<&mut RenderNode> = vec![&mut doc.root];
+                while let Some(node) = stack.pop() {
+                    if node.kind == "image" && node.src_cid.as_deref() == Some(cid) {
+                        node.data_uri = Some(data_uri.clone());
+                        node.natural_width = Some(w);
+                        node.natural_height = Some(h);
+                    }
+                    if let Some(ref mut sum) = node.summary {
+                        stack.push(sum.as_mut());
+                    }
+                    for ch in node.children.iter_mut().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
+            return Ok(StaticRenderOutcome {
+                kind: "image".to_owned(),
+                raw_html: wrapped_html,
+                stylesheets_map,
+                image_data_map,
+                extra_downloads: Vec::new(),
+                can_save: false,
+                doc,
+            });
+        }
+
+        if bare == "image/svg+xml" {
+            let fail = |msg: &str| {
+                if blob.origin == BlobOrigin::Lez {
+                    lez_check_err(msg)
+                } else {
+                    msg.to_owned()
+                }
+            };
+            if blob.bytes.len() > MAX_SVG_ASSET_BYTES {
+                return Err(fail("SVG exceeds the 64 KiB browser limit"));
+            }
+            if !is_svg_bytes(&blob.bytes) {
+                return Err(fail("file bytes are not a valid SVG image"));
+            }
+            let svg_str = String::from_utf8(blob.bytes.clone())
+                .map_err(|_| fail("SVG file is not valid UTF-8"))?;
+            let default_fill = match scheme {
+                ColorScheme::Dark => "#e7e2d9",
+                ColorScheme::Light => "#1b1a17",
+            };
+            let block = sanitize_standalone_svg(&svg_str, default_fill)
+                .ok_or_else(|| fail("SVG contains unsafe or unsupported content"))?;
+            let mut budget = PageAssetBudget {
+                image_pixels_used: 0,
+                svg_ops_used: 0,
+                svg_path_bytes_used: 0,
+            };
+            let mut truncated = false;
+            let trimmed = trim_svg_block_to_budget(block, &mut budget, &mut truncated)
+                .ok_or_else(|| fail("SVG contains no safe drawable elements"))?;
+            let display_name = blob
+                .lez_meta
+                .as_ref()
+                .map(|m| m.filename.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| clean_display_text(s, 200))
+                .unwrap_or_else(|| format!("SVG {}", &cid[..cid.len().min(12)]));
+            let esc_title = escape_html_text(&display_name);
+            let wrapped_html = format!(
+                "<!doctype html><html><head><title>{esc_title}</title><style>body{{margin:0;padding:24px;text-align:center;}}</style></head><body><img src=\"cid://{cid}\" alt=\"{esc_title}\"></body></html>"
+            );
+            let mut doc = render_static_html(&wrapped_html, &stylesheets_map, &opts);
+            doc.truncated = doc.truncated || truncated;
+            let key = format!("cid://{cid}");
+            let mut image_data_map = serde_json::Map::new();
+            image_data_map.insert(key.clone(), svg_block_to_patch_json(&trimmed));
+            let mut img_svg_blocks = HashMap::new();
+            img_svg_blocks.insert(key, trimmed);
+            apply_image_assets_to_node(&mut doc.root, &HashMap::new(), &img_svg_blocks);
+            return Ok(StaticRenderOutcome {
+                kind: "svg".to_owned(),
+                raw_html: wrapped_html,
+                stylesheets_map,
+                image_data_map,
+                extra_downloads: Vec::new(),
+                can_save: false,
+                doc,
+            });
+        }
+
+        if bare.starts_with("text/") || lower.contains("json") {
+            let text = if blob.origin == BlobOrigin::Lez && bare == "text/plain" {
+                String::from_utf8(blob.bytes.clone())
+                    .map_err(|_| lez_check_err("text/plain file is not valid UTF-8"))?
+            } else {
+                String::from_utf8_lossy(&blob.bytes).into_owned()
+            };
             let escaped = escape_html_text(&text);
-            (
-                "text".to_owned(),
-                format!("<!doctype html><html><body><pre><code>{escaped}</code></pre></body></html>"),
-            )
-        } else {
-            let safe_ct = escape_html_text(content_type);
-            (
-                "binary".to_owned(),
-                format!(
-                    "<!doctype html><html><body><p>Binary asset ({} bytes, <code>{safe_ct}</code>) — verified by SHA-256.</p></body></html>",
-                    bytes.len()
-                ),
-            )
-        };
+            let display_name = blob
+                .lez_meta
+                .as_ref()
+                .map(|m| m.filename.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| clean_display_text(s, 200))
+                .unwrap_or_default();
+            let title_tag = if display_name.is_empty() {
+                String::new()
+            } else {
+                format!("<head><title>{}</title></head>", escape_html_text(&display_name))
+            };
+            let wrapped_html = format!(
+                "<!doctype html><html>{title_tag}<body><pre><code>{escaped}</code></pre></body></html>"
+            );
+            let doc = render_static_html(&wrapped_html, &stylesheets_map, &opts);
+            return Ok(StaticRenderOutcome {
+                kind: "text".to_owned(),
+                raw_html: wrapped_html,
+                stylesheets_map,
+                image_data_map: serde_json::Map::new(),
+                extra_downloads: Vec::new(),
+                can_save: false,
+                doc,
+            });
+        }
+
+        // Binary asset: verified download card (unified across LEZ and Logos Storage)
+        let safe_name = safe_download_filename_for_blob(blob, cid, current_path);
+        let esc_name = escape_html_text(&safe_name);
+        let safe_ct = escape_html_text(&clean_display_text(
+            if bare.is_empty() {
+                "application/octet-stream"
+            } else {
+                content_type
+            },
+            128,
+        ));
+        let esc_size = escape_html_text(&format_lez_byte_size(blob.bytes.len() as u64));
+        let source_label = blob.origin.source_label();
+        let dl_href = format!("cid://{cid}");
+        let esc_href = escape_html_text(&dl_href);
+        let wrapped_html = format!(
+            "<!doctype html><html><head><title>{esc_name}</title><style>\
+            body{{margin:0;padding:32px 24px;}}\
+            .card{{max-width:640px;margin:0 auto;padding:24px;border:1px solid #8884;border-radius:10px;}}\
+            .meta{{font-family:monospace;font-size:13px;word-break:break-all;}}\
+            .dlbtn{{display:inline-block;margin-top:12px;padding:10px 16px;border-radius:6px;background:#1e66f5;color:#ffffff;text-decoration:none;font-weight:600;}}\
+            </style></head><body><div class=\"card\">\
+            <h1>{esc_name}</h1>\
+            <p>Verified file from {source_label}. This MIME type (<code>{safe_ct}</code>) is not rendered inline; you can save the verified file to your Downloads folder.</p>\
+            <p class=\"meta\">Size: {esc_size} ({} bytes)</p>\
+            <p class=\"meta\">CID: {cid}</p>\
+            <p class=\"meta\">SHA-256: {}</p>\
+            <p><a class=\"dlbtn\" href=\"{esc_href}\" download=\"{esc_name}\">Save to Downloads</a></p>\
+            </div></body></html>",
+            blob.bytes.len(),
+            blob.sha256,
+        );
         let doc = render_static_html(&wrapped_html, &stylesheets_map, &opts);
-        (kind, wrapped_html, stylesheets_map, doc)
+        let mut dl_entry = json!({
+            "href": dl_href,
+            "cid": cid,
+            "sha256": blob.sha256,
+            "path": current_path,
+            "filename": safe_name,
+            "label": safe_name,
+            "source": source_label,
+        });
+        if let Some(ref meta) = blob.lez_meta {
+            dl_entry["root"] = json!(meta.root_hex);
+        }
+        Ok(StaticRenderOutcome {
+            kind: "binary".to_owned(),
+            raw_html: wrapped_html,
+            stylesheets_map,
+            image_data_map: serde_json::Map::new(),
+            extra_downloads: vec![dl_entry],
+            can_save: true,
+            doc,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_site_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        site_base: &str,
+        path: &str,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim();
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let root = fetch_cid_blob_with_sources(
+            clean_cid,
+            exp_opt,
+            None,
+            MAX_DOWNLOAD_BYTES,
+            storage,
+            lez,
+            &mut piece_budget,
+            &mut self.disk_cache,
+        )?;
+
+        // 1. Per-folder `lns-links/1` root list
+        if let Ok(root_text) = std::str::from_utf8(&root.bytes) {
+            if is_links_list_text(root_text) {
+                let root_list = parse_links_list(root_text)
+                    .map_err(|e| format!("invalid lns-links/1 list: {e}"))?;
+                let req_path = if path.trim().is_empty() { "/" } else { path.trim() };
+                let disk_cache = &mut self.disk_cache;
+                let outcome = resolve_links_tree(
+                    &root_list,
+                    req_path,
+                    &mut self.folder_cache,
+                    |dir_cid, dir_sha| {
+                        let blob = fetch_cid_blob_with_sources(
+                            dir_cid,
+                            dir_sha,
+                            None,
+                            crate::links::MAX_LINKS_LIST_BYTES,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            disk_cache,
+                        )?;
+                        let txt = String::from_utf8(blob.bytes)
+                            .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
+                        let list = parse_links_list(&txt)?;
+                        Ok(CachedLinksList {
+                            list,
+                            sha256: Some(blob.sha256),
+                        })
+                    },
+                )?;
+
+                match outcome {
+                    ResolveOutcome::NotFound {
+                        requested_path,
+                        is_directory,
+                        canonical_url_path,
+                        folder_entries,
+                    } => {
+                        let dir_prefix = canonical_url_path.as_deref().unwrap_or("/");
+                        return Ok(json!({
+                            "mode": "links",
+                            "kind": "not_found",
+                            "not_found": true,
+                            "single_page": false,
+                            "is_directory": is_directory,
+                            "path": requested_path,
+                            "site_base": site_base,
+                            "root_cid": clean_cid,
+                            "root_sha256": root.sha256,
+                            "source": root.origin.source_label(),
+                            "root_source": root.origin.source_label(),
+                            "verified": true,
+                            "blocks": [],
+                            "downloads": [],
+                            "files": folder_entries_to_json(dir_prefix, &folder_entries),
+                        }));
+                    }
+                    ResolveOutcome::Found(resolved) => {
+                        let entry_sha_opt = validate_entry_pin(
+                            &resolved.entry.cid,
+                            resolved.entry.sha256.as_deref(),
+                        )?;
+                        if !resolved.folders_verified {
+                            return Err(format!(
+                                "Unverified file skipped: folder path to {} is not SHA-256 pinned",
+                                resolved.resolved_path
+                            ));
+                        }
+                        let files_list = folder_entries_to_json(
+                            &resolved.canonical_dir,
+                            &resolved.folder_entries,
+                        );
+                        let entry_source = if is_lez_chunk_cid(&resolved.entry.cid) {
+                            "LEZ"
+                        } else {
+                            "Logos Storage"
+                        };
+                        if is_binary_download_path(&resolved.resolved_path) {
+                            let filename = resolved.entry.name.clone();
+                            let sha_str = entry_sha_opt.unwrap_or_default();
+                            return Ok(json!({
+                                "mode": "links",
+                                "kind": "binary",
+                                "can_save": true,
+                                "filename": filename,
+                                "title": filename,
+                                "path": resolved.resolved_path,
+                                "canonical_path": resolved.canonical_url_path,
+                                "cid": resolved.entry.cid,
+                                "root_cid": clean_cid,
+                                "sha256": sha_str,
+                                "root_sha256": root.sha256,
+                                "source": entry_source,
+                                "root_source": root.origin.source_label(),
+                                "verified": true,
+                                "content_type": mime_for_path(&resolved.resolved_path),
+                                "html": "",
+                                "blocks": [],
+                                "downloads": [{
+                                    "href": format!("cid://{}", resolved.entry.cid),
+                                    "cid": resolved.entry.cid,
+                                    "sha256": sha_str,
+                                    "path": resolved.resolved_path,
+                                    "filename": resolved.entry.name,
+                                    "label": resolved.entry.name,
+                                    "source": entry_source,
+                                }],
+                                "truncated": false,
+                                "files": files_list,
+                            }));
+                        }
+
+                        let asset = fetch_cid_blob_with_sources(
+                            &resolved.entry.cid,
+                            entry_sha_opt.as_deref(),
+                            None,
+                            MAX_DOWNLOAD_BYTES,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            &mut self.disk_cache,
+                        )?;
+                        let ct = resolve_blob_content_type(&asset, Some(&resolved.resolved_path));
+                        let mut doc = Self::render_bytes(
+                            &asset.bytes,
+                            &ct,
+                            site_base,
+                            &resolved.resolved_path,
+                        );
+                        resolve_image_blocks_with_sources(
+                            &mut doc.blocks,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            Some(&root_list),
+                            &mut self.folder_cache,
+                            &mut self.disk_cache,
+                        );
+                        return Ok(json!({
+                            "mode": "links",
+                            "kind": doc.kind,
+                            "title": doc.title.or(resolved.folder_title),
+                            "path": resolved.resolved_path,
+                            "canonical_path": resolved.canonical_url_path,
+                            "cid": resolved.entry.cid,
+                            "root_cid": clean_cid,
+                            "sha256": asset.sha256,
+                            "root_sha256": root.sha256,
+                            "source": asset.origin.source_label(),
+                            "root_source": root.origin.source_label(),
+                            "lez_chunk": asset.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                            "verified": true,
+                            "content_type": ct,
+                            "html": doc.html,
+                            "bg_color": doc.bg_color,
+                            "fg_color": doc.fg_color,
+                            "link_color": doc.link_color,
+                            "blocks": blocks_to_json(&doc.blocks),
+                            "downloads": downloads_to_json(&doc.downloads),
+                            "truncated": doc.truncated,
+                            "files": files_list,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // 2. Legacy v1 JSON `lns-site-manifest`
+        if let Some(manifest) = try_parse_manifest(&root.bytes)? {
+            let files_list: Vec<Value> = manifest
+                .files
+                .iter()
+                .map(|(p, entry)| {
+                    json!({
+                        "path": p,
+                        "cid": entry.cid,
+                        "sha256": entry.sha256,
+                        "size": entry.size,
+                        "content_type": entry.content_type,
+                    })
+                })
+                .collect();
+
+            let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { path });
+            let Some((resolved_path, entry)) = manifest.resolve(&req_path) else {
+                return Ok(json!({
+                    "mode": "manifest",
+                    "kind": "not_found",
+                    "not_found": true,
+                    "single_page": false,
+                    "path": req_path,
+                    "site_base": site_base,
+                    "root_cid": clean_cid,
+                    "root_sha256": root.sha256,
+                    "source": root.origin.source_label(),
+                    "root_source": root.origin.source_label(),
+                    "verified": true,
+                    "blocks": [],
+                    "downloads": [],
+                    "files": files_list,
+                }));
+            };
+            let entry_sha_opt = validate_entry_pin(&entry.cid, entry.sha256.as_deref())?;
+            let asset = fetch_cid_blob_with_sources(
+                &entry.cid,
+                entry_sha_opt.as_deref(),
+                entry.size,
+                MAX_DOWNLOAD_BYTES,
+                storage,
+                lez,
+                &mut piece_budget,
+                &mut self.disk_cache,
+            )?;
+            let ct = if asset.origin == BlobOrigin::Lez && !bare_mime_type(&asset.content_type).is_empty() {
+                asset.content_type.clone()
+            } else {
+                entry.content_type.clone()
+            };
+            let mut doc = Self::render_bytes(&asset.bytes, &ct, site_base, resolved_path);
+            let mut empty_cache = HashMap::new();
+            resolve_image_blocks_with_sources(
+                &mut doc.blocks,
+                storage,
+                lez,
+                &mut piece_budget,
+                None,
+                &mut empty_cache,
+                &mut self.disk_cache,
+            );
+            return Ok(json!({
+                "mode": "manifest",
+                "kind": doc.kind,
+                "title": doc.title.or(manifest.title.clone()),
+                "path": resolved_path,
+                "cid": entry.cid,
+                "root_cid": clean_cid,
+                "sha256": asset.sha256,
+                "root_sha256": root.sha256,
+                "source": asset.origin.source_label(),
+                "root_source": root.origin.source_label(),
+                "lez_chunk": asset.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                "verified": true,
+                "content_type": ct,
+                "html": doc.html,
+                "bg_color": doc.bg_color,
+                "fg_color": doc.fg_color,
+                "link_color": doc.link_color,
+                "blocks": blocks_to_json(&doc.blocks),
+                "downloads": downloads_to_json(&doc.downloads),
+                "truncated": doc.truncated,
+                "files": files_list,
+            }));
+        }
+
+        // 3. Single-file CID
+        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { path });
+        if req_path != "/" && req_path != "/index.html" {
+            return Ok(json!({
+                "mode": "single",
+                "kind": "not_found",
+                "not_found": true,
+                "single_page": true,
+                "path": req_path,
+                "site_base": site_base,
+                "root_cid": clean_cid,
+                "root_sha256": root.sha256,
+                "source": root.origin.source_label(),
+                "root_source": root.origin.source_label(),
+                "verified": true,
+                "blocks": [],
+                "downloads": [],
+                "files": [],
+            }));
+        }
+        let ct = resolve_blob_content_type(&root, None);
+        let mut doc = Self::render_bytes(&root.bytes, &ct, site_base, "/");
+        let mut empty_cache = HashMap::new();
+        resolve_image_blocks_with_sources(
+            &mut doc.blocks,
+            storage,
+            lez,
+            &mut piece_budget,
+            None,
+            &mut empty_cache,
+            &mut self.disk_cache,
+        );
+        Ok(json!({
+            "mode": "single",
+            "kind": doc.kind,
+            "title": doc.title,
+            "path": "/",
+            "cid": clean_cid,
+            "root_cid": clean_cid,
+            "sha256": root.sha256,
+            "root_sha256": root.sha256,
+            "source": root.origin.source_label(),
+            "root_source": root.origin.source_label(),
+            "lez_chunk": root.lez_meta.as_ref().map(LezBlobMeta::to_json),
+            "verified": true,
+            "content_type": ct,
+            "html": doc.html,
+            "bg_color": doc.bg_color,
+            "fg_color": doc.fg_color,
+            "link_color": doc.link_color,
+            "blocks": blocks_to_json(&doc.blocks),
+            "downloads": downloads_to_json(&doc.downloads),
+            "truncated": doc.truncated,
+            "files": [],
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_static_site_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        site_base: &str,
+        path: &str,
+        viewport_width: f64,
+        scheme: ColorScheme,
+        media: MediaPrefs,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim();
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let root = fetch_cid_blob_with_sources(
+            clean_cid,
+            exp_opt,
+            None,
+            MAX_DOWNLOAD_BYTES,
+            storage,
+            lez,
+            &mut piece_budget,
+            &mut self.disk_cache,
+        )?;
+
+        // 1. Per-folder `lns-links/1` (identical detection for Storage and `lez-chunk` roots)
+        if let Ok(root_text) = std::str::from_utf8(&root.bytes) {
+            if is_links_list_text(root_text) {
+                let root_list = parse_links_list(root_text)
+                    .map_err(|e| format!("invalid lns-links/1 list: {e}"))?;
+                let req_path = if path.trim().is_empty() { "/" } else { path.trim() };
+                let disk_cache = &mut self.disk_cache;
+                let outcome = resolve_links_tree(
+                    &root_list,
+                    req_path,
+                    &mut self.folder_cache,
+                    |dir_cid, dir_sha| {
+                        let blob = fetch_cid_blob_with_sources(
+                            dir_cid,
+                            dir_sha,
+                            None,
+                            crate::links::MAX_LINKS_LIST_BYTES,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            disk_cache,
+                        )?;
+                        let txt = String::from_utf8(blob.bytes)
+                            .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
+                        let list = parse_links_list(&txt)?;
+                        Ok(CachedLinksList {
+                            list,
+                            sha256: Some(blob.sha256),
+                        })
+                    },
+                )?;
+                match outcome {
+                    ResolveOutcome::NotFound {
+                        requested_path,
+                        is_directory,
+                        canonical_url_path,
+                        folder_entries,
+                    } => {
+                        let dir_prefix = canonical_url_path.as_deref().unwrap_or("/");
+                        return Ok(json!({
+                            "mode": "links",
+                            "kind": "not_found",
+                            "not_found": true,
+                            "single_page": false,
+                            "is_directory": is_directory,
+                            "path": requested_path,
+                            "site_base": site_base,
+                            "root_cid": clean_cid,
+                            "root_sha256": root.sha256,
+                            "source": root.origin.source_label(),
+                            "root_source": root.origin.source_label(),
+                            "verified": true,
+                            "files": folder_entries_to_json(dir_prefix, &folder_entries),
+                        }));
+                    }
+                    ResolveOutcome::Found(resolved) => {
+                        let entry_sha_opt = validate_entry_pin(
+                            &resolved.entry.cid,
+                            resolved.entry.sha256.as_deref(),
+                        )?;
+                        if !resolved.folders_verified {
+                            return Err(format!(
+                                "Unverified file skipped: folder path to {} is not SHA-256 pinned",
+                                resolved.resolved_path
+                            ));
+                        }
+                        let files_list = folder_entries_to_json(
+                            &resolved.canonical_dir,
+                            &resolved.folder_entries,
+                        );
+                        let entry_source = if is_lez_chunk_cid(&resolved.entry.cid) {
+                            "LEZ"
+                        } else {
+                            "Logos Storage"
+                        };
+                        if is_binary_download_path(&resolved.resolved_path) {
+                            let filename = resolved.entry.name.clone();
+                            let sha_str = entry_sha_opt.unwrap_or_default();
+                            return Ok(json!({
+                                "mode": "links",
+                                "kind": "binary",
+                                "can_save": true,
+                                "filename": filename,
+                                "title": filename,
+                                "path": resolved.resolved_path,
+                                "canonical_path": resolved.canonical_url_path,
+                                "cid": resolved.entry.cid,
+                                "root_cid": clean_cid,
+                                "sha256": sha_str,
+                                "root_sha256": root.sha256,
+                                "source": entry_source,
+                                "root_source": root.origin.source_label(),
+                                "verified": true,
+                                "downloads": [{
+                                    "href": format!("cid://{}", resolved.entry.cid),
+                                    "cid": resolved.entry.cid,
+                                    "sha256": sha_str,
+                                    "path": resolved.resolved_path,
+                                    "filename": resolved.entry.name,
+                                    "label": resolved.entry.name,
+                                    "source": entry_source,
+                                }],
+                                "files": files_list,
+                            }));
+                        }
+                        let asset = fetch_cid_blob_with_sources(
+                            &resolved.entry.cid,
+                            entry_sha_opt.as_deref(),
+                            None,
+                            MAX_DOWNLOAD_BYTES,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            &mut self.disk_cache,
+                        )?;
+                        let ct = resolve_blob_content_type(&asset, Some(&resolved.resolved_path));
+                        let rendered = self.render_static_bytes_with_sources(
+                            &asset,
+                            &resolved.entry.cid,
+                            &ct,
+                            site_base,
+                            &resolved.resolved_path,
+                            viewport_width,
+                            scheme,
+                            media,
+                            storage,
+                            lez,
+                            &mut piece_budget,
+                            Some(&root_list),
+                            None,
+                        )?;
+                        let downloads_val = if !rendered.extra_downloads.is_empty() {
+                            rendered.extra_downloads
+                        } else {
+                            downloads_to_json(&rendered.doc.downloads)
+                        };
+                        return Ok(json!({
+                            "mode": "links",
+                            "kind": rendered.kind,
+                            "can_save": rendered.can_save,
+                            "title": rendered.doc.title.clone().or(resolved.folder_title),
+                            "path": resolved.resolved_path,
+                            "canonical_path": resolved.canonical_url_path,
+                            "cid": resolved.entry.cid,
+                            "root_cid": clean_cid,
+                            "sha256": asset.sha256,
+                            "root_sha256": root.sha256,
+                            "source": asset.origin.source_label(),
+                            "root_source": root.origin.source_label(),
+                            "lez_chunk": asset.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                            "verified": true,
+                            "skipped_unverified": rendered.doc.skipped_unverified,
+                            "content_type": ct,
+                            "raw_html": rendered.raw_html,
+                            "stylesheets_map": rendered.stylesheets_map,
+                            "image_data_map": Value::Object(rendered.image_data_map),
+                            "render_tree": rendered.doc.to_json(),
+                            "downloads": downloads_val,
+                            "files": files_list,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // 2. Legacy v1 JSON `lns-site-manifest`
+        if let Some(manifest) = try_parse_manifest(&root.bytes)? {
+            let files_list: Vec<Value> = manifest
+                .files
+                .iter()
+                .map(|(p, entry)| {
+                    json!({
+                        "path": p,
+                        "cid": entry.cid,
+                        "sha256": entry.sha256,
+                        "size": entry.size,
+                        "content_type": entry.content_type,
+                    })
+                })
+                .collect();
+            let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { path });
+            let Some((resolved_path, entry)) = manifest.resolve(&req_path) else {
+                return Ok(json!({
+                    "mode": "manifest",
+                    "kind": "not_found",
+                    "not_found": true,
+                    "single_page": false,
+                    "path": req_path,
+                    "site_base": site_base,
+                    "root_cid": clean_cid,
+                    "root_sha256": root.sha256,
+                    "source": root.origin.source_label(),
+                    "root_source": root.origin.source_label(),
+                    "verified": true,
+                    "files": files_list,
+                }));
+            };
+            let entry_sha_opt = validate_entry_pin(&entry.cid, entry.sha256.as_deref())?;
+            let asset = fetch_cid_blob_with_sources(
+                &entry.cid,
+                entry_sha_opt.as_deref(),
+                entry.size,
+                MAX_DOWNLOAD_BYTES,
+                storage,
+                lez,
+                &mut piece_budget,
+                &mut self.disk_cache,
+            )?;
+            let ct = if asset.origin == BlobOrigin::Lez && !bare_mime_type(&asset.content_type).is_empty() {
+                asset.content_type.clone()
+            } else {
+                entry.content_type.clone()
+            };
+            let rendered = self.render_static_bytes_with_sources(
+                &asset,
+                &entry.cid,
+                &ct,
+                site_base,
+                resolved_path,
+                viewport_width,
+                scheme,
+                media,
+                storage,
+                lez,
+                &mut piece_budget,
+                None,
+                Some(&manifest),
+            )?;
+            let downloads_val = if !rendered.extra_downloads.is_empty() {
+                rendered.extra_downloads
+            } else {
+                downloads_to_json(&rendered.doc.downloads)
+            };
+            return Ok(json!({
+                "mode": "manifest",
+                "kind": rendered.kind,
+                "can_save": rendered.can_save,
+                "title": rendered.doc.title.clone().or(manifest.title.clone()),
+                "path": resolved_path,
+                "cid": entry.cid,
+                "root_cid": clean_cid,
+                "sha256": asset.sha256,
+                "root_sha256": root.sha256,
+                "source": asset.origin.source_label(),
+                "root_source": root.origin.source_label(),
+                "lez_chunk": asset.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                "verified": true,
+                "skipped_unverified": rendered.doc.skipped_unverified,
+                "content_type": ct,
+                "raw_html": rendered.raw_html,
+                "stylesheets_map": rendered.stylesheets_map,
+                "image_data_map": Value::Object(rendered.image_data_map),
+                "render_tree": rendered.doc.to_json(),
+                "downloads": downloads_val,
+                "files": files_list,
+            }));
+        }
+
+        // 3. Single-file CID (HTML, Markdown, raster image, SVG, text, or binary download card)
+        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { path });
+        if req_path != "/" && req_path != "/index.html" {
+            return Ok(json!({
+                "mode": "single",
+                "kind": "not_found",
+                "not_found": true,
+                "single_page": true,
+                "path": req_path,
+                "site_base": site_base,
+                "root_cid": clean_cid,
+                "root_sha256": root.sha256,
+                "source": root.origin.source_label(),
+                "root_source": root.origin.source_label(),
+                "verified": true,
+                "files": [],
+            }));
+        }
+        let ct = resolve_blob_content_type(&root, None);
+        let rendered = self.render_static_bytes_with_sources(
+            &root,
+            clean_cid,
+            &ct,
+            site_base,
+            "/",
+            viewport_width,
+            scheme,
+            media,
+            storage,
+            lez,
+            &mut piece_budget,
+            None,
+            None,
+        )?;
+        let fallback_title = root
+            .lez_meta
+            .as_ref()
+            .map(|m| clean_display_text(&m.filename, 256))
+            .filter(|s| !s.is_empty());
+        let downloads_val = if !rendered.extra_downloads.is_empty() {
+            rendered.extra_downloads
+        } else {
+            downloads_to_json(&rendered.doc.downloads)
+        };
+        Ok(json!({
+            "mode": "single",
+            "kind": rendered.kind,
+            "can_save": rendered.can_save,
+            "title": rendered.doc.title.clone().or(fallback_title),
+            "path": "/",
+            "cid": clean_cid,
+            "root_cid": clean_cid,
+            "sha256": root.sha256,
+            "root_sha256": root.sha256,
+            "source": root.origin.source_label(),
+            "root_source": root.origin.source_label(),
+            "lez_chunk": root.lez_meta.as_ref().map(LezBlobMeta::to_json),
+            "verified": true,
+            "skipped_unverified": rendered.doc.skipped_unverified,
+            "content_type": ct,
+            "raw_html": rendered.raw_html,
+            "stylesheets_map": rendered.stylesheets_map,
+            "image_data_map": Value::Object(rendered.image_data_map),
+            "render_tree": rendered.doc.to_json(),
+            "downloads": downloads_val,
+            "files": [],
+        }))
     }
 
     fn render_bytes(
@@ -2101,299 +3523,23 @@ impl LnsBrowserCoreModule for LnsBrowser {
         site_base: String,
         path: String,
     ) -> String {
-        if self.private_only {
-            return err(PRIVATE_ROUTE_UNAVAILABLE);
+        let storage = self.http_storage_source();
+        let lez_opt = self.active_lez_client("").ok();
+        let lez_src = lez_opt.as_ref().map(|(cl, prog)| LezSource {
+            fetcher: cl,
+            program_id: prog.as_str(),
+        });
+        match self.fetch_site_with_sources(
+            &cid,
+            &expected_sha256,
+            &site_base,
+            &path,
+            &storage,
+            lez_src.as_ref(),
+        ) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
         }
-        let client = self.client();
-        let exp = expected_sha256.trim();
-        if !is_valid_sha256(exp) {
-            return err(
-                "Unverified file skipped: root CID requires a pinned 64-hex SHA-256 hash",
-            );
-        }
-        let root = match self.download_cid_cached(&client, cid.trim(), Some(exp), None) {
-            Ok(d) => d,
-            Err(e) => return err(e),
-        };
-
-        // 1. Per-folder `lns-links/1` root list
-        let root_text = String::from_utf8_lossy(&root.bytes);
-        if is_links_list_text(&root_text) {
-            let root_list = match parse_links_list(&root_text) {
-                Ok(l) => l,
-                Err(e) => return err(format!("invalid lns-links/1 list: {e}")),
-            };
-            let req_path = if path.trim().is_empty() { "/" } else { path.trim() };
-            let outcome = match resolve_links_tree(
-                &root_list,
-                req_path,
-                &mut self.folder_cache,
-                |dir_cid, dir_sha| {
-                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
-                        return Err(format!(
-                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
-                        ));
-                    };
-                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
-                    if !blob.verified {
-                        return Err(format!("Unverified subfolder {dir_cid}"));
-                    }
-                    let txt = String::from_utf8(blob.bytes)
-                        .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
-                    let list = parse_links_list(&txt)?;
-                    Ok(CachedLinksList {
-                        list,
-                        sha256: Some(blob.sha256),
-                    })
-                },
-            ) {
-                Ok(o) => o,
-                Err(e) => return err(e),
-            };
-
-            match outcome {
-                ResolveOutcome::NotFound {
-                    requested_path,
-                    is_directory,
-                    canonical_url_path,
-                    folder_entries,
-                } => {
-                    let dir_prefix = canonical_url_path.as_deref().unwrap_or("/");
-                    return ok(json!({
-                        "mode": "links",
-                        "kind": "not_found",
-                        "not_found": true,
-                        "single_page": false,
-                        "is_directory": is_directory,
-                        "path": requested_path,
-                        "site_base": site_base,
-                        "root_cid": cid.trim(),
-                        "root_sha256": root.sha256,
-                        "verified": root.verified,
-                        "blocks": [],
-                        "downloads": [],
-                        "files": folder_entries_to_json(dir_prefix, &folder_entries),
-                    }));
-                }
-                ResolveOutcome::Found(resolved) => {
-                    let Some(entry_sha) = resolved
-                        .entry
-                        .sha256
-                        .as_deref()
-                        .filter(|s| is_valid_sha256(s))
-                        .map(|s| s.to_ascii_lowercase())
-                    else {
-                        return err(format!(
-                            "Unverified file skipped: {} has no pinned SHA-256 hash",
-                            resolved.resolved_path
-                        ));
-                    };
-                    if !resolved.folders_verified {
-                        return err(format!(
-                            "Unverified file skipped: folder path to {} is not SHA-256 pinned",
-                            resolved.resolved_path
-                        ));
-                    }
-                    let files_list =
-                        folder_entries_to_json(&resolved.canonical_dir, &resolved.folder_entries);
-                    if is_binary_download_path(&resolved.resolved_path) {
-                        let filename = resolved.entry.name.clone();
-                        return ok(json!({
-                            "mode": "links",
-                            "kind": "binary",
-                            "can_save": true,
-                            "filename": filename,
-                            "title": filename,
-                            "path": resolved.resolved_path,
-                            "canonical_path": resolved.canonical_url_path,
-                            "cid": resolved.entry.cid,
-                            "root_cid": cid.trim(),
-                            "sha256": entry_sha,
-                            "root_sha256": root.sha256,
-                            "verified": root.verified && resolved.folders_verified,
-                            "content_type": mime_for_path(&resolved.resolved_path),
-                            "html": "",
-                            "blocks": [],
-                            "downloads": [{
-                                "href": format!("cid://{}", resolved.entry.cid),
-                                "cid": resolved.entry.cid,
-                                "sha256": entry_sha,
-                                "path": resolved.resolved_path,
-                                "filename": resolved.entry.name,
-                                "label": resolved.entry.name,
-                            }],
-                            "truncated": false,
-                            "files": files_list,
-                        }));
-                    }
-
-                    let asset = match self.download_cid_cached(
-                        &client,
-                        &resolved.entry.cid,
-                        Some(&entry_sha),
-                        None,
-                    ) {
-                        Ok(d) => d,
-                        Err(e) => return err(e),
-                    };
-                    let ct = sniff_content_type(&asset.bytes, mime_for_path(&resolved.resolved_path));
-                    let mut doc = Self::render_bytes(
-                        &asset.bytes,
-                        &ct,
-                        &site_base,
-                        &resolved.resolved_path,
-                    );
-                    resolve_image_blocks_from_storage(
-                        &mut doc.blocks,
-                        &client,
-                        Some(&root_list),
-                        &mut self.folder_cache,
-                    );
-                    return ok(json!({
-                        "mode": "links",
-                        "kind": doc.kind,
-                        "title": doc.title.or(resolved.folder_title),
-                        "path": resolved.resolved_path,
-                        "canonical_path": resolved.canonical_url_path,
-                        "cid": resolved.entry.cid,
-                        "root_cid": cid.trim(),
-                        "sha256": asset.sha256,
-                        "root_sha256": root.sha256,
-                        "verified": root.verified && resolved.folders_verified && asset.verified,
-                        "content_type": ct,
-                        "html": doc.html,
-                        "bg_color": doc.bg_color,
-                        "fg_color": doc.fg_color,
-                        "link_color": doc.link_color,
-                        "blocks": blocks_to_json(&doc.blocks),
-                        "downloads": downloads_to_json(&doc.downloads),
-                        "truncated": doc.truncated,
-                        "files": files_list,
-                    }));
-                }
-            }
-        }
-
-        // 2. Legacy v1 JSON `lns-site-manifest`
-        let manifest = match try_parse_manifest(&root.bytes) {
-            Ok(m) => m,
-            Err(e) => return err(e),
-        };
-
-        if let Some(manifest) = manifest {
-            let files_list: Vec<Value> = manifest
-                .files
-                .iter()
-                .map(|(p, entry)| {
-                    json!({
-                        "path": p,
-                        "cid": entry.cid,
-                        "sha256": entry.sha256,
-                        "size": entry.size,
-                        "content_type": entry.content_type,
-                    })
-                })
-                .collect();
-
-            let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
-            let Some((resolved_path, entry)) = manifest.resolve(&req_path) else {
-                return ok(json!({
-                    "mode": "manifest",
-                    "kind": "not_found",
-                    "not_found": true,
-                    "single_page": false,
-                    "path": req_path,
-                    "site_base": site_base,
-                    "root_cid": cid.trim(),
-                    "root_sha256": root.sha256,
-                    "verified": root.verified,
-                    "blocks": [],
-                    "downloads": [],
-                    "files": files_list,
-                }));
-            };
-            let Some(entry_sha) = entry.sha256.as_deref().filter(|s| is_valid_sha256(s)) else {
-                return err(format!(
-                    "Unverified file skipped: manifest entry {resolved_path} has no pinned SHA-256 hash"
-                ));
-            };
-            let asset = match self.download_cid_cached(
-                &client,
-                &entry.cid,
-                Some(entry_sha),
-                entry.size,
-            ) {
-                Ok(d) => d,
-                Err(e) => return err(e),
-            };
-            let mut doc =
-                Self::render_bytes(&asset.bytes, &entry.content_type, &site_base, resolved_path);
-            let mut empty_cache = HashMap::new();
-            resolve_image_blocks_from_storage(&mut doc.blocks, &client, None, &mut empty_cache);
-            return ok(json!({
-                "mode": "manifest",
-                "kind": doc.kind,
-                "title": doc.title.or(manifest.title.clone()),
-                "path": resolved_path,
-                "cid": entry.cid,
-                "root_cid": cid.trim(),
-                "sha256": asset.sha256,
-                "root_sha256": root.sha256,
-                "verified": root.verified && asset.verified,
-                "content_type": entry.content_type,
-                "html": doc.html,
-                "bg_color": doc.bg_color,
-                "fg_color": doc.fg_color,
-                "link_color": doc.link_color,
-                "blocks": blocks_to_json(&doc.blocks),
-                "downloads": downloads_to_json(&doc.downloads),
-                "truncated": doc.truncated,
-                "files": files_list,
-            }));
-        }
-
-        // 3. Single-file CID
-        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
-        if req_path != "/" && req_path != "/index.html" {
-            return ok(json!({
-                "mode": "single",
-                "kind": "not_found",
-                "not_found": true,
-                "single_page": true,
-                "path": req_path,
-                "site_base": site_base,
-                "root_cid": cid.trim(),
-                "root_sha256": root.sha256,
-                "verified": root.verified,
-                "blocks": [],
-                "downloads": [],
-                "files": [],
-            }));
-        }
-        let ct = sniff_content_type(&root.bytes, &root.content_type);
-        let mut doc = Self::render_bytes(&root.bytes, &ct, &site_base, "/");
-        let mut empty_cache = HashMap::new();
-        resolve_image_blocks_from_storage(&mut doc.blocks, &client, None, &mut empty_cache);
-        ok(json!({
-            "mode": "single",
-            "kind": doc.kind,
-            "title": doc.title,
-            "path": "/",
-            "cid": cid.trim(),
-            "root_cid": cid.trim(),
-            "sha256": root.sha256,
-            "root_sha256": root.sha256,
-            "verified": root.verified,
-            "content_type": ct,
-            "html": doc.html,
-            "bg_color": doc.bg_color,
-            "fg_color": doc.fg_color,
-            "link_color": doc.link_color,
-            "blocks": blocks_to_json(&doc.blocks),
-            "downloads": downloads_to_json(&doc.downloads),
-            "truncated": doc.truncated,
-            "files": [],
-        }))
     }
 
     fn render_html(&mut self, html: String, site_base: String, path: String) -> String {
@@ -2487,9 +3633,6 @@ impl LnsBrowserCoreModule for LnsBrowser {
         viewport_width: String,
         color_scheme: String,
     ) -> String {
-        if self.private_only {
-            return err(PRIVATE_ROUTE_UNAVAILABLE);
-        }
         let vp_w = viewport_width
             .trim()
             .parse::<f64>()
@@ -2499,311 +3642,26 @@ impl LnsBrowserCoreModule for LnsBrowser {
             .clamp(320.0, 3840.0);
         let scheme = ColorScheme::from_str_lossy(&color_scheme);
         let media = MediaPrefs::from_scheme_param(&color_scheme);
-        let client = self.client();
-        let exp = expected_sha256.trim();
-        if !is_valid_sha256(exp) {
-            return err(
-                "Unverified file skipped: root CID requires a pinned 64-hex SHA-256 hash",
-            );
-        }
-        let root = match self.download_cid_cached(&client, cid.trim(), Some(exp), None) {
-            Ok(d) => d,
-            Err(e) => return err(e),
-        };
-
-        // 1. Per-folder `lns-links/1`
-        let root_text = String::from_utf8_lossy(&root.bytes);
-        if is_links_list_text(&root_text) {
-            let root_list = match parse_links_list(&root_text) {
-                Ok(l) => l,
-                Err(e) => return err(format!("invalid lns-links/1 list: {e}")),
-            };
-            let req_path = if path.trim().is_empty() { "/" } else { path.trim() };
-            let disk_cache = &mut self.disk_cache;
-            let outcome = match resolve_links_tree(
-                &root_list,
-                req_path,
-                &mut self.folder_cache,
-                |dir_cid, dir_sha| {
-                    let Some(exp_dir) = dir_sha.filter(|s| is_valid_sha256(s)) else {
-                        return Err(format!(
-                            "Unverified folder skipped: subfolder {dir_cid} has no pinned SHA-256"
-                        ));
-                    };
-                    if let CacheReadOutcome::Hit { bytes, sha256, .. } =
-                        disk_cache.get_verified(exp_dir, None, AssetKind::Blob)
-                    {
-                        if let Ok(txt) = String::from_utf8(bytes) {
-                            if let Ok(list) = parse_links_list(&txt) {
-                                return Ok(CachedLinksList {
-                                    list,
-                                    sha256: Some(sha256),
-                                });
-                            }
-                        }
-                    }
-                    let blob = client.download(dir_cid, Some(exp_dir), None)?;
-                    if !blob.verified {
-                        return Err(format!("Unverified subfolder {dir_cid}"));
-                    }
-                    let _ = disk_cache.put_verified(
-                        &blob.bytes,
-                        &blob.sha256,
-                        AssetKind::Blob,
-                        None,
-                    );
-                    let txt = String::from_utf8(blob.bytes)
-                        .map_err(|e| format!("invalid UTF-8 in folder CID {dir_cid}: {e}"))?;
-                    let list = parse_links_list(&txt)?;
-                    Ok(CachedLinksList {
-                        list,
-                        sha256: Some(blob.sha256),
-                    })
-                },
-            ) {
-                Ok(o) => o,
-                Err(e) => return err(e),
-            };
-            match outcome {
-                ResolveOutcome::NotFound {
-                    requested_path,
-                    is_directory,
-                    canonical_url_path,
-                    folder_entries,
-                } => {
-                    let dir_prefix = canonical_url_path.as_deref().unwrap_or("/");
-                    return ok(json!({
-                        "mode": "links",
-                        "kind": "not_found",
-                        "not_found": true,
-                        "single_page": false,
-                        "is_directory": is_directory,
-                        "path": requested_path,
-                        "site_base": site_base,
-                        "root_cid": cid.trim(),
-                        "root_sha256": root.sha256,
-                        "verified": root.verified,
-                        "files": folder_entries_to_json(dir_prefix, &folder_entries),
-                    }));
-                }
-                ResolveOutcome::Found(resolved) => {
-                    let Some(entry_sha) = resolved
-                        .entry
-                        .sha256
-                        .as_deref()
-                        .filter(|s| is_valid_sha256(s))
-                        .map(|s| s.to_ascii_lowercase())
-                    else {
-                        return err(format!(
-                            "Unverified file skipped: {} has no pinned SHA-256 hash",
-                            resolved.resolved_path
-                        ));
-                    };
-                    if !resolved.folders_verified {
-                        return err(format!(
-                            "Unverified file skipped: folder path to {} is not SHA-256 pinned",
-                            resolved.resolved_path
-                        ));
-                    }
-                    let files_list =
-                        folder_entries_to_json(&resolved.canonical_dir, &resolved.folder_entries);
-                    if is_binary_download_path(&resolved.resolved_path) {
-                        let filename = resolved.entry.name.clone();
-                        return ok(json!({
-                            "mode": "links",
-                            "kind": "binary",
-                            "can_save": true,
-                            "filename": filename,
-                            "title": filename,
-                            "path": resolved.resolved_path,
-                            "canonical_path": resolved.canonical_url_path,
-                            "cid": resolved.entry.cid,
-                            "root_cid": cid.trim(),
-                            "sha256": entry_sha,
-                            "root_sha256": root.sha256,
-                            "verified": root.verified && resolved.folders_verified,
-                            "downloads": [{
-                                "href": format!("cid://{}", resolved.entry.cid),
-                                "cid": resolved.entry.cid,
-                                "sha256": entry_sha,
-                                "path": resolved.resolved_path,
-                                "filename": resolved.entry.name,
-                                "label": resolved.entry.name,
-                            }],
-                            "files": files_list,
-                        }));
-                    }
-                    let asset = match self.download_cid_cached(
-                        &client,
-                        &resolved.entry.cid,
-                        Some(&entry_sha),
-                        None,
-                    ) {
-                        Ok(d) => d,
-                        Err(e) => return err(e),
-                    };
-                    let ct = sniff_content_type(&asset.bytes, mime_for_path(&resolved.resolved_path));
-                    let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
-                        &asset.bytes,
-                        &ct,
-                        &site_base,
-                        &resolved.resolved_path,
-                        vp_w,
-                        scheme,
-                        media,
-                        Some(&client),
-                        Some(&root_list),
-                        None,
-                    );
-                    return ok(json!({
-                        "mode": "links",
-                        "kind": kind,
-                        "title": doc.title.clone().or(resolved.folder_title),
-                        "path": resolved.resolved_path,
-                        "canonical_path": resolved.canonical_url_path,
-                        "cid": resolved.entry.cid,
-                        "root_cid": cid.trim(),
-                        "sha256": asset.sha256,
-                        "root_sha256": root.sha256,
-                        "verified": root.verified && resolved.folders_verified && asset.verified,
-                        "skipped_unverified": doc.skipped_unverified,
-                        "content_type": ct,
-                        "raw_html": raw_html,
-                        "stylesheets_map": sheets_map,
-                        "render_tree": doc.to_json(),
-                        "downloads": downloads_to_json(&doc.downloads),
-                        "files": files_list,
-                    }));
-                }
-            }
-        }
-
-        // 2. Legacy v1 JSON manifest
-        let manifest = match try_parse_manifest(&root.bytes) {
-            Ok(m) => m,
-            Err(e) => return err(e),
-        };
-        if let Some(manifest) = manifest {
-            let files_list: Vec<Value> = manifest
-                .files
-                .iter()
-                .map(|(p, entry)| {
-                    json!({
-                        "path": p,
-                        "cid": entry.cid,
-                        "sha256": entry.sha256,
-                        "size": entry.size,
-                        "content_type": entry.content_type,
-                    })
-                })
-                .collect();
-            let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
-            let Some((resolved_path, entry)) = manifest.resolve(&req_path) else {
-                return ok(json!({
-                    "mode": "manifest",
-                    "kind": "not_found",
-                    "not_found": true,
-                    "single_page": false,
-                    "path": req_path,
-                    "site_base": site_base,
-                    "root_cid": cid.trim(),
-                    "root_sha256": root.sha256,
-                    "verified": root.verified,
-                    "files": files_list,
-                }));
-            };
-            let Some(entry_sha) = entry.sha256.as_deref().filter(|s| is_valid_sha256(s)) else {
-                return err(format!(
-                    "Unverified file skipped: manifest entry {resolved_path} has no pinned SHA-256 hash"
-                ));
-            };
-            let asset = match self.download_cid_cached(
-                &client,
-                &entry.cid,
-                Some(entry_sha),
-                entry.size,
-            ) {
-                Ok(d) => d,
-                Err(e) => return err(e),
-            };
-            let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
-                &asset.bytes,
-                &entry.content_type,
-                &site_base,
-                resolved_path,
-                vp_w,
-                scheme,
-                media,
-                Some(&client),
-                None,
-                Some(&manifest),
-            );
-            return ok(json!({
-                "mode": "manifest",
-                "kind": kind,
-                "title": doc.title.clone().or(manifest.title.clone()),
-                "path": resolved_path,
-                "cid": entry.cid,
-                "root_cid": cid.trim(),
-                "sha256": asset.sha256,
-                "root_sha256": root.sha256,
-                "verified": root.verified && asset.verified,
-                "skipped_unverified": doc.skipped_unverified,
-                "content_type": entry.content_type,
-                "raw_html": raw_html,
-                "stylesheets_map": sheets_map,
-                "render_tree": doc.to_json(),
-                "downloads": downloads_to_json(&doc.downloads),
-                "files": files_list,
-            }));
-        }
-
-        // 3. Single-file CID
-        let req_path = normalize_site_path(if path.trim().is_empty() { "/" } else { &path });
-        if req_path != "/" && req_path != "/index.html" {
-            return ok(json!({
-                "mode": "single",
-                "kind": "not_found",
-                "not_found": true,
-                "single_page": true,
-                "path": req_path,
-                "site_base": site_base,
-                "root_cid": cid.trim(),
-                "root_sha256": root.sha256,
-                "verified": root.verified,
-                "files": [],
-            }));
-        }
-        let ct = sniff_content_type(&root.bytes, &root.content_type);
-        let (kind, raw_html, sheets_map, doc) = self.render_static_bytes(
-            &root.bytes,
-            &ct,
+        let storage = self.http_storage_source();
+        let lez_opt = self.active_lez_client("").ok();
+        let lez_src = lez_opt.as_ref().map(|(cl, prog)| LezSource {
+            fetcher: cl,
+            program_id: prog.as_str(),
+        });
+        match self.fetch_static_site_with_sources(
+            &cid,
+            &expected_sha256,
             &site_base,
-            "/",
+            &path,
             vp_w,
             scheme,
             media,
-            Some(&client),
-            None,
-            None,
-        );
-        ok(json!({
-            "mode": "single",
-            "kind": kind,
-            "title": doc.title.clone(),
-            "path": "/",
-            "cid": cid.trim(),
-            "root_cid": cid.trim(),
-            "sha256": root.sha256,
-            "root_sha256": root.sha256,
-            "verified": root.verified,
-            "content_type": ct,
-            "raw_html": raw_html,
-            "stylesheets_map": sheets_map,
-            "render_tree": doc.to_json(),
-            "downloads": downloads_to_json(&doc.downloads),
-            "files": [],
-        }))
+            &storage,
+            lez_src.as_ref(),
+        ) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
     }
 
     fn cache_verified_font(&mut self, base64_bytes: String, expected_sha256: String) -> String {
@@ -3177,6 +4035,11 @@ impl LnsBrowserCoreModule for LnsBrowser {
         if !crate::storage::is_valid_cid(&clean_cid) {
             return err(format!("invalid CID `{clean_cid}`"));
         }
+        if is_lez_chunk_cid(&clean_cid) {
+            return err(format!(
+                "Refused to send lez-chunk CID `{clean_cid}` to Logos Storage"
+            ));
+        }
         let priv_b = parse_bool_arg(&is_private, true);
         if !priv_b && self.private_only {
             return err(PRIVATE_ROUTE_UNAVAILABLE);
@@ -3196,6 +4059,11 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
             return err(format!("invalid CID `{clean_cid}`"));
+        }
+        if is_lez_chunk_cid(&clean_cid) {
+            return err(format!(
+                "Refused to send lez-chunk CID `{clean_cid}` to Logos Storage"
+            ));
         }
         let local_b = parse_bool_arg(&local, false);
         let chunk_i = parse_chunk_size_arg(&chunk_size, 65536);
@@ -3390,67 +4258,72 @@ impl LnsBrowserCoreModule for LnsBrowser {
         ok(self.network_json())
     }
 
-    fn fetch_lez_chunk_page(
+    fn fetch_cid_blob(
         &mut self,
-        handle: String,
-        program_id: String,
-        site_base: String,
-        viewport_width: String,
-        color_scheme: String,
-    ) -> String {
-        let vp_w = viewport_width
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(960.0)
-            .clamp(320.0, 3840.0);
-        let scheme = ColorScheme::from_str_lossy(&color_scheme);
-        let media = MediaPrefs::from_scheme_param(&color_scheme);
-        let (rpc_url, eff_program) = match self.active_lez_chunk_target(&program_id) {
-            Ok(v) => v,
-            Err(e) => return err(e),
-        };
-        match self.fetch_lez_chunk_page_on_rpc(
-            &rpc_url,
-            &handle,
-            &eff_program,
-            &site_base,
-            vp_w,
-            scheme,
-            media,
-        ) {
-            Ok(v) => ok(v),
-            Err(e) => err(e),
-        }
-    }
-
-    fn download_lez_chunk_file(
-        &mut self,
-        handle: String,
-        program_id: String,
-        expected_root: String,
+        cid: String,
         expected_sha256: String,
-        filename: String,
+        max_bytes: String,
+        program_id: String,
     ) -> String {
-        let downloads_dir = match default_downloads_dir() {
-            Ok(d) => d,
-            Err(e) => return err(e),
+        let clean_cid = cid.trim().to_owned();
+        let cap = max_bytes
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_DOWNLOAD_BYTES)
+            .min(MAX_DOWNLOAD_BYTES);
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
         };
-        let (rpc_url, eff_program) = match self.active_lez_chunk_target(&program_id) {
-            Ok(v) => v,
-            Err(e) => return err(e),
+        let storage = self.http_storage_source();
+        let lez_res = if is_lez_chunk_cid(&clean_cid) {
+            match self.active_lez_client(&program_id) {
+                Ok(v) => Some(v),
+                Err(e) => return err(e),
+            }
+        } else {
+            None
         };
-        match self.download_lez_chunk_file_in_dir(
-            &rpc_url,
-            &handle,
-            &eff_program,
-            &expected_root,
-            &expected_sha256,
-            &filename,
-            &downloads_dir,
+        let lez_src = lez_res.as_ref().map(|(cl, prog)| LezSource {
+            fetcher: cl,
+            program_id: prog.as_str(),
+        });
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        match fetch_cid_blob_with_sources(
+            &clean_cid,
+            exp_opt,
+            None,
+            cap,
+            &storage,
+            lez_src.as_ref(),
+            &mut piece_budget,
+            &mut self.disk_cache,
         ) {
-            Ok(v) => ok(v),
+            Ok(blob) => {
+                let filename = blob
+                    .lez_meta
+                    .as_ref()
+                    .map(|m| clean_display_text(&m.filename, 256))
+                    .unwrap_or_default();
+                let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
+                ok(json!({
+                    "cid": clean_cid,
+                    "base64": base64_encode(&blob.bytes),
+                    "sha256": blob.sha256,
+                    "size": blob.bytes.len(),
+                    "content_type": blob.content_type,
+                    "filename": filename,
+                    "source": blob.origin.source_label(),
+                    "from_cache": from_cache,
+                    "lez_chunk": blob.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                }))
+            }
             Err(e) => err(e),
         }
     }
@@ -3968,6 +4841,112 @@ fn open_url_windows(url: &str) -> Result<(), String> {
 }
 
 impl LnsBrowser {
+    #[allow(clippy::too_many_arguments)]
+    fn download_verified_file_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        filename: &str,
+        downloads_dir: &Path,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim().to_owned();
+        if !crate::storage::is_valid_cid(&clean_cid) {
+            return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let _pinned_sha = validate_entry_pin(&clean_cid, exp_opt)?;
+        let final_name = filename.trim().to_owned();
+        validate_download_filename(&final_name)?;
+        let candidate = downloads_dir.join(&final_name);
+        let target = resolve_path_in_downloads(&candidate.to_string_lossy(), downloads_dir, true)?;
+        let target_str = target.to_string_lossy().into_owned();
+
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let blob = fetch_cid_blob_with_sources(
+            &clean_cid,
+            exp_opt,
+            None,
+            MAX_DOWNLOAD_BYTES,
+            storage,
+            lez,
+            &mut piece_budget,
+            &mut self.disk_cache,
+        )?;
+
+        if let Ok(staging_path) = self.disk_cache.allocate_download_staging_path() {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging_path)
+                .map_err(|e| format!("Failed to create staging file: {e}"))?;
+            if let Err(e) = f.write_all(&blob.bytes).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = fs::remove_file(&staging_path);
+                return Err(format!("Failed to write staging file: {e}"));
+            }
+            drop(f);
+            let staged_sha = match hash_regular_file_sha256(&staging_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs::remove_file(&staging_path);
+                    return Err(e);
+                }
+            };
+            if staged_sha != blob.sha256 {
+                let _ = fs::remove_file(&staging_path);
+                return Err("SHA-256 mismatch on staged download".to_owned());
+            }
+            if let Err(e) = move_verified_staging_to_downloads(&staging_path, &target) {
+                let _ = fs::remove_file(&staging_path);
+                return Err(e);
+            }
+        } else {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| format!("Failed to write download to {target_str}: {e}"))?;
+            if let Err(e) = f.write_all(&blob.bytes).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = fs::remove_file(&target);
+                return Err(format!("Failed to write download to {target_str}: {e}"));
+            }
+        }
+
+        let mode_str = if blob.origin == BlobOrigin::Lez {
+            "lez"
+        } else {
+            "http"
+        };
+        let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
+        let mut out = json!({
+            "mode": mode_str,
+            "source": blob.origin.source_label(),
+            "done": true,
+            "cid": clean_cid,
+            "sha256": blob.sha256,
+            "verified": true,
+            "path": target_str,
+            "filename": final_name,
+            "size": blob.bytes.len(),
+            "from_cache": from_cache,
+        });
+        if let Some(ref meta) = blob.lez_meta {
+            out["root"] = json!(meta.root_hex);
+            out["handle"] = json!(meta.handle);
+        }
+        Ok(out)
+    }
+
     fn download_verified_file_in_dir(
         &mut self,
         cid: &str,
@@ -3979,6 +4958,23 @@ impl LnsBrowser {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
             return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        if is_lez_chunk_cid(&clean_cid) {
+            // lez-chunk CIDs route strictly to LEZ — never to Logos Storage or storage_module.
+            let storage = self.http_storage_source();
+            let (client, prog) = self.active_lez_client("")?;
+            let lez = LezSource {
+                fetcher: &client,
+                program_id: prog.as_str(),
+            };
+            return self.download_verified_file_with_sources(
+                &clean_cid,
+                expected_sha256,
+                filename,
+                downloads_dir,
+                &storage,
+                Some(&lez),
+            );
         }
         let exp_sha = expected_sha256.trim().to_ascii_lowercase();
         if !is_valid_sha256(&exp_sha) {
@@ -4046,6 +5042,7 @@ impl LnsBrowser {
             }
             return Ok(json!({
                 "mode": "http",
+                "source": "Logos Storage",
                 "done": true,
                 "cid": clean_cid,
                 "sha256": dl.sha256,
@@ -4096,6 +5093,7 @@ impl LnsBrowser {
                 );
                 Ok(json!({
                     "mode": "basecamp",
+                    "source": "Logos Storage",
                     "done": false,
                     "save_id": save_id,
                     "session_id": session_id,
@@ -4183,6 +5181,131 @@ impl LnsBrowser {
         Ok(json!({ "aborted": false, "save_id": key }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_verified_media_with_sources<S: StorageByteSource, L: LezTxFetcher>(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        media_kind: &str,
+        expected_size: &str,
+        storage: &S,
+        lez: Option<&LezSource<'_, L>>,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim().to_owned();
+        if !crate::storage::is_valid_cid(&clean_cid) {
+            return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let pinned_sha = validate_entry_pin(&clean_cid, exp_opt)?;
+        let kind_norm = match media_kind.trim().to_ascii_lowercase().as_str() {
+            "video" => "video".to_owned(),
+            "audio" => "audio".to_owned(),
+            "captions" | "vtt" | "track" => "captions".to_owned(),
+            other => return Err(format!("Unsupported media kind `{other}`")),
+        };
+        let cap: u64 = if kind_norm == "captions" {
+            MAX_VTT_BYTES as u64
+        } else {
+            self.max_media_bytes()
+        };
+        let parsed_expected_size: Option<u64> = expected_size
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0);
+        if let Some(sz) = parsed_expected_size {
+            if sz > cap {
+                if kind_norm == "captions" {
+                    return Err(format!(
+                        "Captions file ({sz} bytes) exceeds the {} KiB caption limit",
+                        MAX_VTT_BYTES / 1024
+                    ));
+                }
+                return Err(format!(
+                    "Media file ({:.1} MB) exceeds the configured {} MB limit (change in Settings)",
+                    (sz as f64) / (1024.0 * 1024.0),
+                    self.max_media_mb
+                ));
+            }
+        }
+
+        if kind_norm != "captions" {
+            self.media_tmp
+                .reap_older_than(std::time::SystemTime::now(), media::MEDIA_TMP_MAX_AGE);
+            if let Some(ref sha) = pinned_sha {
+                if let Some((token, vm)) = self.media_tmp.token_for_sha(sha) {
+                    if vm.size <= cap {
+                        let mut out = verified_media_json(&token, &vm);
+                        out["mode"] = json!("reused");
+                        out["source"] = json!(if is_lez_chunk_cid(&clean_cid) {
+                            "LEZ"
+                        } else {
+                            "Logos Storage"
+                        });
+                        out["done"] = json!(true);
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+
+        let exp_sz_usize = parsed_expected_size.and_then(|s| usize::try_from(s).ok());
+        let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let blob = fetch_cid_blob_with_sources(
+            &clean_cid,
+            exp_opt,
+            exp_sz_usize,
+            cap_usize,
+            storage,
+            lez,
+            &mut piece_budget,
+            &mut self.disk_cache,
+        )?;
+        let mode_str = if blob.origin == BlobOrigin::Lez {
+            "lez"
+        } else {
+            "http"
+        };
+        if kind_norm == "captions" {
+            if !is_valid_webvtt(&blob.bytes) {
+                return Err("Refused captions track: not a valid UTF-8 WebVTT file".to_owned());
+            }
+            let text = String::from_utf8(blob.bytes)
+                .map_err(|_| "Refused captions track: invalid UTF-8".to_owned())?;
+            return Ok(json!({
+                "mode": mode_str,
+                "source": blob.origin.source_label(),
+                "done": true,
+                "verified": true,
+                "kind": "captions",
+                "sha256": blob.sha256,
+                "size": text.len(),
+                "vtt_text": text,
+            }));
+        }
+        let Some((ext, mime)) = sniff_media_extension(&blob.bytes) else {
+            return Err(
+                "Refused media file: unrecognized or unsupported audio/video container".to_owned(),
+            );
+        };
+        let (token, vm) = self
+            .media_tmp
+            .store_bytes(&blob.bytes, &blob.sha256, ext, mime)?;
+        let mut out = verified_media_json(&token, &vm);
+        out["mode"] = json!(mode_str);
+        out["source"] = json!(blob.origin.source_label());
+        out["done"] = json!(true);
+        Ok(out)
+    }
+
     fn fetch_verified_media_inner(
         &mut self,
         cid: &str,
@@ -4194,6 +5317,23 @@ impl LnsBrowser {
         let clean_cid = cid.trim().to_owned();
         if !crate::storage::is_valid_cid(&clean_cid) {
             return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        if is_lez_chunk_cid(&clean_cid) {
+            // lez-chunk CIDs route strictly to LEZ — never to Logos Storage or storage_module.
+            let storage = self.http_storage_source();
+            let (client, prog) = self.active_lez_client("")?;
+            let lez = LezSource {
+                fetcher: &client,
+                program_id: prog.as_str(),
+            };
+            return self.fetch_verified_media_with_sources(
+                &clean_cid,
+                expected_sha256,
+                media_kind,
+                expected_size,
+                &storage,
+                Some(&lez),
+            );
         }
         let exp_sha = expected_sha256.trim().to_ascii_lowercase();
         if !is_valid_sha256(&exp_sha) {
@@ -4242,6 +5382,7 @@ impl LnsBrowser {
                 if vm.size <= cap {
                     let mut out = verified_media_json(&token, &vm);
                     out["mode"] = json!("reused");
+                    out["source"] = json!("Logos Storage");
                     out["done"] = json!(true);
                     return Ok(out);
                 }
@@ -4270,6 +5411,7 @@ impl LnsBrowser {
                     .map_err(|_| "Refused captions track: invalid UTF-8".to_owned())?;
                 return Ok(json!({
                     "mode": "http",
+                    "source": "Logos Storage",
                     "done": true,
                     "verified": true,
                     "kind": "captions",
@@ -4287,6 +5429,7 @@ impl LnsBrowser {
             let (token, vm) = self.media_tmp.store_bytes(&dl.bytes, &dl.sha256, ext, mime)?;
             let mut out = verified_media_json(&token, &vm);
             out["mode"] = json!("http");
+            out["source"] = json!("Logos Storage");
             out["done"] = json!(true);
             return Ok(out);
         }
@@ -4331,6 +5474,7 @@ impl LnsBrowser {
                 );
                 Ok(json!({
                     "mode": "basecamp",
+                    "source": "Logos Storage",
                     "done": false,
                     "media_id": media_id,
                     "session_id": session_id,
@@ -4478,6 +5622,7 @@ impl LnsBrowser {
         Ok((rpc, eff_program))
     }
 
+    #[cfg(test)]
     fn fetch_lez_chunk_page_on_rpc(
         &mut self,
         rpc_url: &str,
@@ -4835,6 +5980,7 @@ impl LnsBrowser {
         }))
     }
 
+    #[cfg(test)]
     fn download_lez_chunk_file_in_dir(
         &mut self,
         rpc_url: &str,
@@ -5961,11 +7107,13 @@ mod tests {
         assert_eq!(r3["success"], false);
         assert!(r3["error"].as_str().unwrap().contains("Unverified file skipped"));
 
-        // resolve_asset_target refuses unpinned cid:// subresources and unpinned links entries
-        let client = m.client();
+        // the asset resolver refuses unpinned cid:// subresources and unpinned Storage links entries, without fetching
+        let mut piece_budget: usize = 128;
         let unpinned_links = parse_links_list("# lns-links/1\nlogo.png z4W2jLogo0000000000000000000000000000000000000000\n").unwrap();
-        assert!(LnsBrowser::resolve_asset_target(
-            &client,
+        assert!(LnsBrowser::resolve_asset_target_with_sources::<FailingStorageSource, MemoryLezFetcher>(
+            &FailingStorageSource, // panics if Storage is asked: an unpinned entry is refused before any fetch
+            None,
+            &mut piece_budget,
             Some(&cid),
             None,
             Some(&unpinned_links),
@@ -5974,8 +7122,10 @@ mod tests {
             &mut m.disk_cache,
         )
         .is_none());
-        assert!(LnsBrowser::resolve_asset_target(
-            &client,
+        assert!(LnsBrowser::resolve_asset_target_with_sources::<FailingStorageSource, MemoryLezFetcher>(
+            &FailingStorageSource, // panics if Storage is asked: an unpinned entry is refused before any fetch
+            None,
+            &mut piece_budget,
             None,
             Some("/logo.png"),
             Some(&unpinned_links),
@@ -7965,6 +9115,526 @@ mod tests {
         *stop.lock().unwrap() = true;
         let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    struct MemoryLezFetcher {
+        program_bytes: [u8; 32],
+        txs: HashMap<String, crate::lez_chunk::Instruction>,
+    }
+
+    impl MemoryLezFetcher {
+        fn new(program_id: &str) -> Self {
+            Self {
+                program_bytes: crate::lez_chunk::base58_decode_32(program_id).unwrap(),
+                txs: HashMap::new(),
+            }
+        }
+
+        fn insert_file(&mut self, tag: &str, data: &[u8], filename: &str, mime: &str) -> (String, String) {
+            let bundle = crate::lez_chunk::build_bundle(data, 64).unwrap();
+            let chunks = crate::lez_chunk::chunk_bytes(data, 64).unwrap();
+            let mut piece_txs = Vec::new();
+            for (i, ch) in chunks.iter().enumerate() {
+                let tx_h = crate::lez_chunk::sha256(format!("{tag}-p-{i}").as_bytes());
+                let ix = crate::lez_chunk::Instruction::Piece {
+                    root: bundle.root,
+                    index: i as u32,
+                    total: bundle.total,
+                    data: ch.to_vec(),
+                };
+                self.txs.insert(crate::lez_chunk::hex_encode(&tx_h), ix);
+                piece_txs.push(tx_h);
+            }
+            let manifest = crate::lez_chunk::Manifest {
+                version: crate::lez_chunk::FORMAT_VERSION,
+                root: bundle.root,
+                total_size: bundle.total_size,
+                piece_size: bundle.piece_size,
+                total: bundle.total,
+                file_sha256: bundle.file_sha256,
+                filename: filename.to_owned(),
+                mime: mime.to_owned(),
+                piece_txs,
+            };
+            let m_hash = crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes());
+            let m_hex = crate::lez_chunk::hex_encode(&m_hash);
+            self.txs
+                .insert(m_hex.clone(), crate::lez_chunk::Instruction::Manifest(manifest));
+            let cid = cid_from_hash_hex(&m_hex).unwrap();
+            let sha = crate::lez_chunk::hex_encode(&bundle.file_sha256);
+            (cid, sha)
+        }
+    }
+
+    impl LezTxFetcher for MemoryLezFetcher {
+        fn fetch_tx_instruction(
+            &self,
+            tx_hash_hex: &str,
+            expected_program: &[u8; 32],
+        ) -> Result<crate::lez_chunk::Instruction, String> {
+            if expected_program != &self.program_bytes {
+                return Err("program id mismatch".to_owned());
+            }
+            self.txs
+                .get(tx_hash_hex)
+                .cloned()
+                .ok_or_else(|| format!("missing tx {tx_hash_hex}"))
+        }
+    }
+
+    struct MemoryStorageSource {
+        blobs: HashMap<String, Vec<u8>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MemoryStorageSource {
+        fn new() -> Self {
+            Self {
+                blobs: HashMap::new(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn insert(&mut self, cid: &str, bytes: &[u8]) -> String {
+            self.blobs.insert(cid.to_owned(), bytes.to_vec());
+            sha256_hex(bytes)
+        }
+
+        fn recorded_calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl StorageByteSource for MemoryStorageSource {
+        fn fetch_storage(
+            &self,
+            cid: &str,
+            expected_sha256: &str,
+            expected_size: Option<usize>,
+            max_bytes: usize,
+        ) -> Result<crate::storage::Downloaded, String> {
+            assert!(
+                !is_lez_chunk_cid(cid),
+                "lez-chunk CID must NEVER be sent to Logos Storage: {cid}"
+            );
+            self.calls.lock().unwrap().push(cid.to_owned());
+            let bytes = self
+                .blobs
+                .get(cid)
+                .cloned()
+                .ok_or_else(|| format!("missing storage CID {cid}"))?;
+            if bytes.len() > max_bytes {
+                return Err(format!("storage blob exceeds {max_bytes} bytes"));
+            }
+            if let Some(sz) = expected_size {
+                if bytes.len() != sz {
+                    return Err(format!("size mismatch: expected {sz}, got {}", bytes.len()));
+                }
+            }
+            let sha = sha256_hex(&bytes);
+            if sha != expected_sha256.to_ascii_lowercase() {
+                return Err(format!(
+                    "SHA-256 mismatch for {cid}: expected {expected_sha256}, got {sha}"
+                ));
+            }
+            Ok(crate::storage::Downloaded {
+                bytes,
+                sha256: sha,
+                content_type: "application/octet-stream".to_owned(),
+                verified: true,
+            })
+        }
+    }
+
+    struct FailingStorageSource;
+
+    impl StorageByteSource for FailingStorageSource {
+        fn fetch_storage(
+            &self,
+            cid: &str,
+            _expected_sha256: &str,
+            _expected_size: Option<usize>,
+            _max_bytes: usize,
+        ) -> Result<crate::storage::Downloaded, String> {
+            panic!("Storage must NEVER be called for lez-chunk CID `{cid}`");
+        }
+    }
+
+    #[test]
+    fn unified_cid_lez_chunk_folder_list_with_chunktech_and_storage_files() {
+        let (mut m, base) = round3_test_browser("unified-folder-mixed");
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let mut lez_fetcher = MemoryLezFetcher::new(prog_str);
+        let mut storage = MemoryStorageSource::new();
+
+        let css_bytes = b"body { color: #223344; }";
+        let (css_cid, _) = lez_fetcher.insert_file("css", css_bytes, "style.css", "text/css");
+
+        let index_html = b"<!doctype html><html><head><title>Mixed Home</title>\
+            <link rel=\"stylesheet\" href=\"style.css\"></head>\
+            <body><h1>ChunkTech Home</h1><a href=\"about.html\">About</a></body></html>";
+        let (index_cid, _) =
+            lez_fetcher.insert_file("index", index_html, "index.html", "text/html");
+
+        let storage_cid = "zDvZRwzmStorageAboutPage0000000000000000000000000001";
+        let about_html =
+            b"<!doctype html><html><head><title>Storage About</title></head><body><p>From Storage</p></body></html>";
+        let about_sha = storage.insert(storage_cid, about_html);
+
+        // lns-links/1 root stored on LEZ: index.html + style.css are unpinned ChunkTech CIDs;
+        // about.html is a pinned Storage CID.
+        let root_links = format!(
+            "# lns-links/1\n\
+             index.html {index_cid}\n\
+             style.css {css_cid}\n\
+             about.html {storage_cid} {about_sha}\n"
+        );
+        let (root_cid, _) =
+            lez_fetcher.insert_file("root", root_links.as_bytes(), "index.links", "text/plain");
+        assert!(is_lez_chunk_cid(&root_cid));
+
+        let lez = LezSource {
+            fetcher: &lez_fetcher,
+            program_id: prog_str,
+        };
+
+        // 1. Opening `/` loads root + index.html + style.css solely from LEZ (0 Storage calls).
+        let home = m
+            .fetch_static_site_with_sources(
+                &root_cid,
+                "",
+                "lns://mixed",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &storage,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(home["mode"], "links");
+        assert_eq!(home["kind"], "html");
+        assert_eq!(home["title"], "Mixed Home");
+        assert_eq!(home["source"], "LEZ");
+        assert_eq!(home["root_source"], "LEZ");
+        assert_eq!(home["verified"], true);
+        assert_eq!(home["stylesheets_map"]["/style.css"], "body { color: #223344; }");
+        assert!(
+            storage.recorded_calls().is_empty(),
+            "Storage should not be called when serving ChunkTech root/files"
+        );
+
+        // 2. Opening `/about.html` resolves the LEZ folder list and fetches only about.html from Storage.
+        let about = m
+            .fetch_static_site_with_sources(
+                &root_cid,
+                "",
+                "lns://mixed",
+                "/about.html",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &storage,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(about["mode"], "links");
+        assert_eq!(about["kind"], "html");
+        assert_eq!(about["title"], "Storage About");
+        assert_eq!(about["source"], "Logos Storage");
+        assert_eq!(about["root_source"], "LEZ");
+        assert_eq!(about["verified"], true);
+        assert_eq!(storage.recorded_calls(), vec![storage_cid.to_owned()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_cid_pinned_sha256_mismatch_on_chunktech_entry_is_refused() {
+        let (mut m, base) = round3_test_browser("unified-pin-mismatch");
+        let dl_dir = base.join("Downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let mut lez_fetcher = MemoryLezFetcher::new(prog_str);
+
+        let page_bytes = b"<!doctype html><html><body>Hello pinned</body></html>";
+        let (page_cid, actual_sha) =
+            lez_fetcher.insert_file("page", page_bytes, "index.html", "text/html");
+        let wrong_sha = if actual_sha.starts_with('a') {
+            "b".repeat(64)
+        } else {
+            "a".repeat(64)
+        };
+
+        // Folder list pins a wrong SHA-256 on a valid ChunkTech entry.
+        let root_links = format!("# lns-links/1\nindex.html {page_cid} {wrong_sha}\n");
+        let (root_cid, _) =
+            lez_fetcher.insert_file("root", root_links.as_bytes(), "index.links", "text/plain");
+
+        let lez = LezSource {
+            fetcher: &lez_fetcher,
+            program_id: prog_str,
+        };
+
+        // 1. Folder-list entry pin mismatch is refused.
+        let folder_err = m
+            .fetch_static_site_with_sources(
+                &root_cid,
+                "",
+                "lns://pinned",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap_err();
+        assert!(
+            folder_err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch error, got: {folder_err}"
+        );
+
+        // 2. Root-level expected_sha256 pin mismatch on a ChunkTech CID is refused.
+        let root_err = m
+            .fetch_static_site_with_sources(
+                &page_cid,
+                &wrong_sha,
+                "lns://pinned",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap_err();
+        assert!(
+            root_err.contains("SHA-256 mismatch"),
+            "expected root SHA-256 mismatch error, got: {root_err}"
+        );
+
+        // 3. Download pin mismatch on a ChunkTech CID is refused and writes nothing.
+        let dl_err = m
+            .download_verified_file_with_sources(
+                &page_cid,
+                &wrong_sha,
+                "index.html",
+                &dl_dir,
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap_err();
+        assert!(
+            dl_err.contains("SHA-256 mismatch"),
+            "expected download SHA-256 mismatch error, got: {dl_err}"
+        );
+        assert!(!dl_dir.join("index.html").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_cid_lez_chunk_is_never_sent_to_storage() {
+        let (mut m, base) = round3_test_browser("unified-never-storage");
+        let dl_dir = base.join("Downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let mut lez_fetcher = MemoryLezFetcher::new(prog_str);
+
+        let html_bytes = b"<!doctype html><html><head><title>LEZ Only</title></head><body><p>Pure LEZ</p></body></html>";
+        let (html_cid, _) = lez_fetcher.insert_file("html", html_bytes, "index.html", "text/html");
+        let bin_bytes = b"chunktech-verified-download-payload";
+        let (bin_cid, _) =
+            lez_fetcher.insert_file("bin", bin_bytes, "tool.bin", "application/octet-stream");
+        let vtt_bytes = b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello LEZ captions\n";
+        let (vtt_cid, _) = lez_fetcher.insert_file("vtt", vtt_bytes, "sub.vtt", "text/vtt");
+        let links_text = format!("# lns-links/1\nindex.html {html_cid}\n");
+        let (root_cid, _) =
+            lez_fetcher.insert_file("root", links_text.as_bytes(), "root.links", "text/plain");
+
+        let lez = LezSource {
+            fetcher: &lez_fetcher,
+            program_id: prog_str,
+        };
+
+        // 1. Static site fetch, legacy fetch_site, download, and media fetch all succeed with FailingStorageSource.
+        let single_res = m
+            .fetch_static_site_with_sources(
+                &html_cid,
+                "",
+                &format!("cid://{html_cid}"),
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(single_res["source"], "LEZ");
+
+        let folder_res = m
+            .fetch_static_site_with_sources(
+                &root_cid,
+                "",
+                &format!("cid://{root_cid}"),
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(folder_res["mode"], "links");
+        assert_eq!(folder_res["source"], "LEZ");
+
+        let legacy_res = m
+            .fetch_site_with_sources(
+                &html_cid,
+                "",
+                "lns://lezonly",
+                "/",
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(legacy_res["source"], "LEZ");
+
+        let dl_res = m
+            .download_verified_file_with_sources(
+                &bin_cid,
+                "",
+                "tool.bin",
+                &dl_dir,
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(dl_res["source"], "LEZ");
+        assert_eq!(dl_res["verified"], true);
+        assert_eq!(fs::read(dl_dir.join("tool.bin")).unwrap(), bin_bytes);
+
+        let vtt_res = m
+            .fetch_verified_media_with_sources(
+                &vtt_cid,
+                "",
+                "captions",
+                "",
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(vtt_res["source"], "LEZ");
+        assert_eq!(vtt_res["verified"], true);
+        assert!(vtt_res["vtt_text"].as_str().unwrap().contains("Hello LEZ captions"));
+
+        // 2. Defense-in-depth: StorageClient and storage_module relays refuse lez-chunk CIDs directly.
+        let client_err = StorageClient::new("http://127.0.0.1:9")
+            .download_capped(&html_cid, None, None, 1024)
+            .unwrap_err();
+        assert!(client_err.contains("lez-chunk"), "unexpected error: {client_err}");
+
+        TEST_LAST_STORAGE_CALL.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let mf_reply: Value = serde_json::from_str(&m.storage_download_manifest(
+            html_cid.clone(),
+            "true".to_owned(),
+            "false".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(mf_reply["success"], false);
+        let ch_reply: Value = serde_json::from_str(&m.storage_download_chunks(
+            html_cid.clone(),
+            "false".to_owned(),
+            "65536".to_owned(),
+            "true".to_owned(),
+            "false".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(ch_reply["success"], false);
+        TEST_LAST_STORAGE_CALL.with(|cell| {
+            assert!(
+                cell.borrow().is_none(),
+                "storage_module must never be called for a lez-chunk CID"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_cid_single_chunktech_image_root_renders_with_mime() {
+        let (mut m, base) = round3_test_browser("unified-single-image");
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let mut lez_fetcher = MemoryLezFetcher::new(prog_str);
+
+        let png_bytes: [u8; 24] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
+        ];
+        let (png_cid, png_sha) =
+            lez_fetcher.insert_file("png", &png_bytes, "pic.png", "image/png");
+        let (bad_png_cid, _) =
+            lez_fetcher.insert_file("badpng", b"<html>not a png</html>", "fake.png", "image/png");
+
+        let lez = LezSource {
+            fetcher: &lez_fetcher,
+            program_id: prog_str,
+        };
+
+        let res = m
+            .fetch_static_site_with_sources(
+                &png_cid,
+                "",
+                "lns://pic",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(res["mode"], "single");
+        assert_eq!(res["kind"], "image");
+        assert_eq!(res["content_type"], "image/png");
+        assert_eq!(res["source"], "LEZ");
+        assert_eq!(res["root_source"], "LEZ");
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["sha256"], png_sha);
+        assert_eq!(res["title"], "pic.png");
+        let img_key = format!("cid://{png_cid}");
+        assert!(res["image_data_map"][&img_key]["file_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://"));
+        assert_eq!(res["image_data_map"][&img_key]["natural_width"], 8);
+        assert_eq!(res["image_data_map"][&img_key]["natural_height"], 8);
+
+        // Declared image/png whose bytes are not a PNG must be refused.
+        let bad_err = m
+            .fetch_static_site_with_sources(
+                &bad_png_cid,
+                "",
+                "lns://fakepic",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap_err();
+        assert!(
+            bad_err.starts_with("This file failed its check on LEZ"),
+            "unexpected error: {bad_err}"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

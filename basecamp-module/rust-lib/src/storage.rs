@@ -138,10 +138,17 @@ pub fn try_parse_manifest(bytes: &[u8]) -> Result<Option<SiteManifest>, String> 
             .filter(|c| is_valid_cid(c))
             .ok_or_else(|| format!("manifest entry {raw_path} has an invalid CID"))?
             .to_owned();
-        let sha256 = entry["sha256"]
-            .as_str()
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|h| h.to_ascii_lowercase());
+        let sha256 = match entry["sha256"].as_str().map(str::trim) {
+            None | Some("") => None,
+            Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(h.to_ascii_lowercase())
+            }
+            Some(bad) => {
+                return Err(format!(
+                    "manifest entry {raw_path} has an invalid SHA-256 hash `{bad}`"
+                ));
+            }
+        };
         let size = entry["size"].as_u64().map(|n| n as usize);
         let content_type = entry["contentType"]
             .as_str()
@@ -271,6 +278,11 @@ impl StorageClient {
         self.require_configured()?;
         if !is_valid_cid(cid) {
             return Err(format!("invalid CID: {cid}"));
+        }
+        if crate::lez_chunk::is_lez_chunk_cid(cid) {
+            return Err(format!(
+                "Refused to send lez-chunk CID `{cid}` to Logos Storage"
+            ));
         }
         if max_bytes == 0 {
             return Err("download size cap must be greater than zero".to_owned());

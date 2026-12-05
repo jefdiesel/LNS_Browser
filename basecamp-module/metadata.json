@@ -1,7 +1,7 @@
 {
   "name": "lns_browser_core",
   "display_name": "LNS Browser Core",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "type": "core",
   "interface": "cdylib",
   "category": "web",

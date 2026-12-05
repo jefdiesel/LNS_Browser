@@ -573,6 +573,8 @@ export function selectPrewarmEntries(list) {
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     if (!e || !e.cid || !isValidSha256(e.sha256)) continue;
+    // Never send lez-chunk CIDs to Logos Storage prewarm.
+    if (lezChunkHashFromCid(e.cid)) continue;
     if (e.kind === "dir") { dirs.push(e); continue; }
     if (/\.(html?|css|mp4|m4v|mov|webm|mp3|m4a|ogg|oga|wav|flac|vtt)$/i.test(String(e.name || ""))) files.push(e);
   }
@@ -1094,34 +1096,70 @@ export function lezChunkHashFromCid(cid) {
   return hex;
 }
 
+/** Encodes a 64-hex lez-chunk manifest tx hash into its canonical CIDv1 (`z…`) without BigInt. */
+export function cidFromLezChunkHash(hex) {
+  const h = String(hex || "").trim().toLowerCase();
+  if (!SHA256_RE.test(h)) return "";
+  const bytes = LEZ_CHUNK_CID_PREFIX.slice();
+  for (let i = 0; i < 64; i += 2) {
+    bytes.push(parseInt(h.slice(i, i + 2), 16));
+  }
+  return "z" + base58Encode(bytes);
+}
+
+/**
+ * Validates the `(cid, sha256)` pair for any blob or site entry:
+ * - `lez-chunk` CIDs self-verify, so `sha256` is optional, but a malformed non-empty pin is refused.
+ * - Logos Storage CIDs require a pinned 64-hex SHA-256 hash.
+ */
+export function isEntryPinOk(cid, sha256) {
+  const cleanCid = String(cid || "").trim();
+  if (!CID_RE.test(cleanCid)) return false;
+  const cleanSha = String(sha256 || "").trim();
+  if (lezChunkHashFromCid(cleanCid)) {
+    return !cleanSha || SHA256_RE.test(cleanSha);
+  }
+  return SHA256_RE.test(cleanSha);
+}
+
 export function extractSiteInfo(record, requestedName) {
   const texts = (record && record.texts) || {};
-  const rawCid =
+  const rawCidRaw =
     typeof texts.cid === "string"
       ? texts.cid.trim().replace(/^cid\s*(?:=|:\/\/|:)\s*/i, "")
       : "";
-  // A lez-chunk CID in the cid record means the file lives in LEZ transactions, not Logos Storage.
-  const lezChunkFromCid = lezChunkHashFromCid(rawCid);
-  const cid = !lezChunkFromCid && CID_RE.test(rawCid) ? rawCid : "";
-  const sha256 =
-    typeof texts["cid.sha256"] === "string" && SHA256_RE.test(texts["cid.sha256"])
-      ? texts["cid.sha256"].toLowerCase()
-      : "";
-  const siteType = typeof texts["cid.type"] === "string" ? texts["cid.type"] : "";
   const rawChunk = typeof texts.chunk === "string" ? texts.chunk.trim() : "";
   const rawChunkProgram = typeof texts["chunk.program"] === "string" ? texts["chunk.program"].trim() : "";
-  let chunkHandle = "";
+  const rawSha = typeof texts["cid.sha256"] === "string" ? texts["cid.sha256"].trim() : "";
+
+  let cid = "";
   let chunkProgram = "";
   let chunkError = "";
-  if (lezChunkFromCid) {
-    chunkHandle = lezChunkFromCid;
-  } else if (rawChunk) {
-    if (SHA256_RE.test(rawChunk)) {
-      chunkHandle = rawChunk.toLowerCase();
+
+  // Map any `lezchunk:<64-hex>` or `lezchunk://<64-hex>` value in `cid` to its canonical lez-chunk CID.
+  const cidLezScheme = /^lezchunk:(?:\/\/)?([0-9a-f]{64})$/i.exec(rawCidRaw);
+  if (cidLezScheme) {
+    cid = cidFromLezChunkHash(cidLezScheme[1]);
+  } else if (CID_RE.test(rawCidRaw)) {
+    // Both Storage CIDs and lez-chunk CIDs (`z…`) pass through uniformly as `cid`.
+    cid = rawCidRaw;
+  }
+
+  // Legacy `chunk` record (64-hex manifest tx hash, `lezchunk:<hex>`, or `lez-chunk` CID):
+  // map it into the canonical `lez-chunk` CID so the browser opens it through the same CID path.
+  if (!cid && rawChunk) {
+    const chunkScheme = /^lezchunk:(?:\/\/)?([0-9a-f]{64})$/i.exec(rawChunk);
+    if (lezChunkHashFromCid(rawChunk)) {
+      cid = rawChunk;
+    } else if (chunkScheme) {
+      cid = cidFromLezChunkHash(chunkScheme[1]);
+    } else if (SHA256_RE.test(rawChunk)) {
+      cid = cidFromLezChunkHash(rawChunk);
     } else {
       chunkError = "The LNS chunk record is not a valid 64-character hex handle.";
     }
   }
+
   if (rawChunkProgram) {
     if (PROGRAM_ID_RE.test(rawChunkProgram)) {
       chunkProgram = rawChunkProgram;
@@ -1129,6 +1167,13 @@ export function extractSiteInfo(record, requestedName) {
       chunkError = "The LNS chunk.program record is not a valid base58 LEZ program id.";
     }
   }
+
+  const sha256 = SHA256_RE.test(rawSha) ? rawSha.toLowerCase() : "";
+  if (rawSha && !sha256 && lezChunkHashFromCid(cid) && !chunkError) {
+    chunkError = "The LNS cid.sha256 record is not a valid 64-character hex SHA-256 hash.";
+  }
+
+  const siteType = typeof texts["cid.type"] === "string" ? texts["cid.type"] : "";
   const rawAvatar =
     typeof texts.avatar === "string"
       ? texts.avatar.trim()
@@ -1146,15 +1191,13 @@ export function extractSiteInfo(record, requestedName) {
     display: sanitizeDisplayText(typeof texts.display === "string" ? texts.display : "", 200) || boundName,
     // RECHECK-FIXES3 N3: the record's bio is shown in chrome; strip BiDi/control like titles.
     bio: sanitizeDisplayText(typeof texts.bio === "string" ? texts.bio : "", 500),
-    cid: cid,
+    cid: chunkError ? "" : cid,
     sha256: sha256,
     siteType: siteType,
-    chunkHandle: chunkHandle,
     chunkProgram: chunkProgram,
-    hasChunk: chunkHandle.length > 0 && !chunkError,
     chunkError: chunkError,
     avatar: avatar,
-    hasSite: cid.length > 0,
+    hasSite: cid.length > 0 && !chunkError,
     texts: texts,
   };
 }
@@ -1539,7 +1582,8 @@ export function getCachedImageEntry(cache, _cid, expectedSha256) {
 }
 
 // Security (Finding 6): Never coalesce concurrent downloads unless tab, navigation, CID,
-// purpose, assetKind, AND valid 64-hex expectedSha256 all match exactly.
+// purpose, assetKind, AND valid expectedSha256 (optional for self-verifying lez-chunk CIDs)
+// all match exactly.
 export function canCoalesceDownload(existing, incoming) {
   if (!existing || !incoming) return false;
   if (existing.tabId !== incoming.tabId || existing.navSeq !== incoming.navSeq) return false;
@@ -1548,8 +1592,11 @@ export function canCoalesceDownload(existing, incoming) {
   if ((existing.assetKind || "") !== (incoming.assetKind || "")) return false;
   const expA = String(existing.expectedSha256 || "").trim().toLowerCase();
   const expB = String(incoming.expectedSha256 || "").trim().toLowerCase();
-  if (!SHA256_RE.test(expA) || expA !== expB) return false;
-  return true;
+  if (expA !== expB) return false;
+  if (lezChunkHashFromCid(existing.cid)) {
+    return expA === "" || SHA256_RE.test(expA);
+  }
+  return SHA256_RE.test(expA);
 }
 
 // Security (Round 2 New 8): Key active downloads by unique download ID (NEVER by CID),
@@ -1710,7 +1757,8 @@ export function hasActiveSaves(reg) {
 }
 
 // Security (Round 2 New 5): Only show verified downloads (valid CID + pinned 64-hex SHA-256
-// + safe filename) in the chrome bar, bounded to MAX_DOWNLOADS_BAR_ITEMS and short labels.
+// for Storage CIDs, or self-verifying lez-chunk CID with optional pinned SHA-256 + safe filename)
+// in the chrome bar, bounded to MAX_DOWNLOADS_BAR_ITEMS and short labels.
 export function filterVerifiedBarDownloads(downloads, pageData, rootList, manifest, linksCache) {
   const list = toArray(downloads);
   const out = [];
@@ -1718,41 +1766,16 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
   for (let i = 0; i < list.length && out.length < MAX_DOWNLOADS_BAR_ITEMS; i++) {
     const item = list[i];
     if (!item || typeof item !== "object") continue;
-    const chunkHandle = String(item.chunk_handle || item.chunkHandle || "").trim().toLowerCase();
-    if (chunkHandle) {
-      const chunkRoot = String(item.root || "").trim().toLowerCase();
-      const chunkSha = String(item.sha256 || "").trim().toLowerCase();
-      const chunkProg = String(item.chunk_program || item.chunkProgram || "").trim();
-      if (!SHA256_RE.test(chunkHandle) || !SHA256_RE.test(chunkRoot) || !SHA256_RE.test(chunkSha)) continue;
-      if (chunkProg && !PROGRAM_ID_RE.test(chunkProg)) continue;
-      const rawName = String(item.filename || item.label || "").trim();
-      const checked = validateSaveFilename(rawName);
-      if (!checked.ok) continue;
-      const dedupeKey = "lezchunk|" + chunkHandle + "|" + chunkSha + "|" + checked.filename;
-      if (safeMapGet(seen, dedupeKey)) continue;
-      safeMapSet(seen, dedupeKey, true);
-      const cleanDisplay = sanitizeFilenameDisplay(checked.filename);
-      const displayLabel = cleanDisplay.length > MAX_DOWNLOAD_LABEL_LEN
-        ? cleanDisplay.slice(0, MAX_DOWNLOAD_LABEL_LEN - 3) + "..."
-        : cleanDisplay;
-      out.push({
-        href: String(item.href || ""),
-        cid: "",
-        chunk_handle: chunkHandle,
-        chunk_program: chunkProg,
-        root: chunkRoot,
-        sha256: chunkSha,
-        path: String(item.path || "").trim(),
-        filename: checked.filename,
-        label: displayLabel,
-        displayLabel: displayLabel,
-      });
-      continue;
-    }
     let cid = String(item.cid || "").trim();
+    if (!cid) {
+      const legacyHandle = String(item.chunk_handle || item.chunkHandle || "").trim().toLowerCase();
+      if (SHA256_RE.test(legacyHandle)) {
+        cid = cidFromLezChunkHash(legacyHandle);
+      }
+    }
     const relPath = String(item.path || "").trim();
     let sha = String(item.sha256 || findPinnedSha256(cid, relPath, pageData) || "").trim().toLowerCase();
-    if ((!cid || !SHA256_RE.test(sha)) && relPath && rootList) {
+    if ((!cid || !isEntryPinOk(cid, sha)) && relPath && rootList) {
       const resolved = resolveLinksSync(
         rootList,
         relPath,
@@ -1768,7 +1791,7 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
           sha = String(resolved.entry.sha256).trim().toLowerCase();
         }
       }
-    } else if ((!cid || !SHA256_RE.test(sha)) && relPath && manifest && manifest.files) {
+    } else if ((!cid || !isEntryPinOk(cid, sha)) && relPath && manifest && manifest.files) {
       const mEnt = Object.prototype.hasOwnProperty.call(manifest.files, relPath) ? manifest.files[relPath] : null;
       if (mEnt && mEnt.cid) {
         if (!cid) cid = String(mEnt.cid).trim();
@@ -1777,7 +1800,7 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
         }
       }
     }
-    if (!CID_RE.test(cid) || !SHA256_RE.test(sha)) continue;
+    if (!isEntryPinOk(cid, sha)) continue;
     const rawName = String(item.filename || item.label || "").trim();
     const checked = validateSaveFilename(rawName);
     if (!checked.ok) continue;
@@ -1788,10 +1811,12 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
     const displayLabel = cleanDisplay.length > MAX_DOWNLOAD_LABEL_LEN
       ? cleanDisplay.slice(0, MAX_DOWNLOAD_LABEL_LEN - 3) + "..."
       : cleanDisplay;
+    const source = lezChunkHashFromCid(cid) ? "LEZ" : "Logos Storage";
     out.push({
       href: String(item.href || ""),
       cid: cid,
       sha256: sha,
+      source: source,
       path: relPath,
       filename: checked.filename,
       label: displayLabel,
@@ -1802,55 +1827,28 @@ export function filterVerifiedBarDownloads(downloads, pageData, rootList, manife
 }
 
 // Security (Finding 13): Every download requires an explicit confirmation step displaying
-// the real validated filename, CID, and pinned SHA-256 before writing to disk.
+// the real validated filename, CID, and pinned SHA-256 (or self-verifying lez-chunk CID)
+// before writing to disk.
 export function prepareDownloadConfirmation(item, downloadsDir, resolvedCid, resolvedSha) {
-  const chunkHandle = String((item && (item.chunk_handle || item.chunkHandle)) || "").trim().toLowerCase();
   const relPath = String((item && item.path) || "").trim();
   const untrimmedName = String((item && (item.filename || item.label)) || "");
   if (BIDI_OR_CTRL_RE.test(untrimmedName)) {
     return { ok: false, error: "Download filename contains control or BiDi override characters" };
   }
   const rawName = untrimmedName.trim();
-  if (chunkHandle) {
-    const chunkRoot = String((item && item.root) || "").trim().toLowerCase();
-    const chunkSha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
-    const chunkProgram = String((item && (item.chunk_program || item.chunkProgram)) || "").trim();
-    if (!SHA256_RE.test(chunkHandle)) {
-      return { ok: false, error: "Cannot download: missing or invalid lez-chunk handle." };
+  let cid = String(resolvedCid || (item && item.cid) || "").trim();
+  if (!cid) {
+    const legacyHandle = String((item && (item.chunk_handle || item.chunkHandle)) || "").trim().toLowerCase();
+    if (SHA256_RE.test(legacyHandle)) {
+      cid = cidFromLezChunkHash(legacyHandle);
     }
-    if (!SHA256_RE.test(chunkRoot)) {
-      return { ok: false, error: "Unverified file skipped: lez-chunk download has no pinned 64-hex Merkle root." };
-    }
-    if (!SHA256_RE.test(chunkSha)) {
-      return { ok: false, error: "Unverified file skipped: download has no pinned 64-hex SHA-256 hash." };
-    }
-    if (chunkProgram && !PROGRAM_ID_RE.test(chunkProgram)) {
-      return { ok: false, error: "Cannot download: invalid lez-chunk program id." };
-    }
-    const target = buildSaveTargetPath(downloadsDir, rawName);
-    if (!target.ok) {
-      return { ok: false, error: target.error };
-    }
-    return {
-      ok: true,
-      requiresConfirmation: true,
-      isLezChunk: true,
-      chunkHandle: chunkHandle,
-      chunkProgram: chunkProgram,
-      root: chunkRoot,
-      cid: "",
-      sha256: chunkSha,
-      filename: target.filename,
-      path: target.path,
-      relPath: relPath,
-    };
   }
-  const cid = String(resolvedCid || (item && item.cid) || "").trim();
   const sha = String(resolvedSha || (item && item.sha256) || "").trim().toLowerCase();
   if (!CID_RE.test(cid)) {
     return { ok: false, error: "Cannot download: missing or invalid CID." };
   }
-  if (!SHA256_RE.test(sha)) {
+  const isLez = Boolean(lezChunkHashFromCid(cid));
+  if (!isEntryPinOk(cid, sha)) {
     return { ok: false, error: "Unverified file skipped: download has no pinned 64-hex SHA-256 hash." };
   }
   const target = buildSaveTargetPath(downloadsDir, rawName);
@@ -1862,6 +1860,7 @@ export function prepareDownloadConfirmation(item, downloadsDir, resolvedCid, res
     requiresConfirmation: true,
     cid: cid,
     sha256: sha,
+    source: isLez ? "LEZ" : "Logos Storage",
     filename: target.filename,
     path: target.path,
     relPath: relPath,
@@ -2202,7 +2201,7 @@ export function resolveLinksSync(rootList, rawPath, loadFolderFn, cache) {
     }
     const expSha = step.sha256 ? String(step.sha256).trim().toLowerCase() : "";
     const hasPinnedSha = SHA256_RE.test(expSha);
-    if (!hasPinnedSha) {
+    if (!hasPinnedSha && !lezChunkHashFromCid(step.cid)) {
       foldersVerified = false;
     }
     const cached = hasPinnedSha
@@ -3515,6 +3514,7 @@ export function createTab(id, opts) {
     kind: String(o.kind || ""),
     path: String(o.path || "/"),
     mode: String(o.mode || ""),
+    source: String(o.source || ""),
     rootCid: String(o.rootCid || ""),
     rootSha256: String(o.rootSha256 || ""),
     verified: Boolean(o.verified),
@@ -3567,6 +3567,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     skippedUnverifiedCount: 0,
     fetchRoute: "",
     mode: "",
+    source: "",
     rootCid: "",
     rootSha256: "",
     staticDoc: null,
@@ -3615,6 +3616,7 @@ export function errorTabState(tab, cid, path, message, extra) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     pageData: null,
+    source: "",
     lezChunkInfo: null,
     notFoundState: null,
     noSiteState: null,
@@ -3677,6 +3679,7 @@ export function noSiteTabState(tab, nameOrInfo) {
   return Object.assign({}, tab, {
     title: cleanName,
     mode: "",
+    source: "",
     rootCid: "",
     rootSha256: "",
     loading: false,
@@ -3832,6 +3835,14 @@ export function swapVerifiedUpdateTabState(tab, newPagePatch) {
   });
 }
 
+export function isLezSource(tab) {
+  if (!tab || typeof tab !== "object") return false;
+  if (tab.source === "LEZ" || tab.mode === "lez-chunk") return true;
+  if (tab.pageData && tab.pageData.source === "LEZ") return true;
+  if (tab.lezChunkInfo && typeof tab.lezChunkInfo === "object") return true;
+  return false;
+}
+
 export function formatBadgeState(tab, badgeExpanded) {
   if (!tab || !tab.url || tab.kind === "internal" || tab.internalPage) {
     return { visible: false, verified: false, label: "" };
@@ -3850,8 +3861,8 @@ export function formatBadgeState(tab, badgeExpanded) {
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
   }
-  if (tab.mode === "lez-chunk") {
-    return { visible: true, verified: true, lezChunk: true, label: "✓ on LEZ (lez-chunk)" };
+  if (isLezSource(tab)) {
+    return { visible: true, verified: true, lezChunk: true, source: "LEZ", label: "✓ on LEZ (lez-chunk)" };
   }
   // 0.4.11: a page whose files were fetched directly (not through Mix) says so in the badge.
   const direct = tab.fetchRoute === "direct" && !(tab.onChainVerified && tab.mode === "onchain-page");
@@ -5701,6 +5712,16 @@ export function extractHtmlImageRefs(rawHtml, currentPath) {
       if (!safeMapGet(seen, key)) {
         safeMapSet(seen, key, true);
         out.push({ key: key, src_cid: cidM[1], src_path: "" });
+      }
+      continue;
+    }
+    const chunkM = /^lezchunk:(?:\/\/)?([0-9a-f]{64})$/i.exec(rawSrc);
+    if (chunkM) {
+      const h = chunkM[1].toLowerCase();
+      const key = "lezchunk:" + h;
+      if (!safeMapGet(seen, key)) {
+        safeMapSet(seen, key, true);
+        out.push({ key: key, src_cid: cidFromLezChunkHash(h), src_chunk: h, src_path: "" });
       }
       continue;
     }

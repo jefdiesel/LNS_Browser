@@ -3480,7 +3480,7 @@ test("A11y gaps: QML wiring for skip links, captions, media preferences and text
   assert.ok(pageQml.includes("property real textScale: 1.0"), "renders default to 100% text");
   assert.ok(nodeQml.includes("Logic.scaleRichFontSizes(") && nodeQml.includes("readonly property real textZoom:"));
   assert.ok(!/font\.pixelSize:[^\n]*font_size[^\n]*nodeItem\.zoom\)/.test(nodeQml), "page font sizes use textZoom");
-  assert.equal((mainQml.match(/mediaSchemeParam\]/g) || []).length, 4, "every render call (Storage pages and LEZ lez-chunk pages) sends the media preferences");
+  assert.equal((mainQml.match(/mediaSchemeParam\]/g) || []).length, 3, "every render call sends the media preferences (one site path for Storage and ChunkTech CIDs)");
   assert.ok(mainQml.includes("Qt.styleHints.accessibility") && mainQml.includes("onMediaSchemeParamChanged:"), "system contrast is read and re-renders");
   assert.ok(mainQml.includes("textScale: root.pageTextScale") && mainQml.includes("function setPageTextPercent("));
   assert.ok(mainQml.includes('Accessible.name: "Larger page text"') && mainQml.includes('Accessible.name: "Smaller page text"'));
@@ -4669,35 +4669,51 @@ test("0.4.13 prewarm: only while fetching directly, pages + stylesheets + media 
   assert.deepEqual(sel.dirs.map(e => e.cid), ["z4"]);
 });
 
-test("0.5.2 lez-chunk: record parsing, badge, page info, image patching, downloads, and Main.qml wiring", async () => {
+test("0.5.2 lez-chunk: unified CID record parsing, badge, page info, image patching, downloads, and Main.qml wiring", async () => {
   const L = await import("./qml/logic.mjs");
   const handle = "5ea980077776c210f5678c42457751b8c3a1e9543d37c67d843736fbded38155";
+  const expectedCid = L.cidFromLezChunkHash(handle);
+  assert.ok(expectedCid.startsWith("z"));
+  assert.equal(L.lezChunkHashFromCid(expectedCid), handle);
   const rootHex = "9f0a7ea74c76e07fb3fb55f549aa82c23d0b1b31fff7d608f64f105979ce6ea3";
   const prog = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
 
-  // 1. extractSiteInfo reads `chunk` and optional `chunk.program`
+  // 1. extractSiteInfo maps legacy `chunk` and `lezchunk:` into canonical `cid` (no hasChunk/chunkHandle special path)
   const infoOk = L.extractSiteInfo({ texts: { chunk: handle.toUpperCase(), "chunk.program": prog } }, "demo");
-  assert.equal(infoOk.hasSite, false);
-  assert.equal(infoOk.hasChunk, true);
-  assert.equal(infoOk.chunkHandle, handle);
+  assert.equal(infoOk.hasSite, true);
+  assert.equal(infoOk.cid, expectedCid);
   assert.equal(infoOk.chunkProgram, prog);
   assert.equal(infoOk.chunkError, "");
+  assert.equal("hasChunk" in infoOk, false);
+  assert.equal("chunkHandle" in infoOk, false);
+
+  const infoScheme = L.extractSiteInfo({ texts: { cid: "lezchunk:" + handle } }, "demo");
+  assert.equal(infoScheme.hasSite, true);
+  assert.equal(infoScheme.cid, expectedCid);
 
   const infoBadHandle = L.extractSiteInfo({ texts: { chunk: "not-hex" } }, "demo");
-  assert.equal(infoBadHandle.hasChunk, false);
+  assert.equal(infoBadHandle.hasSite, false);
+  assert.equal(infoBadHandle.cid, "");
   assert.ok(infoBadHandle.chunkError.length > 0);
 
   const infoBadProg = L.extractSiteInfo({ texts: { chunk: handle, "chunk.program": "bad!prog" } }, "demo");
-  assert.equal(infoBadProg.hasChunk, false);
+  assert.equal(infoBadProg.hasSite, false);
+  assert.equal(infoBadProg.cid, "");
   assert.ok(infoBadProg.chunkError.length > 0);
 
-  // 2. Badge, accessible info, load stage, and Page info drawer text
+  const infoBadPin = L.extractSiteInfo({ texts: { cid: expectedCid, "cid.sha256": "not-a-sha" } }, "demo");
+  assert.equal(infoBadPin.hasSite, false);
+  assert.equal(infoBadPin.cid, "");
+  assert.ok(infoBadPin.chunkError.length > 0);
+
+  // 2. Badge, accessible info, load stage, and Page info drawer text work for any mode when source is "LEZ"
   const tab = L.createTab(1, {
     url: "lns://demo",
     siteBase: "lns://demo",
     host: "demo",
     kind: "lns",
-    mode: "lez-chunk",
+    mode: "links",
+    source: "LEZ",
     verified: true,
     staticDoc: { root: { kind: "box", children: [] } },
   });
@@ -4705,6 +4721,7 @@ test("0.5.2 lez-chunk: record parsing, badge, page info, image patching, downloa
   assert.equal(badge.visible, true);
   assert.equal(badge.verified, true);
   assert.equal(badge.lezChunk, true);
+  assert.equal(badge.source, "LEZ");
   assert.equal(badge.label, "✓ on LEZ (lez-chunk)");
   const a11y = L.formatBadgeAccessibleInfo(badge, tab);
   assert.equal(a11y.name, "Verified, on LEZ (lez-chunk)");
@@ -4748,81 +4765,142 @@ test("0.5.2 lez-chunk: record parsing, badge, page info, image patching, downloa
   assert.equal(patched.children[0].file_url, "file:///cache/img.png");
   assert.equal(patched.children[1].blocked, true);
 
-  // 4. Verified lez-chunk binary downloads & confirmation
+  // 4. Unified verified downloads & confirmation (lez-chunk CIDs require no sha256 pin; source is "LEZ")
   const dlItem = {
-    href: "lns://demo/sample.bin",
-    chunk_handle: handle,
-    chunk_program: prog,
-    root: rootHex,
-    sha256: rootHex,
+    href: "cid://" + expectedCid,
+    cid: expectedCid,
+    sha256: "",
     filename: "sample.bin",
     label: "sample.bin",
   };
   const bar = L.filterVerifiedBarDownloads([dlItem], null, null, null, null);
   assert.equal(bar.length, 1);
-  assert.equal(bar[0].chunk_handle, handle);
+  assert.equal(bar[0].cid, expectedCid);
+  assert.equal(bar[0].source, "LEZ");
   const prep = L.prepareDownloadConfirmation(bar[0], "/home/u/Downloads");
   assert.equal(prep.ok, true);
-  assert.equal(prep.isLezChunk, true);
-  assert.equal(prep.chunkHandle, handle);
-  assert.equal(prep.root, rootHex);
+  assert.equal(prep.cid, expectedCid);
+  assert.equal(prep.source, "LEZ");
   assert.equal(prep.path, "/home/u/Downloads/sample.bin");
 
   // 5. Error state carries isLezChunk and non-retryable check
-  const errTab = L.errorTabState(tab, "", "/", "This file failed its check on LEZ: root mismatch", {
+  const errTab = L.errorTabState(tab, expectedCid, "/", "This file failed its check on LEZ: root mismatch", {
     isLezChunk: true,
-    chunkHandle: handle,
   });
   assert.equal(errTab.verified, false);
   assert.equal(errTab.staticDoc, null);
   assert.equal(errTab.storageError.isLezChunk, true);
-  assert.equal(errTab.storageError.chunkHandle, handle);
+  assert.equal(errTab.storageError.cid, expectedCid);
   assert.equal(L.isNonRetryableStorageError("This file failed its check on LEZ: tampered"), true);
 
-  // 6. Main.qml wiring checks (no BigInt, calls core fetch_lez_chunk_page & download_lez_chunk_file)
+  // 6. Main.qml wiring checks (no BigInt, unified CID path with fetch_cid_blob & download_verified_file; no legacy special path)
   const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
   const logicSrc = fs.readFileSync(path.join(__dirname, "qml/logic.mjs"), "utf8");
   const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
   assert.doesNotMatch(stripComments(mainQml), /\bBigInt\b/, "Main.qml must not use BigInt");
   assert.doesNotMatch(stripComments(logicSrc), /\bBigInt\b/, "logic.mjs must not use BigInt");
-  assert.ok(mainQml.includes('"fetch_lez_chunk_page"'));
-  assert.ok(mainQml.includes('"download_lez_chunk_file"'));
+  assert.ok(!mainQml.includes('"fetch_lez_chunk_page"'), "legacy fetch_lez_chunk_page path removed");
+  assert.ok(!mainQml.includes('"download_lez_chunk_file"'), "legacy download_lez_chunk_file path removed");
+  assert.ok(!mainQml.includes("info.hasChunk"), "legacy hasChunk branch removed");
+  assert.ok(!mainQml.includes("chunkHandle"), "legacy chunkHandle special path removed");
+  assert.ok(mainQml.includes('"fetch_cid_blob"'));
+  assert.ok(mainQml.includes('"download_verified_file"'));
   assert.ok(mainQml.includes("This file failed its check on LEZ"));
   assert.ok(mainQml.includes("on LEZ (lez-chunk)"));
   assert.ok(mainQml.includes("Logic.formatLezChunkPageInfo(root.activeTab.lezChunkInfo)"));
 });
 
-test("0.5.3: a lez-chunk CID in the cid record is read from LEZ, other CIDs stay Storage", () => {
-  assert.equal(
-    Logic.lezChunkHashFromCid("zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp"),
-    "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5",
-  );
-  assert.equal(Logic.lezChunkHashFromCid("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA"), "");
+test("0.5.3: a lez-chunk CID in the cid record stays in cid (no special path), never prewarmed on Storage, and self-verifies in folders", () => {
+  const lezCid = "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp";
+  const lezHash = "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5";
+  const storCid = "zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const sha = "a".repeat(64);
+
+  assert.equal(Logic.lezChunkHashFromCid(lezCid), lezHash);
+  assert.equal(Logic.cidFromLezChunkHash(lezHash), lezCid);
+  assert.equal(Logic.lezChunkHashFromCid(storCid), "");
   assert.equal(Logic.lezChunkHashFromCid("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"), "");
   assert.equal(Logic.lezChunkHashFromCid("z111"), "");
-  const site = Logic.extractSiteInfo({ texts: { cid: "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp" } }, "chunktech");
-  assert.equal(site.cid, "");
-  assert.equal(site.chunkHandle, "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5");
-  assert.equal(site.hasChunk, true);
-  const storage = Logic.extractSiteInfo({ texts: { cid: "zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA", "cid.sha256": "a".repeat(64) } }, "site");
-  assert.equal(storage.hasChunk, false);
-  assert.notEqual(storage.cid, "");
+
+  // Unified extractSiteInfo keeps lez-chunk CID right in `cid` with `hasSite: true` and no `cid.sha256` needed
+  const site = Logic.extractSiteInfo({ texts: { cid: lezCid } }, "chunktech");
+  assert.equal(site.cid, lezCid);
+  assert.equal(site.hasSite, true);
+  assert.equal(site.sha256, "");
+  assert.equal(Logic.isEntryPinOk(site.cid, site.sha256), true);
+
+  // Storage CID still requires a pinned 64-hex sha256
+  const storage = Logic.extractSiteInfo({ texts: { cid: storCid, "cid.sha256": sha } }, "site");
+  assert.equal(storage.cid, storCid);
+  assert.equal(storage.hasSite, true);
+  assert.equal(Logic.isEntryPinOk(storCid, sha), true);
+  assert.equal(Logic.isEntryPinOk(storCid, ""), false);
+  assert.equal(Logic.isEntryPinOk(lezCid, sha), true);
+  assert.equal(Logic.isEntryPinOk(lezCid, "bad"), false);
+
+  // Prewarm never includes lez-chunk CIDs (even when a pinned sha256 is present)
+  const prewarm = selectPrewarmEntries({
+    entries: [
+      { name: "index.html", kind: "file", cid: lezCid, sha256: sha },
+      { name: "sub", kind: "dir", cid: lezCid, sha256: sha },
+      { name: "about.html", kind: "file", cid: storCid, sha256: sha },
+    ],
+  });
+  assert.deepEqual(prewarm.files.map((e) => e.cid), [storCid]);
+  assert.deepEqual(prewarm.dirs, []);
+
+  // resolveLinksSync treats an unpinned lez-chunk subfolder as self-verified (`foldersVerified: true`)
+  const rootList = Logic.parseLinksList(`# lns-links/1\ndocs/ ${lezCid}\n`);
+  assert.equal(rootList.ok, true);
+  const subList = Logic.parseLinksList(`# lns-links/1\nindex.html ${lezCid}\n`);
+  assert.equal(subList.ok, true);
+  const resolved = Logic.resolveLinksSync(rootList, "/docs/", (dirCid) => {
+    assert.equal(dirCid, lezCid);
+    return { ok: true, list: subList, sha256: sha };
+  });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.foldersVerified, true);
+  assert.equal(resolved.entry.cid, lezCid);
+
+  // canCoalesceDownload allows matching unpinned lez-chunk CIDs but still refuses unpinned Storage CIDs
+  assert.equal(
+    canCoalesceDownload(
+      { tabId: 1, navSeq: 1, cid: lezCid, purpose: "page", expectedSha256: "" },
+      { tabId: 1, navSeq: 1, cid: lezCid, purpose: "page", expectedSha256: "" }
+    ),
+    true
+  );
+  assert.equal(
+    canCoalesceDownload(
+      { tabId: 1, navSeq: 1, cid: storCid, purpose: "page", expectedSha256: "" },
+      { tabId: 1, navSeq: 1, cid: storCid, purpose: "page", expectedSha256: "" }
+    ),
+    false
+  );
 });
 
-test("0.5.4: a pasted lez-chunk CID (bare or cid://) opens the file on LEZ; other inputs unchanged", () => {
+test("0.5.4: a pasted lez-chunk CID (bare or cid://, with or without subpath) opens through the unified CID path", () => {
   const cid = "zz3MgqSM51NLftJAXR78DJxXHjVKvugoDyb1fcqPqWemgNZVEAxNp";
   const bare = parseUrl(cid);
   assert.equal(bare.ok, true);
   assert.equal(bare.kind, "cid");
   assert.equal(bare.cid, cid);
   assert.equal(bare.path, "/");
+  assert.equal(bare.siteBase, "cid://" + cid);
   assert.equal(parseUrl("  " + cid + "  ").kind, "cid");
   assert.equal(parseUrl("cid://" + cid).kind, "cid");
+  // Subpaths on a bare or cid:// lez-chunk CID preserve path & siteBase for folder lists and relative links
+  const sub = parseUrl(cid + "/docs/page.html");
+  assert.equal(sub.ok, true);
+  assert.equal(sub.kind, "cid");
+  assert.equal(sub.cid, cid);
+  assert.equal(sub.path, "/docs/page.html");
+  assert.equal(sub.siteBase, "cid://" + cid);
   assert.equal(Logic.lezChunkHashFromCid(bare.cid), "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5");
   // Names and Storage CIDs keep their old routes.
   assert.equal(parseUrl("zebra").kind, "lns");
   assert.equal(parseUrl("lns://chunktech").kind, "lns");
   assert.equal(parseUrl("zDvZRwzm4VddExampleNotLezChunkAAAAAAAAAAAAAAAAAAAAAAAAAA").ok, false);
   const mainQml = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "qml", "Main.qml"), "utf8");
-  assert.ok(mainQml.includes('parsed.kind === "cid" && Logic.lezChunkHashFromCid(parsed.cid)'));
+  assert.ok(mainQml.includes("fetchCidPageNative(tabId, navSeq, parsed.cid"));
 });
