@@ -1064,8 +1064,28 @@ fn render_static_html_inner(
         );
     }
 
+    // The page's own `color-scheme` (CSS on :root/html/body wins over the meta, the last rule wins).
+    let mut declared_scheme = parsed.meta_color_scheme.clone();
+    let mut declared_order = 0usize;
+    for rule in &rules {
+        let on_root = rule.selector.parts.len() == 1 && !rule.selector.is_hover && {
+            let comp = &rule.selector.parts[0].1;
+            comp.id.is_none()
+                && comp.classes.is_empty()
+                && (comp.is_root || matches!(comp.tag.as_deref(), Some("html") | Some("body")))
+        };
+        if !on_root || rule.order < declared_order {
+            continue;
+        }
+        if let Some(decl) = rule.declarations.iter().rev().find(|d| d.name == "color-scheme") {
+            declared_scheme = Some(decl.value.clone());
+            declared_order = rule.order;
+        }
+    }
+    let canvas = canvas_scheme(opts.color_scheme, declared_scheme.as_deref());
+
     // Resolve CSS styles across the DOM arena iteratively with bounded work & layered VarScope
-    let mut styles: Vec<ResolvedStyle> = vec![ResolvedStyle::root_default(opts.color_scheme); parsed.nodes.len()];
+    let mut styles: Vec<ResolvedStyle> = vec![ResolvedStyle::root_default(canvas); parsed.nodes.len()];
     let empty_scope = Arc::new(VarScope::empty());
     let mut custom_vars: Vec<Arc<VarScope>> = vec![Arc::clone(&empty_scope); parsed.nodes.len()];
 
@@ -1074,7 +1094,7 @@ fn render_static_html_inner(
         &parsed.nodes,
         &rules,
         vp_w,
-        opts.color_scheme,
+        canvas,
         &mut styles,
         &mut custom_vars,
         &mut truncated,
@@ -1098,7 +1118,7 @@ fn render_static_html_inner(
     }
 
     let body_style = styles[parsed.body_idx].clone();
-    let default_bg = match opts.color_scheme {
+    let default_bg = match canvas {
         ColorScheme::Light => "#ffffff".to_owned(),
         ColorScheme::Dark => "#0f172a".to_owned(),
     };
@@ -1243,6 +1263,8 @@ struct ParsedDom {
     css_chunks: Vec<(String, String)>,
     has_svg: bool,
     truncated: bool,
+    /// `<meta name="color-scheme" content="…">`, when the page has one.
+    meta_color_scheme: Option<String>,
 }
 
 /// The element's own `lang` attribute, cleaned (None when absent, empty or not a plain tag).
@@ -1528,6 +1550,7 @@ fn parse_html_dom(
 
     let html_idx = 1usize;
     let body_idx = 2usize;
+    let mut meta_color_scheme: Option<String> = None;
 
     let mut stack: Vec<usize> = vec![body_idx];
     let mut in_head = false;
@@ -1700,6 +1723,11 @@ fn parse_html_dom(
 
         // <meta>
         if tag_name == "meta" {
+            if extract_attr(attrs, "name").is_some_and(|n| n.trim().eq_ignore_ascii_case("color-scheme")) {
+                if let Some(content) = extract_attr(attrs, "content") {
+                    meta_color_scheme = Some(decode_entities(&content));
+                }
+            }
             continue;
         }
 
@@ -1813,6 +1841,24 @@ fn parse_html_dom(
         css_chunks,
         has_svg,
         truncated,
+        meta_color_scheme,
+    }
+}
+
+/// The scheme a page is drawn in where it sets no colours of its own. As in any browser, that is
+/// light (white page, dark text) unless the page asks for dark with `color-scheme` (a `<meta>` or
+/// the property on `:root`, `html` or `body`): "dark" alone is always dark, "light dark" follows the
+/// reader. A page that sets no background used to get the app's dark theme here, while the phone
+/// shows it on white. `@media (prefers-color-scheme)` still follows the reader either way.
+fn canvas_scheme(reader: ColorScheme, declared: Option<&str>) -> ColorScheme {
+    let Some(declared) = declared else { return ColorScheme::Light };
+    let words: Vec<String> = declared.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+    let dark = words.iter().any(|w| w == "dark");
+    let light = words.iter().any(|w| w == "light");
+    if dark && (!light || reader == ColorScheme::Dark) {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
     }
 }
 
@@ -5966,6 +6012,34 @@ mod tests {
             color_scheme: scheme,
             media: MediaPrefs::default(),
         }
+    }
+
+    /// A page with no colours of its own shows on white in a dark reader, as on the phone and in any
+    /// browser (a ChunkTech folder site showed on the dark theme in Basecamp, on white on Android).
+    #[test]
+    fn pages_are_white_unless_they_ask_for_dark() {
+        let plain = "<html><head><title>t</title></head><body><h1>Hi</h1><p>text</p></body></html>";
+        let doc = render_static_html(plain, &HashMap::new(), &opts(960.0, ColorScheme::Dark));
+        assert_eq!(doc.page_bg, "#ffffff");
+        assert_eq!(doc.page_color, "#18202c");
+        assert_eq!(doc.color_scheme, "dark", "still reports the reader's preference");
+
+        let meta_both = "<html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><p>x</p></body></html>";
+        let dark = render_static_html(meta_both, &HashMap::new(), &opts(960.0, ColorScheme::Dark));
+        assert_eq!(dark.page_bg, "#0f172a");
+        assert_eq!(dark.page_color, "#e6edf7");
+        let light = render_static_html(meta_both, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(light.page_bg, "#ffffff");
+
+        let css_dark = "<html><head><style>:root { color-scheme: dark; }</style></head><body><p>x</p></body></html>";
+        let forced = render_static_html(css_dark, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert_eq!(forced.page_bg, "#0f172a");
+
+        // The reader's preference still reaches `@media (prefers-color-scheme: dark)`.
+        let media = "<html><head><style>@media (prefers-color-scheme: dark) { body { background: #000000; color: #eeeeee; } }</style></head><body><p>x</p></body></html>";
+        let by_media = render_static_html(media, &HashMap::new(), &opts(960.0, ColorScheme::Dark));
+        assert_eq!(by_media.page_bg, "#000000");
+        assert_eq!(by_media.page_color, "#eeeeee");
     }
 
     #[test]

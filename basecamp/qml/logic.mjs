@@ -5839,7 +5839,11 @@ export function patchStaticDocAssets(doc, imageMap, fontUrlMap) {
  */
 export function buildFallbackStaticTree(rawHtml, siteBase, currentPath, colorScheme) {
   const clean = sanitizeHtmlFallback(rawHtml, siteBase, currentPath);
-  const dark = String(colorScheme || "").toLowerCase() === "dark";
+  // White unless the page asks for dark (`<meta name="color-scheme">`), as in the native renderer.
+  const readerDark = String(colorScheme || "").toLowerCase() === "dark";
+  const meta = /<meta\b[^>]*name\s*=\s*["']?color-scheme["']?[^>]*>/i.exec(String(rawHtml || ""));
+  const declared = meta ? ((/content\s*=\s*["']([^"']*)["']/i.exec(meta[0]) || [])[1] || "").toLowerCase().split(/\s+/) : [];
+  const dark = declared.includes("dark") && (!declared.includes("light") || readerDark);
   const bg = clean.bg_color || (dark ? "#0f172a" : "#ffffff");
   const fg = clean.fg_color || (dark ? "#e6edf7" : "#18202c");
   const baseStyle = {
@@ -5936,7 +5940,7 @@ export function buildFallbackStaticTree(rawHtml, siteBase, currentPath, colorSch
     title: clean.title || null,
     lang: extractHtmlLang(rawHtml) || null,
     viewport_width: 960,
-    color_scheme: dark ? "dark" : "light",
+    color_scheme: readerDark ? "dark" : "light",
     truncated: false,
     page_bg: bg,
     page_bg_gradient: null,

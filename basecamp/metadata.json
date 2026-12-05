@@ -1,7 +1,7 @@
 {
   "name": "lns_browser",
   "display_name": "LNS Browser",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "type": "ui_qml",
   "category": "web",
   "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser only looks names up through the Names app, on the network chosen in Settings, and makes Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer (found by a DNS lookup of seed.lnsweb.online) unless turned off or replaced in Settings.",
@@ -14,7 +14,7 @@
     },
     {
       "name": "lns_browser_core",
-      "version": ">=0.4.3"
+      "version": ">=0.4.4"
     }
   ],
   "provides": [

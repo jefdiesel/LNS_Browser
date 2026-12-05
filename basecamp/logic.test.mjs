@@ -1236,7 +1236,10 @@ test("Native Static Profile v1: qtColor, font resolution, grid tracks, gradients
   assert.equal(fb.version, 1);
   assert.equal(fb.title, "FB");
   assert.equal(fb.color_scheme, "dark");
+  assert.equal(fb.page_bg, "#ffffff", "a page with no colours shows on white even in a dark reader");
   assert.ok(fb.root.children.length > 0);
+  const fbDark = buildFallbackStaticTree('<html><head><meta name="color-scheme" content="light dark"></head><body><p>x</p></body></html>', "lns://demo", "/", "dark");
+  assert.equal(fbDark.page_bg, "#0f172a");
 });
 
 test("Native Static Profile v1: acyclic shrink-to-fit, padded pills, and flex-row layout math", () => {
