@@ -8824,6 +8824,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn lez_chunk_page_render_images_text_binary_download_and_network_profile() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
