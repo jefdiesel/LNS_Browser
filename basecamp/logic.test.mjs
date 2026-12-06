@@ -4913,3 +4913,179 @@ test("0.5.7: Main.qml never writes cache files inside the plugin install folder"
   assert.ok(!mainQml.includes("../cache"), "Main.qml must not resolve ../cache inside the plugin install directory");
   assert.ok(!mainQml.includes('"cache_set_dir"'), "Main.qml must not override core's cache root with a plugin path");
 });
+
+test("0.5.8: SandboxImages raster image plan uses async module lookup on 0.4.1 and keeps file:// on older Basecamp", () => {
+  const sha = "a".repeat(64);
+  for (const ext of ["png", "jpg", "webp", "gif"]) {
+    const fileUrl = `file:///Users/alice/Library/Application%20Support/Logos/module_data/lns_browser_core/inst1/cache/${sha}.${ext}`;
+    // Basecamp 0.4.1+ (SandboxImages defined): resolve asynchronously via module using 64-hex cache key
+    const plan041 = Logic.decideRasterImagePlan(fileUrl, true);
+    assert.equal(plan041.mode, "sandbox_async");
+    assert.equal(plan041.cacheKey, sha);
+    assert.equal(plan041.source, "");
+
+    // Older Basecamp (SandboxImages undefined): keep file:// behaviour unchanged
+    const planLegacy = Logic.decideRasterImagePlan(fileUrl, false);
+    assert.equal(planLegacy.mode, "direct");
+    assert.equal(planLegacy.source, fileUrl);
+    assert.equal(planLegacy.cacheKey, "");
+  }
+
+  // Non-SHA or traversal file:// URLs are refused on Basecamp 0.4.1
+  assert.equal(Logic.decideRasterImagePlan("file:///etc/passwd", true).mode, "unavailable");
+  assert.equal(Logic.decideRasterImagePlan(`file:///tmp/../${sha}.png`, true).mode, "unavailable");
+  assert.equal(Logic.extractCachedImageSha256(sha.toUpperCase()), sha);
+  assert.equal(Logic.extractCachedImageSha256("https://example.com/pic.png"), "");
+
+  // Empty or non-file URLs return empty plan
+  assert.equal(Logic.decideRasterImagePlan("", true).mode, "empty");
+  assert.equal(Logic.decideRasterImagePlan("", false).mode, "empty");
+  assert.equal(Logic.decideRasterImagePlan("https://example.com/pic.png", false).mode, "empty");
+});
+
+test("0.5.8: resolveSandboxImageReply handles PNG/JPEG, converted WebP/GIF, limits, unsupported, corrupt, and empty sourceFor", () => {
+  const sandboxUrl = "image://sandbox-media/0123456789abcdef01234567";
+  let sourceForCalls = 0;
+  const acceptSourceFor = (dataUrl) => {
+    sourceForCalls += 1;
+    assert.ok(
+      dataUrl.startsWith("data:image/png;base64,") || dataUrl.startsWith("data:image/jpeg;base64,"),
+      "only PNG/JPEG data URLs may be passed to SandboxImages.sourceFor"
+    );
+    return sandboxUrl;
+  };
+
+  // PNG pass-through
+  const pngRes = Logic.resolveSandboxImageReply(
+    { status: "ok", data_url: "data:image/png;base64,iVBORw0KGgo=", mime: "image/png", width: 64, height: 64, bytes: 128, converted: false },
+    acceptSourceFor
+  );
+  assert.deepEqual(pngRes, { ok: true, source: sandboxUrl, code: "ok", reason: "" });
+
+  // JPEG pass-through
+  const jpgRes = Logic.resolveSandboxImageReply(
+    { status: "ok", data_url: "data:image/jpeg;base64,/9j/4AAQ", mime: "image/jpeg", width: 64, height: 64, bytes: 256, converted: false },
+    acceptSourceFor
+  );
+  assert.deepEqual(jpgRes, { ok: true, source: sandboxUrl, code: "ok", reason: "" });
+
+  // Converted WebP/GIF -> PNG
+  const webpRes = Logic.resolveSandboxImageReply(
+    { status: "ok", data_url: "data:image/png;base64,iVBORw0KGgo=", mime: "image/png", width: 32, height: 32, bytes: 200, converted: true },
+    acceptSourceFor
+  );
+  assert.deepEqual(webpRes, { ok: true, source: sandboxUrl, code: "ok", reason: "" });
+  assert.equal(sourceForCalls, 3);
+
+  // Module refusals never invoke SandboxImages.sourceFor and return plain reasons
+  const neverCalled = () => {
+    throw new Error("sourceFor must not be called for refused images");
+  };
+  assert.equal(Logic.resolveSandboxImageReply({ status: "unsupported", data_url: null, reason: "unsupported" }, neverCalled).reason, "unsupported format");
+  assert.equal(Logic.resolveSandboxImageReply({ status: "too_large", data_url: null, reason: "too large" }, neverCalled).reason, "image too large");
+  assert.equal(Logic.resolveSandboxImageReply({ status: "corrupt", data_url: null, reason: "hash mismatch" }, neverCalled).reason, "image failed verification");
+  assert.equal(Logic.resolveSandboxImageReply({ status: "not_found", data_url: null, reason: "not found" }, neverCalled).reason, "image not in cache");
+
+  // Defense in depth: non-PNG/JPEG data URL or over-limit metadata refused before sourceFor
+  assert.equal(
+    Logic.resolveSandboxImageReply({ status: "ok", data_url: "data:image/webp;base64,UklGRg==", width: 10, height: 10, bytes: 10 }, neverCalled).code,
+    "unsupported"
+  );
+  assert.equal(
+    Logic.resolveSandboxImageReply({ status: "ok", data_url: "data:image/png;base64,iVBORw0KGgo=", width: 10, height: 10, bytes: Logic.SANDBOX_IMAGE_MAX_BYTES + 1 }, neverCalled).code,
+    "too_large"
+  );
+  assert.equal(
+    Logic.resolveSandboxImageReply({ status: "ok", data_url: "data:image/png;base64,iVBORw0KGgo=", width: 4097, height: 10, bytes: 100 }, neverCalled).code,
+    "too_large"
+  );
+
+  // SandboxImages.sourceFor returning "" (over budget or rejected by Basecamp) produces plain reason
+  const emptyRes = Logic.resolveSandboxImageReply(
+    { status: "ok", data_url: "data:image/png;base64,iVBORw0KGgo=", width: 64, height: 64, bytes: 128 },
+    () => ""
+  );
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.source, "");
+  assert.equal(emptyRes.code, "limit_or_budget");
+  assert.equal(emptyRes.reason, "image exceeds display limit");
+
+  // Placeholder text: alt only while waiting; alt + short plain reason on refusal
+  assert.equal(Logic.formatImagePlaceholderText("Gallery photo", ""), "Gallery photo");
+  assert.equal(Logic.formatImagePlaceholderText("", ""), "");
+  assert.equal(Logic.formatImagePlaceholderText("Gallery photo", "image too large"), "Gallery photo (image too large)");
+  assert.equal(Logic.formatImagePlaceholderText("", "unsupported format"), "Image not shown (unsupported format)");
+});
+
+test("0.5.8: SandboxImages refcount registry releases only when last item goes away or changes", () => {
+  const reg = Logic.createSandboxImageRegistry();
+  const urlA = "image://sandbox-media/0123456789abcdef01234567";
+  const urlB = "image://sandbox-media/fedcba9876543210fedcba98";
+  const freed = [];
+  const releaseFn = (u) => freed.push(u);
+
+  assert.equal(Logic.retainSandboxImage(reg, urlA), 1);
+  assert.equal(Logic.retainSandboxImage(reg, urlA), 2);
+  assert.equal(Logic.retainSandboxImage(reg, urlB), 1);
+
+  // First consumer of urlA leaves: still retained by second consumer
+  assert.equal(Logic.releaseSandboxImage(reg, urlA, releaseFn), false);
+  assert.deepEqual(freed, []);
+
+  // Second consumer of urlA leaves: now released
+  assert.equal(Logic.releaseSandboxImage(reg, urlA, releaseFn), true);
+  assert.deepEqual(freed, [urlA]);
+
+  // file:// URLs (older Basecamp) are ignored by release
+  assert.equal(Logic.releaseSandboxImage(reg, "file:///tmp/cache/x.png", releaseFn), false);
+  assert.deepEqual(freed, [urlA]);
+
+  // Shutdown releases any remaining retained URLs
+  assert.equal(Logic.releaseAllSandboxImages(reg, releaseFn), 1);
+  assert.deepEqual(freed, [urlA, urlB]);
+});
+
+test("0.5.8: QML routes all raster Images through SandboxImages with release lifecycle and test objectNames", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const staticPageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+  const staticNodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  const mediaBlockQml = fs.readFileSync(path.join(__dirname, "qml/MediaBlock.qml"), "utf8");
+  const readingPageQml = fs.readFileSync(path.join(__dirname, "qml/ReadingPage.qml"), "utf8");
+
+  // Main.qml: SandboxImages integration, module call, host wiring, and objectNames
+  assert.ok(mainQml.includes('typeof SandboxImages !== "undefined"'));
+  assert.ok(mainQml.includes("SandboxImages.sourceFor("));
+  assert.ok(mainQml.includes("SandboxImages.release("));
+  assert.ok(mainQml.includes('"cache_get_image_data_url"'));
+  assert.ok(mainQml.includes('objectName: "lnsb.address"'));
+  assert.ok(mainQml.includes('objectName: "lnsb.favorite." + index'));
+  assert.ok(mainQml.includes("imageHost: root"));
+  assert.ok(!mainQml.includes("source: tabAvatarUrl"));
+  assert.ok(!mainQml.includes("source: favTile.favAvatarUrl"));
+  assert.ok(!mainQml.includes("source: histRow.rowAvatarUrl"));
+  assert.ok(!mainQml.includes("source: navEntryRow.navAvatarUrl"));
+
+  // StaticPage.qml forwards image resolution/release
+  assert.ok(staticPageQml.includes("function resolveRasterImage("));
+  assert.ok(staticPageQml.includes("function releaseRasterImage("));
+
+  // StaticNode.qml: raster images go through resolveRasterImage/releaseRasterImage, SVG keeps Canvas
+  assert.ok(staticNodeQml.includes("resolveRasterImage("));
+  assert.ok(staticNodeQml.includes("releaseRasterImage("));
+  assert.ok(staticNodeQml.includes("Component.onDestruction:"));
+  assert.ok(staticNodeQml.includes("formatImagePlaceholderText("));
+  assert.ok(!staticNodeQml.includes("source: imageFrame.imgFileUrl"));
+  assert.ok(staticNodeQml.includes("id: svgCanvas"));
+  assert.ok(staticNodeQml.includes("Logic.drawSvgToCanvas("));
+
+  // MediaBlock.qml & ReadingPage.qml: poster and reader raster images also route through SandboxImages
+  assert.ok(mediaBlockQml.includes("resolveRasterImage("));
+  assert.ok(mediaBlockQml.includes("releaseRasterImage("));
+  assert.ok(mediaBlockQml.includes("Component.onDestruction:"));
+  assert.ok(!mediaBlockQml.includes("source: mediaCard.posterUrl"));
+
+  assert.ok(readingPageQml.includes("resolveRasterImage("));
+  assert.ok(readingPageQml.includes("releaseRasterImage("));
+  assert.ok(readingPageQml.includes("Component.onDestruction:"));
+  assert.ok(!readingPageQml.includes("source: imageBlockCol.imgUrl"));
+});

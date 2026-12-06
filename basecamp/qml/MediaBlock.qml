@@ -28,6 +28,64 @@ Rectangle {
     readonly property string posterUrl: (!isAudio && node && node.poster_file_url && String(node.poster_file_url).indexOf("file://") === 0)
         ? String(node.poster_file_url)
         : ""
+    property string posterSource: ""
+    property string posterUnavailableReason: ""
+    property int posterReqGen: 0
+    property bool posterAlive: true
+    property bool posterReadyInit: false
+
+    function releasePosterSource() {
+        var prev = posterSource
+        posterSource = ""
+        if (prev !== "" && pageController && pageController.releaseRasterImage) {
+            pageController.releaseRasterImage(prev)
+        }
+    }
+
+    function handlePosterDecodeError() {
+        releasePosterSource()
+        posterUnavailableReason = "image could not be displayed"
+    }
+
+    function refreshPosterSource() {
+        posterReqGen += 1
+        var gen = posterReqGen
+        releasePosterSource()
+        posterUnavailableReason = ""
+        if (posterUrl === "") return
+        var ctrl = pageController
+        if (!ctrl || !ctrl.resolveRasterImage) {
+            var plan = Logic.decideRasterImagePlan(posterUrl, false)
+            if (plan.mode === "direct") posterSource = plan.source
+            return
+        }
+        ctrl.resolveRasterImage(posterUrl, function(res) {
+            if (!posterAlive || gen !== posterReqGen) {
+                if (res && res.ok && res.source && ctrl && ctrl.releaseRasterImage) {
+                    ctrl.releaseRasterImage(res.source)
+                }
+                return
+            }
+            if (res && res.ok && res.source) {
+                posterSource = res.source
+                posterUnavailableReason = ""
+            } else {
+                posterSource = ""
+                posterUnavailableReason = (res && res.reason) ? String(res.reason) : "image unavailable"
+            }
+        })
+    }
+
+    onPosterUrlChanged: if (posterReadyInit) refreshPosterSource()
+    Component.onCompleted: {
+        posterReadyInit = true
+        refreshPosterSource()
+    }
+    Component.onDestruction: {
+        posterAlive = false
+        posterReqGen += 1
+        releasePosterSource()
+    }
     readonly property int maxMediaMb: pageController ? Logic.clampMaxMediaMb(pageController.maxMediaMb) : Logic.DEFAULT_MAX_MEDIA_MB
     readonly property var mediaState: (pageController && pageController.mediaStateMap && srcPath && Object.prototype.hasOwnProperty.call(pageController.mediaStateMap, srcPath))
         ? pageController.mediaStateMap[srcPath]
@@ -97,12 +155,35 @@ Rectangle {
             clip: true
             Accessible.ignored: true
 
-            Image {
+            Loader {
+                id: posterImgLoader
                 anchors.fill: parent
-                source: mediaCard.posterUrl
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
-                sourceSize.width: Math.min(1280, Math.max(320, Math.round(parent.width * 2)))
+                active: mediaCard.posterSource !== ""
+                sourceComponent: Image {
+                    source: mediaCard.posterSource
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    sourceSize.width: Math.min(1280, Math.max(320, Math.round(posterBox.width * 2)))
+                    Accessible.ignored: true
+                    onStatusChanged: {
+                        if (status === Image.Error) mediaCard.handlePosterDecodeError()
+                    }
+                }
+            }
+            Text {
+                visible: mediaCard.posterUnavailableReason !== "" && (posterImgLoader.item === null || posterImgLoader.item.status !== Image.Ready)
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Math.round(8 * mediaCard.zoom)
+                width: Math.max(0, parent.width - 24)
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                text: Logic.formatImagePlaceholderText(mediaCard.meta.label, mediaCard.posterUnavailableReason)
+                color: mediaCard.cardDim
+                font.pixelSize: Math.max(10, Math.round(11 * mediaCard.textZoom))
                 Accessible.ignored: true
             }
             Rectangle {

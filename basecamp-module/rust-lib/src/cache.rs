@@ -30,6 +30,7 @@ pub const MAX_CACHED_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per file
 pub const MAX_CONCURRENT_PREFETCH: usize = 6;
 pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024; // 16 MP per image
+pub const MAX_SANDBOX_IMAGE_BYTES: usize = 6 * 1024 * 1024; // 6 MiB compressed (Basecamp SandboxImages limit)
 pub const MAX_PAGE_IMAGE_PIXELS: u64 = 64 * 1024 * 1024; // 64 MP cumulative per page
 pub const MAX_AVATAR_BYTES: usize = 12 * 1024; // 12 KiB max on-chain avatar data: URL
 pub const MAX_AVATAR_DIM: u32 = 256; // 256x256 max avatar dimensions
@@ -604,6 +605,163 @@ pub fn validate_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
         ));
     }
     Ok((w, h))
+}
+
+/// Result of preparing a verified cached raster image for Basecamp 0.4.1's `SandboxImages` API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxImageOutcome {
+    Ok {
+        data_url: String,
+        mime: &'static str,
+        width: u32,
+        height: u32,
+        bytes: usize,
+        converted: bool,
+    },
+    Unsupported(&'static str),
+    TooLarge(&'static str),
+    NotFound,
+    Corrupt,
+}
+
+/// Extracts a strict 64-hex SHA-256 cache key from either a bare 64-hex hash or a cached
+/// `file://.../<64-hex>.<ext>` URL. Never reads any filesystem path from `cache_key`.
+pub fn extract_cache_sha256_key(cache_key: &str) -> Option<String> {
+    let trimmed = cache_key.trim();
+    if is_valid_sha256(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.starts_with("file://")
+        && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !trimmed.contains("..")
+    {
+        let last = trimmed.rsplit('/').next()?;
+        let (stem, ext) = last.split_once('.')?;
+        if (1..=8).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && is_valid_sha256(stem)
+        {
+            return Some(stem.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Converts verified raster image bytes into a `data:image/png;base64,...` or
+/// `data:image/jpeg;base64,...` URL suitable for Basecamp's `SandboxImages.sourceFor()`.
+///
+/// - PNG and JPEG pass through unchanged.
+/// - WebP and GIF (first frame) are decoded and re-encoded to PNG.
+/// - Anything else returns `SandboxImageOutcome::Unsupported("unsupported")`.
+/// - Anything exceeding `MAX_IMAGE_DIM` (4096 px), `MAX_IMAGE_PIXELS` (16 Mpx), or
+///   `max_compressed_bytes` (6 MiB) before or after conversion returns
+///   `SandboxImageOutcome::TooLarge("too large")`.
+pub fn convert_image_bytes_for_sandbox(bytes: &[u8]) -> SandboxImageOutcome {
+    convert_image_bytes_for_sandbox_with_limit(bytes, MAX_SANDBOX_IMAGE_BYTES)
+}
+
+pub(crate) fn convert_image_bytes_for_sandbox_with_limit(
+    bytes: &[u8],
+    max_compressed_bytes: usize,
+) -> SandboxImageOutcome {
+    let Some(ext) = sniff_image_extension(bytes) else {
+        return SandboxImageOutcome::Unsupported("unsupported");
+    };
+    let Some((w, h)) = parse_image_dimensions(bytes) else {
+        return SandboxImageOutcome::Unsupported("unsupported");
+    };
+    if w == 0 || h == 0 {
+        return SandboxImageOutcome::Unsupported("unsupported");
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return SandboxImageOutcome::TooLarge("too large");
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return SandboxImageOutcome::TooLarge("too large");
+    }
+
+    match ext {
+        "png" => {
+            if bytes.len() > max_compressed_bytes {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            let data_url = format!(
+                "data:image/png;base64,{}",
+                crate::sanitize::base64_encode(bytes)
+            );
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime: "image/png",
+                width: w,
+                height: h,
+                bytes: bytes.len(),
+                converted: false,
+            }
+        }
+        "jpg" => {
+            if bytes.len() > max_compressed_bytes {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            let data_url = format!(
+                "data:image/jpeg;base64,{}",
+                crate::sanitize::base64_encode(bytes)
+            );
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime: "image/jpeg",
+                width: w,
+                height: h,
+                bytes: bytes.len(),
+                converted: false,
+            }
+        }
+        "gif" | "webp" => {
+            if bytes.len() > MAX_CACHED_FILE_BYTES {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            let fmt = if ext == "gif" {
+                image::ImageFormat::Gif
+            } else {
+                image::ImageFormat::WebP
+            };
+            let Ok(img) = image::load_from_memory_with_format(bytes, fmt) else {
+                return SandboxImageOutcome::Unsupported("unsupported");
+            };
+            let dw = img.width();
+            let dh = img.height();
+            if dw == 0 || dh == 0 {
+                return SandboxImageOutcome::Unsupported("unsupported");
+            }
+            if dw > MAX_IMAGE_DIM || dh > MAX_IMAGE_DIM {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            if (dw as u64).saturating_mul(dh as u64) > MAX_IMAGE_PIXELS {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            if img.write_to(&mut cursor, image::ImageFormat::Png).is_err() {
+                return SandboxImageOutcome::Unsupported("unsupported");
+            }
+            let png_bytes = cursor.into_inner();
+            if png_bytes.len() > max_compressed_bytes {
+                return SandboxImageOutcome::TooLarge("too large");
+            }
+            let data_url = format!(
+                "data:image/png;base64,{}",
+                crate::sanitize::base64_encode(&png_bytes)
+            );
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime: "image/png",
+                width: dw,
+                height: dh,
+                bytes: png_bytes.len(),
+                converted: true,
+            }
+        }
+        _ => SandboxImageOutcome::Unsupported("unsupported"),
+    }
 }
 
 /// Strictly validates and decodes an on-chain LNS `avatar` `data:image/png|jpeg|gif|webp;base64,...`
@@ -1877,6 +2035,25 @@ impl VerifiedDiskCache {
         CacheReadOutcome::Miss
     }
 
+    /// Reads a cached image strictly by its 64-hex SHA-256 cache key (or extracts the 64-hex key
+    /// from a cached `file://.../<sha256>.<ext>` URL), re-verifies the SHA-256 on disk, and
+    /// prepares a `data:image/png;base64,...` or `data:image/jpeg;base64,...` URL for Basecamp
+    /// 0.4.1's `SandboxImages` API. Corrupted files are deleted and refused (`Corrupt`).
+    pub fn get_verified_image_data_url(&mut self, cache_key: &str) -> SandboxImageOutcome {
+        let Some(sha) = extract_cache_sha256_key(cache_key) else {
+            return SandboxImageOutcome::NotFound;
+        };
+        match self.get_verified(&sha, None, AssetKind::Image) {
+            CacheReadOutcome::Hit { bytes, .. } => convert_image_bytes_for_sandbox(&bytes),
+            CacheReadOutcome::Corrupt => SandboxImageOutcome::Corrupt,
+            CacheReadOutcome::Miss => match self.get_verified(&sha, None, AssetKind::Blob) {
+                CacheReadOutcome::Hit { bytes, .. } => convert_image_bytes_for_sandbox(&bytes),
+                CacheReadOutcome::Corrupt => SandboxImageOutcome::Corrupt,
+                CacheReadOutcome::Miss => SandboxImageOutcome::NotFound,
+            },
+        }
+    }
+
     /// Serves a verified hit from cache, or discards a corrupted entry and refetches via `fetch_fn`.
     /// Returns `(bytes, asset, was_cache_hit)`.
     pub fn get_or_fetch_verified<F>(
@@ -3095,6 +3272,270 @@ mod tests {
         let reaped = cache.reap_stale_partials(later, STALE_PART_MAX_AGE);
         assert_eq!(reaped, 1);
         assert!(!stage.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_image_png_and_jpeg_pass_through_unchanged() {
+        let base = make_temp_dir("lns-sandbox-img-passthrough");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // Real 4x3 PNG
+        let rgba = image::RgbaImage::from_pixel(4, 3, image::Rgba([12, 34, 56, 255]));
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png_cur.into_inner();
+        let png_sha = sha256_hex(&png_bytes);
+        let cached_png = cache
+            .put_verified(&png_bytes, &png_sha, AssetKind::Image, None)
+            .unwrap();
+
+        // Lookup by bare SHA-256
+        match cache.get_verified_image_data_url(&png_sha) {
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime,
+                width,
+                height,
+                bytes,
+                converted,
+            } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!((width, height), (4, 3));
+                assert_eq!(bytes, png_bytes.len());
+                assert!(!converted);
+                let b64 = data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("PNG data URL prefix");
+                assert_eq!(
+                    crate::static_render::base64_decode(b64).unwrap(),
+                    png_bytes
+                );
+            }
+            other => panic!("expected PNG pass-through Ok, got {other:?}"),
+        }
+
+        // Lookup by cached file:// URL extracts SHA-256 and returns identical data URL
+        assert_eq!(
+            cache.get_verified_image_data_url(&cached_png.file_url),
+            cache.get_verified_image_data_url(&png_sha)
+        );
+
+        // Minimal valid JPEG header + EOI
+        let jpg_bytes: Vec<u8> = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x20, // height = 32
+            0x00, 0x30, // width = 48
+            0x03, 0x01, 0x11, 0x00, 0xff, 0xd9,
+        ];
+        let jpg_sha = sha256_hex(&jpg_bytes);
+        let _ = cache
+            .put_verified(&jpg_bytes, &jpg_sha, AssetKind::Image, None)
+            .unwrap();
+        match cache.get_verified_image_data_url(&jpg_sha) {
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime,
+                width,
+                height,
+                bytes,
+                converted,
+            } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!((width, height), (48, 32));
+                assert_eq!(bytes, jpg_bytes.len());
+                assert!(!converted);
+                let b64 = data_url
+                    .strip_prefix("data:image/jpeg;base64,")
+                    .expect("JPEG data URL prefix");
+                assert_eq!(
+                    crate::static_render::base64_decode(b64).unwrap(),
+                    jpg_bytes
+                );
+            }
+            other => panic!("expected JPEG pass-through Ok, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_image_webp_and_gif_first_frame_convert_to_png() {
+        let base = make_temp_dir("lns-sandbox-img-convert");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        // 1. Real lossless WebP (3x2 solid RGBA) -> PNG
+        let webp_src = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 50, 25, 255]));
+        let mut webp_cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(webp_src)
+            .write_to(&mut webp_cur, image::ImageFormat::WebP)
+            .unwrap();
+        let webp_bytes = webp_cur.into_inner();
+        assert_eq!(sniff_image_extension(&webp_bytes), Some("webp"));
+        let webp_sha = sha256_hex(&webp_bytes);
+        cache
+            .put_verified(&webp_bytes, &webp_sha, AssetKind::Image, None)
+            .unwrap();
+
+        match cache.get_verified_image_data_url(&webp_sha) {
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime,
+                width,
+                height,
+                converted,
+                ..
+            } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!((width, height), (3, 2));
+                assert!(converted);
+                let b64 = data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("WebP should convert to PNG data URL");
+                let decoded_png = crate::static_render::base64_decode(b64).unwrap();
+                assert_eq!(sniff_image_extension(&decoded_png), Some("png"));
+                let img = image::load_from_memory_with_format(&decoded_png, image::ImageFormat::Png)
+                    .unwrap()
+                    .to_rgba8();
+                assert_eq!(img.dimensions(), (3, 2));
+                assert_eq!(img.get_pixel(0, 0).0, [200, 50, 25, 255]);
+            }
+            other => panic!("expected WebP -> PNG Ok, got {other:?}"),
+        }
+
+        // 2. Animated 2-frame GIF89a (frame 1 = red, frame 2 = blue) -> first-frame PNG (red)
+        const TWO_FRAME_GIF: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+            0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, // 1x1, 2-color GCT
+            0xff, 0x00, 0x00, // color 0: red
+            0x00, 0x00, 0xff, // color 1: blue
+            // Frame 1 (pixel = color 0 = red)
+            0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x02, 0x02, 0x44, 0x01, 0x00,
+            // Frame 2 (pixel = color 1 = blue)
+            0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x02, 0x02, 0x4c, 0x01, 0x00,
+            0x3b, // trailer
+        ];
+        assert_eq!(sniff_image_extension(TWO_FRAME_GIF), Some("gif"));
+        let gif_sha = sha256_hex(TWO_FRAME_GIF);
+        cache
+            .put_verified(TWO_FRAME_GIF, &gif_sha, AssetKind::Image, None)
+            .unwrap();
+
+        match cache.get_verified_image_data_url(&gif_sha) {
+            SandboxImageOutcome::Ok {
+                data_url,
+                mime,
+                width,
+                height,
+                converted,
+                ..
+            } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!((width, height), (1, 1));
+                assert!(converted);
+                let b64 = data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("GIF should convert to PNG data URL");
+                let decoded_png = crate::static_render::base64_decode(b64).unwrap();
+                assert_eq!(sniff_image_extension(&decoded_png), Some("png"));
+                let img = image::load_from_memory_with_format(&decoded_png, image::ImageFormat::Png)
+                    .unwrap()
+                    .to_rgba8();
+                assert_eq!(img.dimensions(), (1, 1));
+                assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            }
+            other => panic!("expected GIF -> PNG Ok, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_image_refuses_limits_and_unsupported_formats() {
+        // 1. Compressed size > 6 MiB is refused as TooLarge
+        let mut huge_png = SAMPLE_PNG.to_vec();
+        huge_png.resize(MAX_SANDBOX_IMAGE_BYTES + 1, 0);
+        assert_eq!(
+            convert_image_bytes_for_sandbox(&huge_png),
+            SandboxImageOutcome::TooLarge("too large")
+        );
+
+        // 2. Dimensions > 4096 px are refused as TooLarge
+        for &(w, h) in &[(4097u32, 10u32), (10, 4097), (8192, 8192)] {
+            let mut wide_png = vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I',
+                b'H', b'D', b'R',
+            ];
+            wide_png.extend_from_slice(&w.to_be_bytes());
+            wide_png.extend_from_slice(&h.to_be_bytes());
+            assert_eq!(
+                convert_image_bytes_for_sandbox(&wide_png),
+                SandboxImageOutcome::TooLarge("too large"),
+                "expected TooLarge for {w}x{h}"
+            );
+        }
+
+        // 3. Post-conversion PNG exceeding the compressed byte limit is refused as TooLarge
+        assert_eq!(
+            convert_image_bytes_for_sandbox_with_limit(SAMPLE_GIF, 16),
+            SandboxImageOutcome::TooLarge("too large")
+        );
+
+        // 4. Unsupported formats (BMP, SVG, HTML, random bytes) return Unsupported
+        for bad in [
+            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".as_slice(),
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice(),
+            b"<html><body>not an image</body></html>".as_slice(),
+            b"just plain text".as_slice(),
+        ] {
+            assert_eq!(
+                convert_image_bytes_for_sandbox(bad),
+                SandboxImageOutcome::Unsupported("unsupported")
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_image_refuses_hash_mismatch_and_deletes_corrupt_file() {
+        let base = make_temp_dir("lns-sandbox-img-hash-mismatch");
+        let cache_dir = base.join("cache");
+        let mut cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        let png_sha = sha256_hex(SAMPLE_PNG);
+        let cached = cache
+            .put_verified(SAMPLE_PNG, &png_sha, AssetKind::Image, None)
+            .unwrap();
+        assert!(cached.path.exists());
+
+        // Tamper with the cached file on disk so its SHA-256 no longer matches
+        let mut tampered = SAMPLE_PNG.to_vec();
+        tampered[23] ^= 0x02;
+        fs::write(&cached.path, &tampered).unwrap();
+
+        assert_eq!(
+            cache.get_verified_image_data_url(&png_sha),
+            SandboxImageOutcome::Corrupt
+        );
+        assert!(
+            !cached.path.exists(),
+            "corrupted image file must be deleted on hash mismatch"
+        );
+
+        // Arbitrary non-SHA paths and traversal keys are refused
+        assert_eq!(
+            cache.get_verified_image_data_url("file:///etc/passwd"),
+            SandboxImageOutcome::NotFound
+        );
+        assert_eq!(
+            cache.get_verified_image_data_url(&format!("file:///tmp/../{png_sha}.png")),
+            SandboxImageOutcome::NotFound
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

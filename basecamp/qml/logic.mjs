@@ -9074,3 +9074,173 @@ export function onChainPageIntentProblem(html) {
   return "This page is " + n + " characters long; Basecamp hands at most " + INTENT_MAX_STRING_CHARS +
     " characters to Names in one request. Make it shorter, or publish it to Logos Storage instead.";
 }
+
+// ── Basecamp 0.4.1 SandboxImages Raster Image Helpers ──────────────────────
+
+export const SANDBOX_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+export const SANDBOX_IMAGE_MAX_DIM = 4096;
+export const SANDBOX_IMAGE_MAX_PIXELS = 16 * 1024 * 1024;
+
+/**
+ * Extracts a strict 64-hex SHA-256 cache key from either a bare 64-hex hash or a cached
+ * `file://.../<64-hex>.<ext>` URL. Returns "" for anything else.
+ */
+export function extractCachedImageSha256(fileUrlOrKey) {
+  const s = String(fileUrlOrKey || "").trim();
+  if (!s) return "";
+  if (isValidSha256(s)) return s.toLowerCase();
+  if (s.indexOf("file://") !== 0 || s.indexOf("..") !== -1) return "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return "";
+  }
+  const slashIdx = s.lastIndexOf("/");
+  if (slashIdx < 0 || slashIdx === s.length - 1) return "";
+  const base = s.slice(slashIdx + 1);
+  const dotIdx = base.indexOf(".");
+  if (dotIdx <= 0 || dotIdx !== base.lastIndexOf(".")) return "";
+  const stem = base.slice(0, dotIdx);
+  const ext = base.slice(dotIdx + 1);
+  if (!/^[A-Za-z0-9]{1,8}$/.test(ext)) return "";
+  return isValidSha256(stem) ? stem.toLowerCase() : "";
+}
+
+/**
+ * Decides how a QML Image should load a verified cached raster `file://` URL:
+ * - On older Basecamp (`sandboxImagesAvailable === false`): keep `file://` unchanged (`mode: "direct"`).
+ * - On Basecamp 0.4.1+ (`sandboxImagesAvailable === true`): ask `lns_browser_core` asynchronously
+ *   for a PNG/JPEG data URL by its SHA-256 cache key (`mode: "sandbox_async"`).
+ */
+export function decideRasterImagePlan(rawFileUrl, sandboxImagesAvailable) {
+  const s = String(rawFileUrl || "").trim();
+  if (!s || s.indexOf("file://") !== 0) {
+    return { mode: "empty", source: "", cacheKey: "", reason: "" };
+  }
+  if (!sandboxImagesAvailable) {
+    return { mode: "direct", source: s, cacheKey: "", reason: "" };
+  }
+  const cacheKey = extractCachedImageSha256(s);
+  if (!cacheKey) {
+    return { mode: "unavailable", source: "", cacheKey: "", reason: "unsupported image source" };
+  }
+  return { mode: "sandbox_async", source: "", cacheKey: cacheKey, reason: "" };
+}
+
+/**
+ * Interprets the JSON value returned by `lns_browser_core.cache_get_image_data_url` and registers
+ * an accepted PNG/JPEG data URL with `SandboxImages.sourceFor`. Never returns a broken URL.
+ */
+export function resolveSandboxImageReply(moduleReply, sourceForFn) {
+  if (!moduleReply || typeof moduleReply !== "object") {
+    return { ok: false, source: "", code: "error", reason: "image unavailable" };
+  }
+  const status = String(moduleReply.status || "").trim().toLowerCase();
+  if (status === "unsupported") {
+    return { ok: false, source: "", code: "unsupported", reason: "unsupported format" };
+  }
+  if (status === "too_large" || status === "too large") {
+    return { ok: false, source: "", code: "too_large", reason: "image too large" };
+  }
+  if (status === "corrupt") {
+    return { ok: false, source: "", code: "corrupt", reason: "image failed verification" };
+  }
+  if (status === "not_found") {
+    return { ok: false, source: "", code: "not_found", reason: "image not in cache" };
+  }
+  if (status !== "ok") {
+    return { ok: false, source: "", code: "error", reason: "image unavailable" };
+  }
+
+  const dataUrl = typeof moduleReply.data_url === "string" ? moduleReply.data_url : "";
+  const isPng = dataUrl.indexOf("data:image/png;base64,") === 0;
+  const isJpeg = dataUrl.indexOf("data:image/jpeg;base64,") === 0;
+  if (!isPng && !isJpeg) {
+    return { ok: false, source: "", code: "unsupported", reason: "unsupported format" };
+  }
+
+  const byteLen = Number(moduleReply.bytes || 0);
+  if (byteLen > SANDBOX_IMAGE_MAX_BYTES) {
+    return { ok: false, source: "", code: "too_large", reason: "image too large" };
+  }
+  const w = Number(moduleReply.width || 0);
+  const h = Number(moduleReply.height || 0);
+  if (w > SANDBOX_IMAGE_MAX_DIM || h > SANDBOX_IMAGE_MAX_DIM || (w > 0 && h > 0 && w * h > SANDBOX_IMAGE_MAX_PIXELS)) {
+    return { ok: false, source: "", code: "too_large", reason: "image too large" };
+  }
+
+  let sandboxUrl = "";
+  if (typeof sourceForFn === "function") {
+    try {
+      sandboxUrl = String(sourceForFn(dataUrl) || "").trim();
+    } catch (_) {
+      sandboxUrl = "";
+    }
+  }
+  if (!sandboxUrl || sandboxUrl.indexOf("image://sandbox-media/") !== 0) {
+    return { ok: false, source: "", code: "limit_or_budget", reason: "image exceeds display limit" };
+  }
+  return { ok: true, source: sandboxUrl, code: "ok", reason: "" };
+}
+
+/**
+ * Formats placeholder text for an image frame. While waiting (`unavailableReason === ""`), keeps
+ * existing alt-text-only output; on refusal/failure, appends a short plain reason.
+ */
+export function formatImagePlaceholderText(altText, unavailableReason) {
+  const cleanAlt = sanitizeDisplayText(String(altText || ""), 300);
+  const cleanReason = sanitizeDisplayText(String(unavailableReason || ""), 120);
+  if (!cleanReason) return cleanAlt;
+  if (cleanAlt) return cleanAlt + " (" + cleanReason + ")";
+  return "Image not shown (" + cleanReason + ")";
+}
+
+/**
+ * Refcounted tracker for `image://sandbox-media/...` URLs acquired via `SandboxImages.sourceFor()`.
+ * Calls `SandboxImages.release(url)` only when the last item showing that URL goes away or changes.
+ */
+export function createSandboxImageRegistry() {
+  return { refs: createSafeMap() };
+}
+
+export function retainSandboxImage(registry, sandboxUrl) {
+  if (!registry || !registry.refs) return 0;
+  const u = String(sandboxUrl || "").trim();
+  if (!u || u.indexOf("image://") !== 0) return 0;
+  const next = Number(safeMapGet(registry.refs, u) || 0) + 1;
+  safeMapSet(registry.refs, u, next);
+  return next;
+}
+
+export function releaseSandboxImage(registry, sandboxUrl, releaseFn) {
+  if (!registry || !registry.refs) return false;
+  const u = String(sandboxUrl || "").trim();
+  if (!u || u.indexOf("image://") !== 0) return false;
+  const cur = Number(safeMapGet(registry.refs, u) || 0);
+  if (cur <= 0) return false;
+  if (cur > 1) {
+    safeMapSet(registry.refs, u, cur - 1);
+    return false;
+  }
+  delete registry.refs[u];
+  if (typeof releaseFn === "function") {
+    try { releaseFn(u); } catch (_) {}
+  }
+  return true;
+}
+
+export function releaseAllSandboxImages(registry, releaseFn) {
+  if (!registry || !registry.refs) return 0;
+  const urls = Object.keys(registry.refs);
+  registry.refs = createSafeMap();
+  let freed = 0;
+  for (let i = 0; i < urls.length; i++) {
+    const u = urls[i];
+    if (u && u.indexOf("image://") === 0) {
+      freed += 1;
+      if (typeof releaseFn === "function") {
+        try { releaseFn(u); } catch (_) {}
+      }
+    }
+  }
+  return freed;
+}

@@ -1378,7 +1378,11 @@ Item {
         }
         Accessible.role: nodeItem.qtAccessibleRole(nodeItem.a11yInfo.roleKey)
         Accessible.name: nodeItem.a11yInfo.name
-        Accessible.description: nodeItem.a11yInfo.description
+        Accessible.description: {
+            var baseDesc = String(nodeItem.a11yInfo.description || "")
+            if (imageFrame.unavailableReason === "") return baseDesc
+            return baseDesc ? (baseDesc + " (" + imageFrame.unavailableReason + ")") : imageFrame.unavailableReason
+        }
         Accessible.ignored: nodeItem.a11yInfo.ignored
         Accessible.focusable: nodeItem.handlesOwnLink
         Accessible.focused: imageFrame.activeFocus
@@ -1392,6 +1396,65 @@ Item {
             && String(nodeItem.node.file_url).indexOf("file://") === 0)
             ? String(nodeItem.node.file_url)
             : ""
+
+        property string resolvedImgSource: ""
+        property string unavailableReason: ""
+        property int imgReqGen: 0
+        property bool imgAlive: true
+        property bool imgReadyInit: false
+
+        function releaseAcquiredImgSource() {
+            var prev = resolvedImgSource
+            resolvedImgSource = ""
+            if (prev !== "" && nodeItem.pageController && nodeItem.pageController.releaseRasterImage) {
+                nodeItem.pageController.releaseRasterImage(prev)
+            }
+        }
+
+        function handleImageDecodeError() {
+            releaseAcquiredImgSource()
+            unavailableReason = "image could not be displayed"
+        }
+
+        function refreshImgSource() {
+            imgReqGen += 1
+            var gen = imgReqGen
+            releaseAcquiredImgSource()
+            unavailableReason = ""
+            if (nodeItem.kind !== "image" || imgFileUrl === "") return
+            var ctrl = nodeItem.pageController
+            if (!ctrl || !ctrl.resolveRasterImage) {
+                var plan = Logic.decideRasterImagePlan(imgFileUrl, false)
+                if (plan.mode === "direct") resolvedImgSource = plan.source
+                return
+            }
+            ctrl.resolveRasterImage(imgFileUrl, function(res) {
+                if (!imgAlive || gen !== imgReqGen) {
+                    if (res && res.ok && res.source && ctrl && ctrl.releaseRasterImage) {
+                        ctrl.releaseRasterImage(res.source)
+                    }
+                    return
+                }
+                if (res && res.ok && res.source) {
+                    resolvedImgSource = res.source
+                    unavailableReason = ""
+                } else {
+                    resolvedImgSource = ""
+                    unavailableReason = (res && res.reason) ? String(res.reason) : "image unavailable"
+                }
+            })
+        }
+
+        onImgFileUrlChanged: if (imgReadyInit) refreshImgSource()
+        Component.onCompleted: {
+            imgReadyInit = true
+            refreshImgSource()
+        }
+        Component.onDestruction: {
+            imgAlive = false
+            imgReqGen += 1
+            releaseAcquiredImgSource()
+        }
 
         readonly property bool imgReady: imgLoader.item !== null && imgLoader.item.status === Image.Ready
         readonly property var decodeSizeCap: Logic.computeImageSourceSizeCap(nodeItem.resolvedBoxW, nodeItem.st, nodeItem.zoom)
@@ -1433,15 +1496,15 @@ Item {
             ? Logic.qtColor(nodeItem.st.border_color, "#94a3b8")
             : "transparent"
 
-        // Only instantiate QQuickImage once a verified local `file://` URL is available
-        // (avoids empty-URL network probes in Basecamp's sandboxed QML engine).
+        // Only instantiate QQuickImage once a resolved URL (`image://sandbox-media/...` on
+        // Basecamp 0.4.1+, or verified local `file://` on older Basecamp) is available.
         Loader {
             id: imgLoader
             anchors.fill: parent
             anchors.margins: nodeItem.borderW
-            active: nodeItem.kind === "image" && imageFrame.imgFileUrl !== ""
+            active: nodeItem.kind === "image" && imageFrame.resolvedImgSource !== ""
             sourceComponent: Image {
-                source: imageFrame.imgFileUrl
+                source: imageFrame.resolvedImgSource
                 // Security (Round 2 New 4): Cap Qt's decoded RGBA buffer size acyclically
                 // to <= 2048px (2x layout width) so decoded image RAM stays tightly bounded.
                 sourceSize.width: imageFrame.decodeSizeCap.width
@@ -1455,14 +1518,18 @@ Item {
                 }
                 smooth: true
                 asynchronous: true
+                onStatusChanged: {
+                    if (status === Image.Error) imageFrame.handleImageDecodeError()
+                }
             }
         }
 
-        // Only show non-empty alt text when the frame is large enough to prevent overlapping fragments
+        // Only show non-empty alt text (or alt + plain refusal reason) when the frame is large enough
         Text {
             readonly property string altStr: (nodeItem.node && nodeItem.node.alt) ? String(nodeItem.node.alt).trim() : ""
+            readonly property string displayStr: Logic.formatImagePlaceholderText(altStr, imageFrame.unavailableReason)
             visible: !imageFrame.imgReady
-                && altStr.length > 0
+                && displayStr.length > 0
                 && imageFrame.width >= 48
                 && imageFrame.height >= 24
             anchors.centerIn: parent
@@ -1473,7 +1540,7 @@ Item {
             maximumLineCount: Math.max(1, Math.floor((parent.height - 8) / Math.max(12, Math.round(14 * nodeItem.textZoom))))
             elide: Text.ElideRight
             clip: true
-            text: altStr
+            text: displayStr
             color: "#94a3b8"
             font.pixelSize: Math.max(10, Math.round(12 * nodeItem.textZoom))
             Accessible.ignored: true

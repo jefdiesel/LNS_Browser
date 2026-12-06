@@ -30,12 +30,29 @@ Rectangle {
     property var mediaStateMap: ({})
     // Once-a-second clock while something loads (elapsed time in the media card's status line).
     property double fetchClock: 0
+    // Host controller (Main.qml) that resolves cached raster images through Basecamp 0.4.1 SandboxImages.
+    property var imageHost: null
 
     signal linkRequested(string href)
     signal viewportResized(int newWidth)
     signal mediaPlayRequested(string srcPath, string mediaKind, string trackPath, real declaredSize)
     signal mediaCancelRequested(string srcPath)
     signal mediaCaptionsRequested(string trackPath, string trackLabel, string mediaLabel)
+
+    function resolveRasterImage(fileUrl, onDone) {
+        if (imageHost && imageHost.resolveRasterImage) {
+            imageHost.resolveRasterImage(fileUrl, onDone)
+        } else if (onDone) {
+            var plan = Logic.decideRasterImagePlan(fileUrl, false)
+            onDone({ ok: plan.mode === "direct", source: plan.source, code: plan.mode === "direct" ? "ok" : plan.mode, reason: plan.reason })
+        }
+    }
+
+    function releaseRasterImage(sandboxUrl) {
+        if (imageHost && imageHost.releaseRasterImage) {
+            imageHost.releaseRasterImage(sandboxUrl)
+        }
+    }
 
     function requestMediaCaptions(trackPath, trackLabel, mediaLabel) {
         mediaCaptionsRequested(String(trackPath || ""), String(trackLabel || ""), String(mediaLabel || ""))

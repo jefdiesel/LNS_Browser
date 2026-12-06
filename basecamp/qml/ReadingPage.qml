@@ -17,11 +17,27 @@ Rectangle {
     property string defaultMono: "Menlo"
     property string pageLang: ""
     property real uiScale: 1.0
+    property var imageHost: null
 
     signal linkRequested(string href)
     signal settingsChanged(var nextSettings)
     signal closeRequested()
     signal copyAllRequested(string plainText)
+
+    function resolveRasterImage(fileUrl, onDone) {
+        if (imageHost && imageHost.resolveRasterImage) {
+            imageHost.resolveRasterImage(fileUrl, onDone)
+        } else if (onDone) {
+            var plan = Logic.decideRasterImagePlan(fileUrl, false)
+            onDone({ ok: plan.mode === "direct", source: plan.source, code: plan.mode === "direct" ? "ok" : plan.mode, reason: plan.reason })
+        }
+    }
+
+    function releaseRasterImage(sandboxUrl) {
+        if (imageHost && imageHost.releaseRasterImage) {
+            imageHost.releaseRasterImage(sandboxUrl)
+        }
+    }
 
     readonly property var normSettings: Logic.normalizeReadingSettings(readingSettings)
     readonly property var theme: Logic.getReadingTheme(normSettings.theme)
@@ -665,14 +681,68 @@ Rectangle {
                 readonly property bool isSvgMedia: !!(blockRoot.block && blockRoot.block.mediaKind === "svg")
                 readonly property string imgUrl: (blockRoot.block && blockRoot.block.fileUrl) ? String(blockRoot.block.fileUrl) : ""
                 readonly property bool canDrawRaster: readingPage.showImages && !isSvgMedia && imgUrl !== ""
+                readonly property string activeRasterFileUrl: canDrawRaster ? imgUrl : ""
+                property string resolvedImgSource: ""
+                property string unavailableReason: ""
+                property int imgReqGen: 0
+                property bool imgAlive: true
+                property bool imgReadyInit: false
+
+                function releaseAcquiredImgSource() {
+                    var prev = resolvedImgSource
+                    resolvedImgSource = ""
+                    if (prev !== "") readingPage.releaseRasterImage(prev)
+                }
+
+                function handleImageDecodeError() {
+                    releaseAcquiredImgSource()
+                    unavailableReason = "image could not be displayed"
+                }
+
+                function refreshImgSource() {
+                    imgReqGen += 1
+                    var gen = imgReqGen
+                    releaseAcquiredImgSource()
+                    unavailableReason = ""
+                    if (activeRasterFileUrl === "") return
+                    readingPage.resolveRasterImage(activeRasterFileUrl, function(res) {
+                        if (!imgAlive || gen !== imgReqGen) {
+                            if (res && res.ok && res.source) readingPage.releaseRasterImage(res.source)
+                            return
+                        }
+                        if (res && res.ok && res.source) {
+                            resolvedImgSource = res.source
+                            unavailableReason = ""
+                        } else {
+                            resolvedImgSource = ""
+                            unavailableReason = (res && res.reason) ? String(res.reason) : "image unavailable"
+                        }
+                    })
+                }
+
+                onActiveRasterFileUrlChanged: if (imgReadyInit) refreshImgSource()
+                Component.onCompleted: {
+                    imgReadyInit = true
+                    refreshImgSource()
+                }
+                Component.onDestruction: {
+                    imgAlive = false
+                    imgReqGen += 1
+                    releaseAcquiredImgSource()
+                }
+
                 readonly property bool canDrawSvg: readingPage.showImages && isSvgMedia && blockRoot.block && Logic.toArray(blockRoot.block.ops).length > 0
                 readonly property bool rasterReady: readerImgLoader.item !== null && readerImgLoader.item.status === Image.Ready
                 readonly property bool visualShown: (canDrawRaster && rasterReady) || canDrawSvg
                 readonly property string altLabel: {
-                    if (!blockRoot.block) return ""
-                    if (blockRoot.block.displayAlt) return String(blockRoot.block.displayAlt)
-                    if (blockRoot.hasSingleLink) return "Image link (" + String(blockRoot.block.href) + ")"
-                    return "Image (no description provided)"
+                    var baseLabel = "Image (no description provided)"
+                    if (!blockRoot.block) baseLabel = ""
+                    else if (blockRoot.block.displayAlt) baseLabel = String(blockRoot.block.displayAlt)
+                    else if (blockRoot.hasSingleLink) baseLabel = "Image link (" + String(blockRoot.block.href) + ")"
+                    if (!visualShown && unavailableReason !== "") {
+                        return Logic.formatImagePlaceholderText(baseLabel, unavailableReason)
+                    }
+                    return baseLabel
                 }
 
                 // Visual raster image frame (only active when user selected Show Images and file:// URL is ready)
@@ -711,14 +781,17 @@ Rectangle {
                     Loader {
                         id: readerImgLoader
                         anchors.fill: parent
-                        active: imageBlockCol.canDrawRaster
+                        active: imageBlockCol.canDrawRaster && imageBlockCol.resolvedImgSource !== ""
                         sourceComponent: Image {
-                            source: imageBlockCol.imgUrl
+                            source: imageBlockCol.resolvedImgSource
                             sourceSize.width: visualImgBox.decodeCap.width
                             sourceSize.height: visualImgBox.decodeCap.height
                             fillMode: Image.PreserveAspectFit
                             smooth: true
                             asynchronous: true
+                            onStatusChanged: {
+                                if (status === Image.Error) imageBlockCol.handleImageDecodeError()
+                            }
                         }
                     }
                     MouseArea {

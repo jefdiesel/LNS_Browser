@@ -252,12 +252,103 @@ Item {
         )
     }
 
+    property var sandboxImageRegistry: null
+    property var sandboxImageInFlight: null
+
+    // Basecamp 0.4.1+ exposes `SandboxImages` as a QML context property (image://sandbox-media/...).
+    // Older Basecamp versions leave `SandboxImages` undefined and load cached `file://` URLs directly.
+    function hasSandboxImagesApi() {
+        return typeof SandboxImages !== "undefined"
+            && SandboxImages !== null
+            && typeof SandboxImages.sourceFor === "function"
+            && typeof SandboxImages.release === "function"
+    }
+
+    function retainSandboxImageUrl(sandboxUrl) {
+        if (!sandboxUrl || String(sandboxUrl).indexOf("image://") !== 0) return
+        if (!sandboxImageRegistry) sandboxImageRegistry = Logic.createSandboxImageRegistry()
+        Logic.retainSandboxImage(sandboxImageRegistry, sandboxUrl)
+    }
+
+    function releaseRasterImage(sandboxUrl) {
+        if (!sandboxUrl || String(sandboxUrl).indexOf("image://") !== 0) return
+        if (!sandboxImageRegistry) return
+        Logic.releaseSandboxImage(sandboxImageRegistry, sandboxUrl, function(urlToFree) {
+            if (hasSandboxImagesApi()) {
+                try { SandboxImages.release(urlToFree) } catch (e) {}
+            }
+        })
+    }
+
+    function releaseAllSandboxImages() {
+        sandboxImageInFlight = Logic.createSafeMap()
+        if (!sandboxImageRegistry) return
+        Logic.releaseAllSandboxImages(sandboxImageRegistry, function(urlToFree) {
+            if (hasSandboxImagesApi()) {
+                try { SandboxImages.release(urlToFree) } catch (e) {}
+            }
+        })
+    }
+
+    function resolveRasterImage(rawFileUrl, onDone) {
+        var useSandbox = hasSandboxImagesApi()
+        var plan = Logic.decideRasterImagePlan(rawFileUrl, useSandbox)
+        if (plan.mode === "empty") {
+            if (onDone) onDone({ ok: false, source: "", code: "empty", reason: "" })
+            return
+        }
+        if (plan.mode === "direct") {
+            if (onDone) onDone({ ok: true, source: plan.source, code: "ok", reason: "" })
+            return
+        }
+        if (plan.mode === "unavailable") {
+            if (onDone) onDone({ ok: false, source: "", code: "unsupported", reason: plan.reason })
+            return
+        }
+        if (!bridgeReady) {
+            if (onDone) onDone({ ok: false, source: "", code: "error", reason: "image unavailable" })
+            return
+        }
+        if (!sandboxImageInFlight) sandboxImageInFlight = Logic.createSafeMap()
+        var cacheKey = plan.cacheKey
+        var existingWaiters = Logic.safeMapGet(sandboxImageInFlight, cacheKey)
+        if (existingWaiters) {
+            if (onDone) existingWaiters.push(onDone)
+            return
+        }
+        var waiters = onDone ? [onDone] : []
+        Logic.safeMapSet(sandboxImageInFlight, cacheKey, waiters)
+        var deliver = function(resolved) {
+            var list = Logic.safeMapGet(sandboxImageInFlight, cacheKey) || waiters
+            if (sandboxImageInFlight) delete sandboxImageInFlight[cacheKey]
+            if (resolved && resolved.ok && resolved.source) {
+                for (var r = 0; r < list.length; r++) {
+                    retainSandboxImageUrl(resolved.source)
+                }
+            }
+            for (var i = 0; i < list.length; i++) {
+                try { list[i](resolved) } catch (e) {}
+            }
+        }
+        callCore("lns_browser_core", "cache_get_image_data_url", [cacheKey], function(reply) {
+            var resolved = Logic.resolveSandboxImageReply(reply, function(dataUrl) {
+                if (!hasSandboxImagesApi()) return ""
+                try { return String(SandboxImages.sourceFor(dataUrl) || "") } catch (e) { return "" }
+            })
+            deliver(resolved)
+        }, function() {
+            deliver({ ok: false, source: "", code: "error", reason: "image unavailable" })
+        }, 15000)
+    }
+
     Component.onCompleted: {
         linksCache = Logic.createSafeMap()
         imageCache = Logic.createSafeMap()
         cssCache = Logic.createSafeMap()
         fontCache = Logic.createSafeMap()
         lastVerifiedSites = Logic.createSafeMap()
+        sandboxImageRegistry = Logic.createSandboxImageRegistry()
+        sandboxImageInFlight = Logic.createSafeMap()
         activeDownloads = Logic.createDownloadRegistry()
         activeSaves = Logic.createSaveRegistry()
         activeMediaFetches = Logic.createMediaFetchRegistry()
@@ -332,6 +423,7 @@ Item {
         abortAllPendingSaves()
         abortAllPendingMedia()
         cleanupMediaTempFiles()
+        releaseAllSandboxImages()
     }
 
     onColorSchemeNameChanged: {
@@ -5951,16 +6043,46 @@ Item {
                                             Layout.alignment: Qt.AlignVCenter
                                             Accessible.ignored: true
 
-                                            Image {
+                                            Loader {
                                                 id: tabAvatarImg
                                                 anchors.fill: parent
-                                                source: tabAvatarUrl
-                                                visible: tabAvatarUrl !== "" && status === Image.Ready
-                                                fillMode: Image.PreserveAspectCrop
-                                                asynchronous: true
-                                                sourceSize.width: 64
-                                                sourceSize.height: 64
-                                                Accessible.ignored: true
+                                                property string rawAvatarUrl: tabAvatarUrl
+                                                property string resolvedSource: ""
+                                                property int reqGen: 0
+                                                property bool alive: true
+                                                property bool readyInit: false
+                                                function releaseSource() {
+                                                    var prev = resolvedSource
+                                                    resolvedSource = ""
+                                                    if (prev !== "") root.releaseRasterImage(prev)
+                                                }
+                                                function refreshSource() {
+                                                    reqGen += 1
+                                                    var gen = reqGen
+                                                    releaseSource()
+                                                    if (rawAvatarUrl === "") return
+                                                    root.resolveRasterImage(rawAvatarUrl, function(res) {
+                                                        if (!alive || gen !== reqGen) {
+                                                            if (res && res.ok && res.source) root.releaseRasterImage(res.source)
+                                                            return
+                                                        }
+                                                        if (res && res.ok && res.source) resolvedSource = res.source
+                                                    })
+                                                }
+                                                onRawAvatarUrlChanged: if (readyInit) refreshSource()
+                                                Component.onCompleted: { readyInit = true; refreshSource() }
+                                                Component.onDestruction: { alive = false; reqGen += 1; releaseSource() }
+                                                active: resolvedSource !== ""
+                                                visible: active && item !== null && item.status === Image.Ready
+                                                sourceComponent: Image {
+                                                    source: tabAvatarImg.resolvedSource
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    asynchronous: true
+                                                    sourceSize.width: 64
+                                                    sourceSize.height: 64
+                                                    Accessible.ignored: true
+                                                    onStatusChanged: if (status === Image.Error) tabAvatarImg.releaseSource()
+                                                }
                                             }
 
                                             Text {
@@ -6335,6 +6457,7 @@ Item {
 
                             TextInput {
                                 id: urlEdit
+                                objectName: "lnsb.address"
                                 Layout.fillWidth: true
                                 verticalAlignment: TextInput.AlignVCenter
                                 color: root.ink
@@ -7980,6 +8103,7 @@ Item {
                         maxMediaMb: root.maxMediaMb
                         mediaStateMap: root.mediaStateMap
                         fetchClock: root.fetchClock
+                        imageHost: root
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
                         onMediaPlayRequested: function(srcPath, mediaKind, trackPath, declaredSize) { root.requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) }
@@ -8006,6 +8130,7 @@ Item {
                         defaultMono: root.mono
                         pageLang: (root.activeTab && root.activeTab.rawHtml) ? Logic.extractHtmlLang(root.activeTab.rawHtml) : ""
                         uiScale: Theme.typography.scale || 1
+                        imageHost: root
                         onLinkRequested: function(href) { root.handleStaticLinkActivated(href) }
                         onSettingsChanged: function(nextSettings) { root.updateReadingSettings(nextSettings) }
                         onCloseRequested: root.toggleReadingMode()
@@ -8266,6 +8391,7 @@ Item {
                                     model: root.bookmarks
                                     delegate: Rectangle {
                                         id: favTile
+                                        objectName: "lnsb.favorite." + index
                                         required property var modelData
                                         required property int index
                                         readonly property string favAvatarUrl: root.avatarUrlFor(modelData.name || modelData.url)
@@ -8320,17 +8446,47 @@ Item {
                                                 clip: true
                                                 Accessible.ignored: true
 
-                                                Image {
+                                                Loader {
                                                     id: favAvatarImg
                                                     anchors.fill: parent
                                                     anchors.margins: px(2)
-                                                    source: favTile.favAvatarUrl
-                                                    visible: favTile.favAvatarUrl !== "" && status === Image.Ready
-                                                    fillMode: Image.PreserveAspectCrop
-                                                    asynchronous: true
-                                                    sourceSize.width: 128
-                                                    sourceSize.height: 128
-                                                    Accessible.ignored: true
+                                                    property string rawAvatarUrl: favTile.favAvatarUrl
+                                                    property string resolvedSource: ""
+                                                    property int reqGen: 0
+                                                    property bool alive: true
+                                                    property bool readyInit: false
+                                                    function releaseSource() {
+                                                        var prev = resolvedSource
+                                                        resolvedSource = ""
+                                                        if (prev !== "") root.releaseRasterImage(prev)
+                                                    }
+                                                    function refreshSource() {
+                                                        reqGen += 1
+                                                        var gen = reqGen
+                                                        releaseSource()
+                                                        if (rawAvatarUrl === "") return
+                                                        root.resolveRasterImage(rawAvatarUrl, function(res) {
+                                                            if (!alive || gen !== reqGen) {
+                                                                if (res && res.ok && res.source) root.releaseRasterImage(res.source)
+                                                                return
+                                                            }
+                                                            if (res && res.ok && res.source) resolvedSource = res.source
+                                                        })
+                                                    }
+                                                    onRawAvatarUrlChanged: if (readyInit) refreshSource()
+                                                    Component.onCompleted: { readyInit = true; refreshSource() }
+                                                    Component.onDestruction: { alive = false; reqGen += 1; releaseSource() }
+                                                    active: resolvedSource !== ""
+                                                    visible: active && item !== null && item.status === Image.Ready
+                                                    sourceComponent: Image {
+                                                        source: favAvatarImg.resolvedSource
+                                                        fillMode: Image.PreserveAspectCrop
+                                                        asynchronous: true
+                                                        sourceSize.width: 128
+                                                        sourceSize.height: 128
+                                                        Accessible.ignored: true
+                                                        onStatusChanged: if (status === Image.Error) favAvatarImg.releaseSource()
+                                                    }
                                                 }
 
                                                 Text {
@@ -8825,16 +8981,46 @@ Item {
                                                             clip: true
                                                             Accessible.ignored: true
 
-                                                            Image {
+                                                            Loader {
                                                                 id: histRowAvatarImg
                                                                 anchors.fill: parent
-                                                                source: histRow.rowAvatarUrl
-                                                                visible: histRow.rowAvatarUrl !== "" && status === Image.Ready
-                                                                fillMode: Image.PreserveAspectCrop
-                                                                asynchronous: true
-                                                                sourceSize.width: 64
-                                                                sourceSize.height: 64
-                                                                Accessible.ignored: true
+                                                                property string rawAvatarUrl: histRow.rowAvatarUrl
+                                                                property string resolvedSource: ""
+                                                                property int reqGen: 0
+                                                                property bool alive: true
+                                                                property bool readyInit: false
+                                                                function releaseSource() {
+                                                                    var prev = resolvedSource
+                                                                    resolvedSource = ""
+                                                                    if (prev !== "") root.releaseRasterImage(prev)
+                                                                }
+                                                                function refreshSource() {
+                                                                    reqGen += 1
+                                                                    var gen = reqGen
+                                                                    releaseSource()
+                                                                    if (rawAvatarUrl === "") return
+                                                                    root.resolveRasterImage(rawAvatarUrl, function(res) {
+                                                                        if (!alive || gen !== reqGen) {
+                                                                            if (res && res.ok && res.source) root.releaseRasterImage(res.source)
+                                                                            return
+                                                                        }
+                                                                        if (res && res.ok && res.source) resolvedSource = res.source
+                                                                    })
+                                                                }
+                                                                onRawAvatarUrlChanged: if (readyInit) refreshSource()
+                                                                Component.onCompleted: { readyInit = true; refreshSource() }
+                                                                Component.onDestruction: { alive = false; reqGen += 1; releaseSource() }
+                                                                active: resolvedSource !== ""
+                                                                visible: active && item !== null && item.status === Image.Ready
+                                                                sourceComponent: Image {
+                                                                    source: histRowAvatarImg.resolvedSource
+                                                                    fillMode: Image.PreserveAspectCrop
+                                                                    asynchronous: true
+                                                                    sourceSize.width: 64
+                                                                    sourceSize.height: 64
+                                                                    Accessible.ignored: true
+                                                                    onStatusChanged: if (status === Image.Error) histRowAvatarImg.releaseSource()
+                                                                }
                                                             }
 
                                                             Text {
@@ -9462,16 +9648,46 @@ Item {
                                     clip: true
                                     Accessible.ignored: true
 
-                                    Image {
+                                    Loader {
                                         id: navAvatarImg
                                         anchors.fill: parent
-                                        source: navEntryRow.navAvatarUrl
-                                        visible: navEntryRow.navAvatarUrl !== "" && status === Image.Ready
-                                        fillMode: Image.PreserveAspectCrop
-                                        asynchronous: true
-                                        sourceSize.width: 64
-                                        sourceSize.height: 64
-                                        Accessible.ignored: true
+                                        property string rawAvatarUrl: navEntryRow.navAvatarUrl
+                                        property string resolvedSource: ""
+                                        property int reqGen: 0
+                                        property bool alive: true
+                                        property bool readyInit: false
+                                        function releaseSource() {
+                                            var prev = resolvedSource
+                                            resolvedSource = ""
+                                            if (prev !== "") root.releaseRasterImage(prev)
+                                        }
+                                        function refreshSource() {
+                                            reqGen += 1
+                                            var gen = reqGen
+                                            releaseSource()
+                                            if (rawAvatarUrl === "") return
+                                            root.resolveRasterImage(rawAvatarUrl, function(res) {
+                                                if (!alive || gen !== reqGen) {
+                                                    if (res && res.ok && res.source) root.releaseRasterImage(res.source)
+                                                    return
+                                                }
+                                                if (res && res.ok && res.source) resolvedSource = res.source
+                                            })
+                                        }
+                                        onRawAvatarUrlChanged: if (readyInit) refreshSource()
+                                        Component.onCompleted: { readyInit = true; refreshSource() }
+                                        Component.onDestruction: { alive = false; reqGen += 1; releaseSource() }
+                                        active: resolvedSource !== ""
+                                        visible: active && item !== null && item.status === Image.Ready
+                                        sourceComponent: Image {
+                                            source: navAvatarImg.resolvedSource
+                                            fillMode: Image.PreserveAspectCrop
+                                            asynchronous: true
+                                            sourceSize.width: 64
+                                            sourceSize.height: 64
+                                            Accessible.ignored: true
+                                            onStatusChanged: if (status === Image.Error) navAvatarImg.releaseSource()
+                                        }
                                     }
 
                                     Text {
