@@ -65,8 +65,8 @@ Item {
     property var readingSettings: Logic.DEFAULT_READING_SETTINGS
 
     // Native static renderer caches (strictly keyed by lowercased 64-hex SHA-256) & bounded parallel async asset pipeline
-    property string localCacheDir: ""
-    property bool cacheDirReady: false
+    // On-disk cache lives outside the plugin install folder (managed by lns_browser_core via
+    // Basecamp's per-instance module_data path or the OS cache directory).
     property var linksCache: ({})
     property var imageCache: ({})
     property var cssCache: ({})
@@ -264,24 +264,10 @@ Item {
         mediaStateMap = Logic.createSafeMap()
         pendingDirResolves = Logic.createSafeMap()
         prefetchPool = Logic.createPrefetchPool(Logic.DEFAULT_MAX_CONCURRENT_PREFETCH)
-        initDiskCache()
         openNewTab("", false)
         initStorage()
         loadPersistedBrowserData()
         if (bridgeReady) loadNetwork(function() { refreshNamesCheck(null) })
-    }
-
-    function initDiskCache() {
-        var resolved = String(Qt.resolvedUrl("../cache/") || "")
-        var localPath = Logic.fileUrlToLocalPath(resolved)
-        localCacheDir = localPath
-        if (!localPath) return
-        callCore("lns_browser_core", "cache_set_dir", [localPath], function(res) {
-            cacheDirReady = true
-            if (res && res.cache_dir) localCacheDir = String(res.cache_dir)
-        }, function(err) {
-            console.log("lns_browser: cache_set_dir failed:", err)
-        }, 5000)
     }
 
     function hasActiveDownloads() {

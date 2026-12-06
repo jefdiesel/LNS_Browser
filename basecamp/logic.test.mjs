@@ -4907,3 +4907,9 @@ test("0.5.4: a pasted lez-chunk CID (bare or cid://, with or without subpath) op
   const mainQml = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "qml", "Main.qml"), "utf8");
   assert.ok(mainQml.includes("fetchCidPageNative(tabId, navSeq, parsed.cid"));
 });
+
+test("0.5.7: Main.qml never writes cache files inside the plugin install folder", () => {
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  assert.ok(!mainQml.includes("../cache"), "Main.qml must not resolve ../cache inside the plugin install directory");
+  assert.ok(!mainQml.includes('"cache_set_dir"'), "Main.qml must not override core's cache root with a plugin path");
+});

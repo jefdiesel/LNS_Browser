@@ -13,6 +13,7 @@
 //! - Total cache folder size is capped (default 200 MiB), evicting oldest files first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -847,8 +848,233 @@ pub fn path_to_file_url(path: &Path) -> String {
     }
 }
 
+/// App identifier under `~/Library/Caches/<app id>/lns_browser` on macOS when
+/// `--instance-persistence-path` is unavailable.
+pub const MACOS_CACHE_APP_ID: &str = "LogosBasecamp";
+
+/// Target OS family for OS-level fallback cache directory selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePlatform {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+impl CachePlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// Environment and host-argument inputs used to choose the default verified disk cache directory.
+#[derive(Debug, Clone, Default)]
+pub struct CacheLocationEnv {
+    /// Basecamp per-instance module data folder from `--instance-persistence-path`.
+    pub instance_persistence_path: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    pub xdg_cache_home: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+}
+
+impl CacheLocationEnv {
+    pub fn from_process() -> Self {
+        Self {
+            instance_persistence_path: parse_instance_persistence_path(std::env::args_os()),
+            home: std::env::var_os("HOME").and_then(|v| parse_safe_base_dir(&v)),
+            xdg_cache_home: std::env::var_os("XDG_CACHE_HOME")
+                .and_then(|v| parse_safe_base_dir(&v)),
+            local_app_data: std::env::var_os("LOCALAPPDATA")
+                .and_then(|v| parse_safe_base_dir(&v)),
+        }
+    }
+}
+
+/// Returns true when `path` lies inside a plugin/module install directory
+/// (e.g. `<user dir>/plugins/...`, `<user dir>/modules/...`, or a macOS `*.app/Contents/...` bundle).
+/// Basecamp 0.4.1 verifies installed app file hashes against their manifests on startup, so the
+/// cache must never be placed inside an install tree.
+pub fn is_inside_install_dir(path: &Path) -> bool {
+    let mut prev_is_app_bundle = false;
+    for comp in path.components() {
+        if let Component::Normal(os) = comp {
+            let Some(s) = os.to_str() else {
+                prev_is_app_bundle = false;
+                continue;
+            };
+            let lower = s.to_ascii_lowercase();
+            if matches!(lower.as_str(), "plugins" | "modules") {
+                return true;
+            }
+            if prev_is_app_bundle && lower == "contents" {
+                return true;
+            }
+            prev_is_app_bundle = lower.ends_with(".app");
+        } else {
+            prev_is_app_bundle = false;
+        }
+    }
+    false
+}
+
+fn is_safe_segment_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.chars().any(|c| c.is_control())
+        && !matches!(s, "." | "..")
+}
+
+fn is_safe_base_dir(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    p.is_absolute()
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+        && !is_inside_install_dir(p)
+}
+
+fn parse_safe_base_dir(raw: &OsStr) -> Option<PathBuf> {
+    let s = raw.to_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(s);
+    if is_safe_base_dir(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Parses `--instance-persistence-path <dir>` (or `--instance-persistence-path=<dir>`) from
+/// `logos_host`'s command-line arguments.
+///
+/// Basecamp launches each core module via `logos_host --instance-persistence-path
+/// <user dir>/module_data/<module>/<id>`. Returns `None` if absent or invalid (empty, relative,
+/// contains `..` or control chars, or sits inside a plugin/module install directory).
+pub fn parse_instance_persistence_path<I, S>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = iter.next() {
+        let os = arg.as_ref();
+        if os == OsStr::new("--instance-persistence-path") {
+            if let Some(val) = iter.next() {
+                found = parse_safe_base_dir(val.as_ref());
+            }
+        } else if let Some(s) = os.to_str() {
+            if let Some(rest) = s.strip_prefix("--instance-persistence-path=") {
+                found = parse_safe_base_dir(OsStr::new(rest));
+            }
+        }
+    }
+    found
+}
+
+/// Chooses the default writable cache directory outside any install tree:
+/// 1. Basecamp's per-instance module data folder (`<instance_persistence_path>/cache`).
+/// 2. OS cache fallback:
+///    - macOS: `~/Library/Caches/LogosBasecamp/lns_browser`
+///    - Linux: `$XDG_CACHE_HOME/lns_browser/cache` or `~/.cache/lns_browser/cache`
+///    - Windows: `%LOCALAPPDATA%\lns_browser\cache`
+///
+/// Never falls back to `/tmp` or any install/plugin directory. Returns `None` if no safe
+/// writable location is available (fail closed).
+pub fn resolve_default_cache_dir_for_platform(
+    env: &CacheLocationEnv,
+    platform: CachePlatform,
+) -> Option<PathBuf> {
+    if let Some(inst) = env.instance_persistence_path.as_deref() {
+        if is_safe_base_dir(inst) {
+            let candidate = inst.join("cache");
+            if !is_inside_install_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let candidate = match platform {
+        CachePlatform::MacOs => env
+            .home
+            .as_deref()
+            .filter(|p| is_safe_base_dir(p))
+            .map(|h| {
+                h.join("Library")
+                    .join("Caches")
+                    .join(MACOS_CACHE_APP_ID)
+                    .join("lns_browser")
+            }),
+        CachePlatform::Linux => env
+            .xdg_cache_home
+            .as_deref()
+            .filter(|p| is_safe_base_dir(p))
+            .map(|xdg| xdg.join("lns_browser").join("cache"))
+            .or_else(|| {
+                env.home
+                    .as_deref()
+                    .filter(|p| is_safe_base_dir(p))
+                    .map(|h| h.join(".cache").join("lns_browser").join("cache"))
+            }),
+        CachePlatform::Windows => env
+            .local_app_data
+            .as_deref()
+            .filter(|p| is_safe_base_dir(p))
+            .map(|local| local.join("lns_browser").join("cache")),
+    }?;
+    if is_inside_install_dir(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn resolve_default_cache_dir(env: &CacheLocationEnv) -> Option<PathBuf> {
+    resolve_default_cache_dir_for_platform(env, CachePlatform::current())
+}
+
+/// Returns the allowed base prefixes for `cache_set_dir`.
+/// Includes only this module's per-instance persistence path (if given by `logos_host`) and
+/// OS cache roots — never `plugins/`, `modules/`, `Application Support`, `.local/share`,
+/// `.config`, or the executable's install directory.
+pub fn allowed_cache_roots_for_env(env: &CacheLocationEnv) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(inst) = env.instance_persistence_path.as_deref() {
+        if is_safe_base_dir(inst) {
+            roots.push(inst.to_path_buf());
+        }
+    }
+    if let Some(home) = env.home.as_deref().filter(|p| is_safe_base_dir(p)) {
+        roots.push(home.join("Library").join("Caches"));
+        roots.push(home.join(".cache"));
+    }
+    if let Some(xdg) = env.xdg_cache_home.as_deref().filter(|p| is_safe_base_dir(p)) {
+        roots.push(xdg.to_path_buf());
+    }
+    if let Some(local) = env.local_app_data.as_deref().filter(|p| is_safe_base_dir(p)) {
+        roots.push(local.to_path_buf());
+    }
+    roots
+}
+
 /// Validates and creates (if missing) a cache root directory.
-/// Rejects relative paths, `..`, control characters, and symlinked targets.
+/// Rejects relative paths, `..`, control characters, symlinked targets/ancestors, and any path
+/// inside a plugin/module install directory.
 pub fn validate_and_create_cache_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
@@ -860,6 +1086,18 @@ pub fn validate_and_create_cache_dir(raw: &str) -> Result<PathBuf, String> {
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Cache directory must not contain '..' traversal".to_owned());
+    }
+    if is_inside_install_dir(path) {
+        return Err(
+            "Cache directory must not be inside a plugin or module install directory".to_owned(),
+        );
+    }
+    let projected = normalize_under_existing_ancestor(path)?;
+    if is_inside_install_dir(&projected) {
+        return Err(
+            "Cache directory must not resolve inside a plugin or module install directory"
+                .to_owned(),
+        );
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -875,24 +1113,81 @@ pub fn validate_and_create_cache_dir(raw: &str) -> Result<PathBuf, String> {
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err("Cache directory is a symlink or not a directory".to_owned());
     }
-    fs::canonicalize(path).map_err(|e| format!("Cannot canonicalize cache directory: {e}"))
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("Cannot canonicalize cache directory: {e}"))?;
+    if is_inside_install_dir(&canon) {
+        return Err(
+            "Resolved cache directory must not be inside a plugin or module install directory"
+                .to_owned(),
+        );
+    }
+    Ok(canon)
 }
 
-/// Returns true only when `path` ends with the plugin's own cache directory shape
-/// (`.../lns_browser/cache`, `.../lns-browser/asset-cache`, etc.).
-pub fn is_plugin_cache_dir_shape(path: &Path) -> bool {
+/// Returns true only when `path` is outside any plugin/module install directory and matches one
+/// of the browser's dedicated cache directory shapes:
+/// - Basecamp per-instance module data: `.../module_data/<lns_browser_core|lns_browser|lns-browser>/<id>/<cache|asset-cache>`
+/// - Dedicated cache subfolder: `.../<lns_browser|lns-browser|lns_browser_core>/<cache|asset-cache>`
+/// - OS cache leaf: `.../Caches/<app id>/lns_browser`, `.../Caches/lns_browser`, or `.../.cache/lns_browser`
+pub fn is_valid_cache_dir_shape(path: &Path) -> bool {
+    if is_inside_install_dir(path) {
+        return false;
+    }
     let leaf = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let parent = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    matches!(leaf, "cache" | "asset-cache")
+    let grandparent = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let great_grandparent = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    // 1. Basecamp per-instance module data folder: .../module_data/<module>/<instance>/cache
+    if matches!(leaf, "cache" | "asset-cache")
+        && is_safe_segment_name(parent)
+        && matches!(grandparent, "lns_browser_core" | "lns_browser" | "lns-browser")
+        && great_grandparent == "module_data"
+    {
+        return true;
+    }
+
+    // 2. Dedicated cache subfolder under an LNS Browser directory (outside install dirs):
+    //    e.g. $XDG_CACHE_HOME/lns_browser/cache, ~/.cache/lns_browser/cache, %LOCALAPPDATA%\lns_browser\cache
+    if matches!(leaf, "cache" | "asset-cache")
         && matches!(parent, "lns_browser" | "lns-browser" | "lns_browser_core")
+    {
+        return true;
+    }
+
+    // 3. OS cache folder leaf directly under Caches / .cache:
+    //    e.g. ~/Library/Caches/<app id>/lns_browser, ~/Library/Caches/lns_browser, ~/.cache/lns_browser
+    if leaf == "lns_browser" {
+        let parent_lower = parent.to_ascii_lowercase();
+        let gp_lower = grandparent.to_ascii_lowercase();
+        if matches!(parent_lower.as_str(), ".cache" | "caches") {
+            return true;
+        }
+        if is_safe_segment_name(parent) && matches!(gp_lower.as_str(), ".cache" | "caches") {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn normalize_under_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut tail: Vec<OsString> = Vec::new();
     let mut cur = path;
     loop {
         match fs::symlink_metadata(cur) {
@@ -922,7 +1217,8 @@ fn normalize_under_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Confines `cache_set_dir` strictly to the plugin's own cache directory under one of `allowed_roots`.
+/// Confines `cache_set_dir` strictly to an allowed LNS Browser cache directory outside any
+/// plugin/module install tree, under one of `allowed_roots`.
 pub fn validate_and_create_confined_cache_dir(
     raw: &str,
     allowed_roots: &[PathBuf],
@@ -938,9 +1234,14 @@ pub fn validate_and_create_confined_cache_dir(
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Cache directory must not contain '..' traversal".to_owned());
     }
-    if !is_plugin_cache_dir_shape(path) {
+    if is_inside_install_dir(path) {
         return Err(
-            "Cache directory must be the plugin's own cache folder (e.g. .../lns_browser/cache)"
+            "Cache directory must not be inside a plugin or module install directory".to_owned(),
+        );
+    }
+    if !is_valid_cache_dir_shape(path) {
+        return Err(
+            "Cache directory must match an allowed LNS Browser cache location (module_data or OS cache folder)"
                 .to_owned(),
         );
     }
@@ -948,6 +1249,12 @@ pub fn validate_and_create_confined_cache_dir(
         return Err("No allowed cache root prefixes are available".to_owned());
     }
     let projected = normalize_under_existing_ancestor(path)?;
+    if is_inside_install_dir(&projected) {
+        return Err(
+            "Cache directory must not resolve inside a plugin or module install directory"
+                .to_owned(),
+        );
+    }
     let mut allowed = false;
     for root in allowed_roots {
         if let Ok(norm_root) = normalize_under_existing_ancestor(root) {
@@ -958,9 +1265,12 @@ pub fn validate_and_create_confined_cache_dir(
         }
     }
     if !allowed {
-        return Err("Cache directory is outside the plugin's allowed cache folder".to_owned());
+        return Err("Cache directory is outside the allowed cache folder".to_owned());
     }
     let canon = validate_and_create_cache_dir(trimmed)?;
+    if !is_valid_cache_dir_shape(&canon) {
+        return Err("Resolved cache directory does not match an allowed cache folder".to_owned());
+    }
     let mut still_allowed = false;
     for root in allowed_roots {
         if let Ok(norm_root) = normalize_under_existing_ancestor(root) {
@@ -971,7 +1281,7 @@ pub fn validate_and_create_confined_cache_dir(
         }
     }
     if !still_allowed {
-        return Err("Resolved cache directory escapes allowed plugin folder".to_owned());
+        return Err("Resolved cache directory escapes allowed cache folder".to_owned());
     }
     Ok(canon)
 }
@@ -2231,17 +2541,26 @@ mod tests {
     }
 
     #[test]
-    fn security_finding15_cache_set_dir_confines_to_plugin_cache_folder() {
+    fn security_finding15_cache_set_dir_confines_to_writable_cache_folder_never_install_dir() {
         let base = make_temp_dir("lns-cache-confine");
-        let allowed_root = base.join("plugins");
-        fs::create_dir_all(&allowed_root).unwrap();
+        let module_data_inst = base
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("inst-1");
+        let os_caches = base.join("Library").join("Caches");
+        let plugin_root = base.join("plugins");
+        let modules_root = base.join("modules");
+        fs::create_dir_all(&module_data_inst).unwrap();
+        fs::create_dir_all(&os_caches).unwrap();
+        fs::create_dir_all(&plugin_root).unwrap();
+        fs::create_dir_all(&modules_root).unwrap();
         let outside_dir = base.join("Documents");
         fs::create_dir_all(&outside_dir).unwrap();
 
         let mut cache = VerifiedDiskCache::unconfigured();
-        let allowed = vec![allowed_root.clone()];
+        let allowed = vec![module_data_inst.clone(), os_caches.clone()];
 
-        // Reject arbitrary dirs outside allowed root, Documents, wrong plugin name, traversal
+        // Reject arbitrary dirs, outside allowed roots, wrong module/plugin names, config dirs, traversal
         assert!(cache
             .set_dir_confined(&outside_dir.to_string_lossy(), &allowed)
             .is_err());
@@ -2249,24 +2568,289 @@ mod tests {
             .set_dir_confined(&base.join("lns_browser").join("cache").to_string_lossy(), &allowed)
             .is_err());
         assert!(cache
-            .set_dir_confined(&allowed_root.join("other_plugin").join("cache").to_string_lossy(), &allowed)
+            .set_dir_confined(&os_caches.join("other_plugin").join("cache").to_string_lossy(), &allowed)
             .is_err());
         assert!(cache
-            .set_dir_confined(&allowed_root.join("lns_browser").join("data").to_string_lossy(), &allowed)
+            .set_dir_confined(&os_caches.join("lns_browser").join("data").to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(&module_data_inst.join("secrets").to_string_lossy(), &allowed)
             .is_err());
         assert!(cache
             .set_dir_confined(
-                &format!("{}/lns_browser/../lns_browser/cache", allowed_root.display()),
+                &base
+                    .join("module_data")
+                    .join("other_module")
+                    .join("inst-1")
+                    .join("cache")
+                    .to_string_lossy(),
+                &allowed
+            )
+            .is_err());
+        assert!(cache
+            .set_dir_confined(&base.join(".config").join("lns-browser").to_string_lossy(), &allowed)
+            .is_err());
+        assert!(cache
+            .set_dir_confined(
+                &format!("{}/../inst-1/cache", module_data_inst.display()),
                 &allowed
             )
             .is_err());
 
-        // Accept plugin's own lns_browser/cache inside allowed root
-        let good = allowed_root.join("lns_browser").join("cache");
+        // Reject plugin/module install directories even if they were mistakenly included in allowed_roots
+        let overly_broad_allowed = vec![base.clone(), plugin_root.clone(), modules_root.clone()];
+        assert!(cache
+            .set_dir_confined(
+                &plugin_root.join("lns_browser").join("cache").to_string_lossy(),
+                &overly_broad_allowed
+            )
+            .is_err());
+        assert!(cache
+            .set_dir_confined(
+                &modules_root.join("lns_browser_core").join("cache").to_string_lossy(),
+                &overly_broad_allowed
+            )
+            .is_err());
+        assert!(cache
+            .set_dir_confined(
+                &base
+                    .join("LogosBasecamp.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("lns_browser")
+                    .join("cache")
+                    .to_string_lossy(),
+                &overly_broad_allowed
+            )
+            .is_err());
+
+        // Accept Basecamp per-instance module_data cache dir
+        let good_module_data = module_data_inst.join("cache");
         let canon = cache
-            .set_dir_confined(&good.to_string_lossy(), &allowed)
-            .expect("valid plugin cache folder");
+            .set_dir_confined(&good_module_data.to_string_lossy(), &allowed)
+            .expect("valid module_data cache folder");
         assert!(canon.is_dir());
+        assert!(!is_inside_install_dir(&canon));
+
+        // Accept macOS OS cache location ~/Library/Caches/<app id>/lns_browser
+        let good_os_cache = os_caches.join(MACOS_CACHE_APP_ID).join("lns_browser");
+        let canon_os = cache
+            .set_dir_confined(&good_os_cache.to_string_lossy(), &allowed)
+            .expect("valid OS cache folder");
+        assert!(canon_os.is_dir());
+        assert!(!is_inside_install_dir(&canon_os));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink inside OS caches pointing into plugins/lns_browser/cache must be rejected
+            let legacy_plugin_cache = plugin_root.join("lns_browser").join("cache");
+            fs::create_dir_all(&legacy_plugin_cache).unwrap();
+            let sym_cache = os_caches.join("lns_browser");
+            symlink(&legacy_plugin_cache, &sym_cache).unwrap();
+            assert!(cache
+                .set_dir_confined(&sym_cache.to_string_lossy(), &allowed)
+                .is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_cache_root_prefers_instance_persistence_path_and_falls_back_to_os_cache() {
+        let base = make_temp_dir("lns-cache-resolve");
+        let inst_path = base
+            .join("user_dir")
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("instance-42");
+        let home_dir = base.join("home");
+        let xdg_dir = base.join("xdg-cache");
+        let local_app_data = base.join("LocalAppData");
+
+        // 1. Parse --instance-persistence-path in both space-separated and `=` forms
+        let inst_str = inst_path.to_string_lossy().into_owned();
+        let parsed_space = parse_instance_persistence_path([
+            "logos_host",
+            "--module",
+            "lns_browser_core",
+            "--instance-persistence-path",
+            inst_str.as_str(),
+        ]);
+        assert_eq!(parsed_space, Some(inst_path.clone()));
+
+        let eq_flag = format!("--instance-persistence-path={}", inst_path.display());
+        let parsed_eq = parse_instance_persistence_path(["logos_host", eq_flag.as_str()]);
+        assert_eq!(parsed_eq, Some(inst_path.clone()));
+
+        // Reject relative, traversal, control chars, and install-dir --instance-persistence-path
+        assert_eq!(
+            parse_instance_persistence_path([
+                "logos_host",
+                "--instance-persistence-path",
+                "relative/dir",
+            ]),
+            None
+        );
+        let bad_traversal = format!("{}/../escape", inst_path.display());
+        assert_eq!(
+            parse_instance_persistence_path([
+                "logos_host",
+                "--instance-persistence-path",
+                bad_traversal.as_str(),
+            ]),
+            None
+        );
+        let bad_plugin = base.join("plugins").join("lns_browser").to_string_lossy().into_owned();
+        assert_eq!(
+            parse_instance_persistence_path([
+                "logos_host",
+                "--instance-persistence-path",
+                bad_plugin.as_str(),
+            ]),
+            None
+        );
+
+        // 2. When --instance-persistence-path is present, it takes priority over every OS fallback
+        let with_inst = CacheLocationEnv {
+            instance_persistence_path: Some(inst_path.clone()),
+            home: Some(home_dir.clone()),
+            xdg_cache_home: Some(xdg_dir.clone()),
+            local_app_data: Some(local_app_data.clone()),
+        };
+        for platform in [CachePlatform::MacOs, CachePlatform::Linux, CachePlatform::Windows] {
+            let chosen = resolve_default_cache_dir_for_platform(&with_inst, platform).unwrap();
+            assert_eq!(chosen, inst_path.join("cache"));
+            assert!(is_valid_cache_dir_shape(&chosen));
+            assert!(!is_inside_install_dir(&chosen));
+        }
+
+        // 3. Fallback when --instance-persistence-path is absent: OS cache locations
+        let os_only = CacheLocationEnv {
+            instance_persistence_path: None,
+            home: Some(home_dir.clone()),
+            xdg_cache_home: Some(xdg_dir.clone()),
+            local_app_data: Some(local_app_data.clone()),
+        };
+        let mac_chosen =
+            resolve_default_cache_dir_for_platform(&os_only, CachePlatform::MacOs).unwrap();
+        assert_eq!(
+            mac_chosen,
+            home_dir
+                .join("Library")
+                .join("Caches")
+                .join(MACOS_CACHE_APP_ID)
+                .join("lns_browser")
+        );
+        assert!(is_valid_cache_dir_shape(&mac_chosen));
+
+        let linux_xdg =
+            resolve_default_cache_dir_for_platform(&os_only, CachePlatform::Linux).unwrap();
+        assert_eq!(linux_xdg, xdg_dir.join("lns_browser").join("cache"));
+        assert!(is_valid_cache_dir_shape(&linux_xdg));
+
+        let linux_home_only = CacheLocationEnv {
+            instance_persistence_path: None,
+            home: Some(home_dir.clone()),
+            xdg_cache_home: None,
+            local_app_data: None,
+        };
+        let linux_home =
+            resolve_default_cache_dir_for_platform(&linux_home_only, CachePlatform::Linux).unwrap();
+        assert_eq!(
+            linux_home,
+            home_dir.join(".cache").join("lns_browser").join("cache")
+        );
+        assert!(is_valid_cache_dir_shape(&linux_home));
+
+        let win_chosen =
+            resolve_default_cache_dir_for_platform(&os_only, CachePlatform::Windows).unwrap();
+        assert_eq!(win_chosen, local_app_data.join("lns_browser").join("cache"));
+        assert!(is_valid_cache_dir_shape(&win_chosen));
+
+        // 4. Empty environment fails closed (never falls back to /tmp)
+        let empty = CacheLocationEnv::default();
+        for platform in [CachePlatform::MacOs, CachePlatform::Linux, CachePlatform::Windows] {
+            assert_eq!(resolve_default_cache_dir_for_platform(&empty, platform), None);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chosen_cache_root_is_never_inside_plugin_or_install_dir() {
+        let base = make_temp_dir("lns-cache-no-install");
+        let user_dir = base.join("LogosBasecamp");
+        let plugin_install = user_dir.join("plugins").join("lns_browser");
+        let legacy_cache = plugin_install.join("cache");
+        let module_install = user_dir.join("modules").join("lns_browser_core");
+        let module_data_inst = user_dir
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("inst-99");
+        let home_dir = base.join("home");
+        fs::create_dir_all(&legacy_cache).unwrap();
+        fs::create_dir_all(&module_install).unwrap();
+        fs::create_dir_all(&module_data_inst).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        // Pre-populate legacy plugins/lns_browser/cache; migration must NOT read or delete it
+        let legacy_sha = sha256_hex(SAMPLE_PNG);
+        let legacy_file = legacy_cache.join(format!("{legacy_sha}.png"));
+        fs::write(&legacy_file, SAMPLE_PNG).unwrap();
+
+        // Even if someone poisons instance_persistence_path with the plugin/module install dir,
+        // resolution ignores it and picks an outside OS cache root (or fails closed).
+        let poisoned_env = CacheLocationEnv {
+            instance_persistence_path: Some(plugin_install.clone()),
+            home: Some(home_dir.clone()),
+            xdg_cache_home: None,
+            local_app_data: Some(base.join("LocalAppData")),
+        };
+        for platform in [CachePlatform::MacOs, CachePlatform::Linux, CachePlatform::Windows] {
+            let chosen = resolve_default_cache_dir_for_platform(&poisoned_env, platform).unwrap();
+            assert!(!chosen.starts_with(&plugin_install));
+            assert!(!chosen.starts_with(&module_install));
+            assert!(!is_inside_install_dir(&chosen));
+        }
+
+        // With valid Basecamp per-instance module_data path:
+        let normal_env = CacheLocationEnv {
+            instance_persistence_path: Some(module_data_inst.clone()),
+            home: Some(home_dir.clone()),
+            xdg_cache_home: None,
+            local_app_data: None,
+        };
+        let chosen = resolve_default_cache_dir(&normal_env).unwrap();
+        assert!(!chosen.starts_with(&plugin_install));
+        assert!(!chosen.starts_with(&module_install));
+        assert!(!is_inside_install_dir(&chosen));
+
+        // Direct validate_and_create_cache_dir also refuses plugin/module install dirs
+        assert!(validate_and_create_cache_dir(&legacy_cache.to_string_lossy()).is_err());
+        assert!(
+            validate_and_create_cache_dir(&module_install.join("cache").to_string_lossy()).is_err()
+        );
+
+        // Allowed cache roots never include plugins/, modules/, or the install dir
+        let roots = allowed_cache_roots_for_env(&normal_env);
+        for r in &roots {
+            assert!(!r.starts_with(&plugin_install));
+            assert!(!r.starts_with(&module_install));
+            assert!(!is_inside_install_dir(r));
+        }
+
+        // Creating the disk cache at the chosen root does not read or delete legacy plugins/lns_browser/cache
+        let mut disk_cache = VerifiedDiskCache::new(&chosen).unwrap();
+        assert_eq!(
+            disk_cache.get_verified(&legacy_sha, None, AssetKind::Image),
+            CacheReadOutcome::Miss,
+            "legacy plugins/lns_browser/cache must never be read"
+        );
+        assert!(
+            legacy_file.exists(),
+            "legacy plugins/lns_browser/cache must be left untouched for the user to remove"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

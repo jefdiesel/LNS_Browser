@@ -26,10 +26,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cache::{
-    is_svg_bytes, is_valid_webvtt, path_to_file_url, run_bounded_parallel, sniff_image_extension,
-    sniff_media_extension, validate_image_dimensions, AssetKind, CacheReadOutcome,
-    VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES, MAX_CONCURRENT_PREFETCH,
-    MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES,
+    allowed_cache_roots_for_env, is_svg_bytes, is_valid_webvtt, path_to_file_url,
+    resolve_default_cache_dir, run_bounded_parallel, sniff_image_extension,
+    sniff_media_extension, validate_image_dimensions, AssetKind, CacheLocationEnv,
+    CacheReadOutcome, VerifiedDiskCache, MAX_AVATAR_DIM, MAX_CACHED_FILE_BYTES,
+    MAX_CONCURRENT_PREFETCH, MAX_PAGE_IMAGE_PIXELS, MAX_VTT_BYTES, STALE_PART_MAX_AGE,
 };
 use crate::lez_chunk::{
     cid_from_hash_hex, fetch_and_verify_with_fetcher, hash_from_cid, is_lez_chunk_cid,
@@ -99,8 +100,9 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// and returns `{ file_url, sha256 }` for Qt Quick `FontLoader`.
     fn cache_verified_font(&mut self, base64_bytes: String, expected_sha256: String) -> String;
 
-    /// Sets the verified disk cache directory (must be an absolute path ending in the plugin's
-    /// cache folder under an allowed Basecamp/config root; rejects `..` and symlinks).
+    /// Sets the verified disk cache directory (must be an absolute path inside the module's
+    /// per-instance data folder or OS cache root, never inside a plugin/module install directory;
+    /// rejects `..` and symlinks).
     fn cache_set_dir(&mut self, dir_path: String) -> String;
 
     /// Looks up a verified cached file strictly by `expected_sha256` (never by CID alone),
@@ -385,35 +387,8 @@ impl Drop for LnsBrowser {
     }
 }
 
-fn default_allowed_cache_roots(config_path: Option<&PathBuf>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(cfg_dir) = config_path.and_then(|p| p.parent()) {
-        roots.push(cfg_dir.to_path_buf());
-        if let Some(cfg_parent) = cfg_dir.parent() {
-            roots.push(cfg_parent.to_path_buf());
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let h = PathBuf::from(home);
-        roots.push(h.join("Library").join("Application Support"));
-        roots.push(h.join(".local").join("share"));
-        roots.push(h.join(".cache"));
-        roots.push(h.join(".config"));
-    }
-    for env_key in ["LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(val));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            roots.push(exe_dir.to_path_buf());
-            if let Some(parent) = exe_dir.parent() {
-                roots.push(parent.to_path_buf());
-            }
-        }
-    }
-    roots
+fn default_allowed_cache_roots(cache_env: &CacheLocationEnv) -> Vec<PathBuf> {
+    allowed_cache_roots_for_env(cache_env)
 }
 
 fn default_media_tmp(config_path: Option<&PathBuf>) -> media::MediaTemp {
@@ -424,22 +399,31 @@ fn default_media_tmp(config_path: Option<&PathBuf>) -> media::MediaTemp {
     media::MediaTemp::new(&dir).unwrap_or_else(|_| media::MediaTemp::unconfigured())
 }
 
-fn default_disk_cache(config_path: Option<&PathBuf>) -> VerifiedDiskCache {
-    // Security (Finding 15): Never fall back to a shared world-writable `/tmp` directory.
-    let Some(dir) = config_path
-        .and_then(|p| p.parent())
-        .map(|d| d.join("asset-cache"))
-    else {
+fn default_disk_cache(cache_env: &CacheLocationEnv) -> VerifiedDiskCache {
+    // Security (Finding 15) & Basecamp 0.4.1 manifest integrity:
+    // Never fall back to a shared world-writable `/tmp` directory, and never place the cache
+    // inside a plugin/module install folder (e.g. `plugins/lns_browser/cache`).
+    // Prefer Basecamp's `--instance-persistence-path <user dir>/module_data/<module>/<id>`,
+    // falling back to the OS cache directory; fail closed if neither is available.
+    let Some(dir) = resolve_default_cache_dir(cache_env) else {
         return VerifiedDiskCache::unconfigured();
     };
-    VerifiedDiskCache::new(&dir).unwrap_or_else(|_| VerifiedDiskCache::unconfigured())
+    match VerifiedDiskCache::new(&dir) {
+        Ok(cache) => {
+            // Round 3 Finding 7: reap `.part` staging files a previous session left behind.
+            let _ = cache.reap_stale_partials(std::time::SystemTime::now(), STALE_PART_MAX_AGE);
+            cache
+        }
+        Err(_) => VerifiedDiskCache::unconfigured(),
+    }
 }
 
 impl Default for LnsBrowser {
     fn default() -> Self {
         let config_path = default_config_path();
-        let disk_cache = default_disk_cache(config_path.as_ref());
-        let allowed_cache_roots = default_allowed_cache_roots(config_path.as_ref());
+        let cache_env = CacheLocationEnv::from_process();
+        let disk_cache = default_disk_cache(&cache_env);
+        let allowed_cache_roots = default_allowed_cache_roots(&cache_env);
         let media_tmp = default_media_tmp(config_path.as_ref());
         let mut me = Self {
             storage_api: DEFAULT_STORAGE_API.to_owned(),
@@ -6890,9 +6874,13 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let plugin_dir = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&plugin_dir).unwrap();
-        let cache_dir = plugin_dir.join("lns_browser").join("cache");
+        let base_dir = std::env::temp_dir().join(unique);
+        let module_data_dir = base_dir
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("test-inst");
+        fs::create_dir_all(&module_data_dir).unwrap();
+        let cache_dir = module_data_dir.join("cache");
         let mut m = LnsBrowser {
             storage_api: String::new(),
             storage_peers: Vec::new(),
@@ -6902,10 +6890,10 @@ mod tests {
             more_contrast: false,
             private_only: false,
             network: String::new(),
-            config_path: Some(plugin_dir.join("config.json")),
+            config_path: Some(base_dir.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
-            allowed_cache_roots: vec![plugin_dir.clone()],
+            allowed_cache_roots: vec![module_data_dir.clone()],
             max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
             pending_media: HashMap::new(),
@@ -6914,12 +6902,25 @@ mod tests {
             save_seq: 0,
         };
 
-        // 1. cache_set_dir rejects traversal and creates valid cache dir inside plugin folder
+        // 1. cache_set_dir rejects traversal and plugin install folders, and creates valid cache dir in module_data
         let bad_dir: Value = serde_json::from_str(
             &m.cache_set_dir(format!("{}/../escape", cache_dir.display())),
         )
         .unwrap();
         assert_eq!(bad_dir["success"], false);
+
+        let plugin_cache_attempt: Value = serde_json::from_str(
+            &m.cache_set_dir(
+                base_dir
+                    .join("plugins")
+                    .join("lns_browser")
+                    .join("cache")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(plugin_cache_attempt["success"], false);
 
         let ok_dir: Value =
             serde_json::from_str(&m.cache_set_dir(cache_dir.to_string_lossy().into_owned()))
@@ -7048,7 +7049,7 @@ mod tests {
         assert_eq!(svg_res["value"]["natural_height"], 28);
         assert!(svg_res["value"]["ops"].as_array().unwrap().len() >= 2);
 
-        let _ = fs::remove_dir_all(&plugin_dir);
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -7221,8 +7222,8 @@ mod tests {
 
     #[test]
     fn security_finding14_and_15_no_rpc_config_no_tmp_cache_and_confined_cache_dir() {
-        // Finding 15: default_disk_cache(None) must NOT fall back to /tmp
-        let mut unconf = default_disk_cache(None);
+        // Finding 15: default_disk_cache with empty env must NOT fall back to /tmp
+        let mut unconf = default_disk_cache(&CacheLocationEnv::default());
         let sample = b"hello";
         let sha = sha256_hex(sample);
         assert!(unconf.put_verified(sample, &sha, AssetKind::Blob, None).is_err());
@@ -7236,7 +7237,13 @@ mod tests {
                 .as_nanos()
         );
         let root = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&root).unwrap();
+        let inst_dir = root
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("inst-1");
+        let os_cache_root = root.join("Library").join("Caches");
+        fs::create_dir_all(&inst_dir).unwrap();
+        fs::create_dir_all(&os_cache_root).unwrap();
 
         let mut m = LnsBrowser {
             storage_api: String::new(),
@@ -7250,7 +7257,7 @@ mod tests {
             config_path: Some(root.join("config.json")),
             folder_cache: HashMap::new(),
             disk_cache: VerifiedDiskCache::unconfigured(),
-            allowed_cache_roots: vec![root.clone()],
+            allowed_cache_roots: vec![inst_dir.clone(), os_cache_root.clone()],
             max_media_mb: DEFAULT_MAX_MEDIA_MB,
             pending_saves: HashMap::new(),
             pending_media: HashMap::new(),
@@ -7263,21 +7270,159 @@ mod tests {
         let cfg: Value = serde_json::from_str(&m.config_get()).unwrap();
         assert!(cfg["value"].get("rpc_url").is_none());
 
-        // Finding 15: cache_set_dir rejects arbitrary directories outside plugin cache folder
+        // Finding 15 & Basecamp 0.4.1: cache_set_dir rejects arbitrary dirs and plugin/module install dirs
         let evil_dir: Value = serde_json::from_str(
             &m.cache_set_dir(std::env::temp_dir().join("arbitrary-dir").to_string_lossy().into_owned()),
         )
         .unwrap();
         assert_eq!(evil_dir["success"], false);
 
-        let good_cache = root.join("lns_browser").join("cache");
+        let plugin_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(
+                root.join("plugins")
+                    .join("lns_browser")
+                    .join("cache")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(plugin_dir["success"], false);
+
+        let module_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(
+                root.join("modules")
+                    .join("lns_browser_core")
+                    .join("cache")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(module_dir["success"], false);
+
+        // Accepts per-instance module_data cache dir and OS cache dir
+        let good_cache = inst_dir.join("cache");
         let ok_dir: Value = serde_json::from_str(
             &m.cache_set_dir(good_cache.to_string_lossy().into_owned()),
         )
         .unwrap();
         assert_eq!(ok_dir["success"], true);
 
+        let good_os_cache = os_cache_root
+            .join(crate::cache::MACOS_CACHE_APP_ID)
+            .join("lns_browser");
+        let ok_os_dir: Value = serde_json::from_str(
+            &m.cache_set_dir(good_os_cache.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(ok_os_dir["success"], true);
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn basecamp_041_cache_root_uses_module_data_never_install_dir_and_ignores_legacy_plugin_cache() {
+        let unique = format!(
+            "lns-041-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let user_dir = base.join("LogosBasecamp");
+        let plugin_install = user_dir.join("plugins").join("lns_browser");
+        let legacy_cache = plugin_install.join("cache");
+        let module_data_inst = user_dir
+            .join("module_data")
+            .join("lns_browser_core")
+            .join("inst-041");
+        let home_dir = base.join("home");
+        fs::create_dir_all(&legacy_cache).unwrap();
+        fs::create_dir_all(&module_data_inst).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let png = [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let png_sha = sha256_hex(&png);
+        let legacy_file = legacy_cache.join(format!("{png_sha}.png"));
+        fs::write(&legacy_file, &png).unwrap();
+
+        let cache_env = CacheLocationEnv {
+            instance_persistence_path: Some(module_data_inst.clone()),
+            home: Some(home_dir.clone()),
+            xdg_cache_home: None,
+            local_app_data: None,
+        };
+        let disk_cache = default_disk_cache(&cache_env);
+        let allowed_cache_roots = default_allowed_cache_roots(&cache_env);
+        let chosen_root = disk_cache.root_dir().expect("cache root configured").to_path_buf();
+        let canon_plugin_install = fs::canonicalize(&plugin_install).unwrap();
+        assert!(!chosen_root.starts_with(&plugin_install));
+        assert!(!chosen_root.starts_with(&canon_plugin_install));
+        assert!(!crate::cache::is_inside_install_dir(&chosen_root));
+        assert!(chosen_root.starts_with(fs::canonicalize(&module_data_inst).unwrap()));
+
+        let mut m = LnsBrowser {
+            storage_api: String::new(),
+            storage_peers: Vec::new(),
+            use_default_seed_peer: true,
+            page_text_percent: 100,
+            reduce_motion: false,
+            more_contrast: false,
+            private_only: false,
+            network: String::new(),
+            config_path: Some(base.join("config.json")),
+            folder_cache: HashMap::new(),
+            disk_cache,
+            allowed_cache_roots,
+            max_media_mb: DEFAULT_MAX_MEDIA_MB,
+            pending_saves: HashMap::new(),
+            pending_media: HashMap::new(),
+            media_seq: 0,
+            media_tmp: media::MediaTemp::unconfigured(),
+            save_seq: 0,
+        };
+
+        // Legacy plugins/lns_browser/cache must NOT be read and must NOT be deleted
+        let legacy_lookup: Value = serde_json::from_str(&m.cache_get_verified(
+            "z4W2jLegacyCid000000000000000000000000000000000".to_owned(),
+            png_sha.clone(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(legacy_lookup["value"]["hit"], false);
+        assert!(legacy_file.exists());
+
+        // An older QML build attempting cache_set_dir("<user dir>/plugins/lns_browser/cache") is refused
+        let refused: Value = serde_json::from_str(
+            &m.cache_set_dir(legacy_cache.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(refused["success"], false);
+        assert_eq!(m.disk_cache.root_dir(), Some(chosen_root.as_path()));
+
+        // Writing a verified asset writes only inside module_data, never inside plugins/lns_browser
+        let put_res: Value = serde_json::from_str(&m.cache_put_verified(
+            "z4W2jNewCid000000000000000000000000000000000000".to_owned(),
+            base64_encode(&png),
+            png_sha.clone(),
+            "image".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(put_res["success"], true);
+        let new_file = chosen_root.join(format!("{png_sha}.png"));
+        assert!(new_file.is_file());
+        assert!(!new_file.starts_with(&plugin_install));
+        assert!(!new_file.starts_with(&canon_plugin_install));
+        assert!(legacy_file.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
