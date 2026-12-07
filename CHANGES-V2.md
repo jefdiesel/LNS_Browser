@@ -42,8 +42,8 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
   - Page info: a zstd file adds "Stored: N bytes, zstd (format 2)".
   - The CID format and all other QML are unchanged.
 - Dependency: `zstd = "=0.14.5"`, default features off, the version the ChunkTech tools use. It
-  builds C (zstd-sys) through `cc`, which `ring` already brings into the lock, so the nix build
-  is not new ground. Note: the zstd decoder's window limit is left at the library default (up to
+  builds C (zstd-sys) through `cc`. `ring` already brings `cc` into the lock, so the nix build
+  probably copes, but zstd-sys has NOT yet been built or linked into the plugin. Note: the zstd decoder's window limit is left at the library default (up to
   128 MiB for a hostile frame header). The output cap does not bound it.
 - Tests and fixtures: `testdata/lez-chunk-vectors.json` is replaced by `chunk-v2/vectors.json`, a
   superset that adds `v1_manifests` and `v2_vectors`. New Rust tests:
@@ -77,7 +77,24 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
   lib.rs. No new warnings in the changed files (4 older warnings remain).
 - `Cargo.lock` was regenerated offline on the Mini. It only adds zstd 0.14.5, zstd-safe 8.4.0,
   zstd-sys 2.2.0+zstd.1.6.0, jobserver, pkg-config, getrandom 0.4.3 and r-efi.
+- Only the TEST configuration was compiled. The plugin build (`cfg(not(test))`, with
+  `generated/provider_gen.rs`) was not, and nor was the lgx. `verify_and_reassemble` and
+  `verify_raw_pieces` are now used by tests only; they are marked `#[allow(dead_code)]`.
+- Not yet done: a live read of a real format 2 file. Every v2 transaction in the tests comes from
+  our own encoder; only the vectors' `manifest_hex` is independent.
 - JS (laptop, `npm test`): **123 passed, 0 failed**. The QML test folders (`test/qml-*`) don't touch lez-chunk.
+
+## Notes
+
+- `network_get`'s `lez_chunk` is now an array (QML reads both forms).
+- The page-info "Stored:" line (commit 0ad90ed) goes beyond the brief and can be dropped on its own.
+- `logic.mjs` line 816 holds gateway code at this commit; nothing there is lez-chunk.
+- No user profile `~/.config/lns-browser/networks/` exists on the MacBook or the Mini, so nothing
+  overrides the built-in list (a user `lez-testnet.json` would replace the whole profile).
+- To test on the Mini, the gitignored `logos-rust-sdk-src` (0.3.0) was copied from a Names worktree
+  (`logos-names-imported-2`), because the browser's staged copy was not mounted.
+- My first cargo run overlapped an Android Gradle test on the Mini for about a minute before I
+  stopped it. The real run started on an idle Mini.
 
 ## Still to do
 
@@ -86,4 +103,6 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
 2. Version bump (core 0.4.4 → next, browser 0.5.6 → next), Linux and Mac lgx, release, install on
    MacBook + Mini.
 3. Live read on the testnet: an existing v1 file (`zz3MgqSM…`) and the real v2 file on `Gh1qTEP…`
-   that the coordinator is sending.
+   that the coordinator is sending. Save its `getTransaction` answers under `testdata/lez-live/`
+   and assert on them, like `live_testnet_transactions_decode_and_verify`.
+4. Plugin build (non-test) and nix lgx build with zstd-sys.

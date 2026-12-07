@@ -423,6 +423,7 @@ pub fn validate_manifest(m: &Manifest) -> Result<(), String> {
 /// checks manifest invariants, exact piece count, exact piece sizes, every leaf hash,
 /// the Merkle root and stored length, then decodes (version 2) and checks the original file's
 /// length and SHA-256. Returns the original file.
+#[allow(dead_code)] // the fetch path uses the `_stored` variant, then `decode_stored`
 pub fn verify_raw_pieces(manifest: &Manifest, pieces: &[&[u8]]) -> Result<Vec<u8>, String> {
     let stored = verify_stored_pieces(manifest, pieces)?;
     decode_stored(manifest, stored)
@@ -533,6 +534,7 @@ pub fn decode_stored(manifest: &Manifest, stored: Vec<u8>) -> Result<Vec<u8>, St
 
 /// Verifies decoded `Piece` instructions in order `0..manifest.total` against `manifest` and
 /// returns the verified original file bytes (decoded for version 2 zstd files).
+#[allow(dead_code)] // the fetch path uses the `_stored` variant, then `decode_stored`
 pub fn verify_and_reassemble(manifest: &Manifest, pieces: &[PieceData]) -> Result<Vec<u8>, String> {
     let stored = verify_and_reassemble_stored(manifest, pieces)?;
     decode_stored(manifest, stored)
