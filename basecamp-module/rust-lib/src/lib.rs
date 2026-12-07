@@ -8856,11 +8856,14 @@ mod tests {
         assert_eq!(net0["success"], true);
         assert_eq!(
             net0["value"]["lez_chunk"],
-            "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE"
+            json!([
+                "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE",
+                "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb"
+            ])
         );
         let _ = m.config_set(json!({ "network": "nameswallet-test" }).to_string());
         let net1: Value = serde_json::from_str(&m.network_get()).unwrap();
-        assert_eq!(net1["value"]["lez_chunk"], "");
+        assert_eq!(net1["value"]["lez_chunk"], json!([]));
         let _ = m.config_set(json!({ "network": "lez-testnet" }).to_string());
 
         // Helper to build a Borsh public LEZ tx for the testnet program
