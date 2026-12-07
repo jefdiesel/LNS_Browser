@@ -4751,6 +4751,14 @@ test("0.5.2 lez-chunk: unified CID record parsing, badge, page info, image patch
   assert.ok(pageInfo.includes("Size: 64.0 KiB (65536 bytes)"));
   assert.ok(pageInfo.includes("Pieces: 1"));
   assert.ok(pageInfo.includes("MIME: application/octet-stream"));
+  assert.ok(!pageInfo.includes("Stored:"), "a raw (format 1) file has no Stored line");
+  // Format 2, zstd: Size is the file, Stored is what LEZ holds.
+  const pageInfoV2 = L.formatLezChunkPageInfo({
+    handle, root: rootHex, file_sha256: rootHex, size: 2480, stored_size: 104, version: 2, encoding: "zstd",
+    pieces: 2, mime: "text/html", filename: "index.html", program_id: prog,
+  });
+  assert.ok(pageInfoV2.includes("Size: 2.4 KiB (2480 bytes)"), pageInfoV2);
+  assert.ok(pageInfoV2.includes("Stored: 104 bytes, zstd (format 2)"), pageInfoV2);
 
   // 3. assetRefKey & patchStaticTreeImages support `src_chunk` and blocked fallback
   assert.equal(L.assetRefKey({ src_chunk: handle.toUpperCase() }), "lezchunk:" + handle);

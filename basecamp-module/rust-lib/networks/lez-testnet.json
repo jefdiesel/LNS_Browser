@@ -8,6 +8,10 @@
   "zone_id": "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
   "programs": {
     "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
-    "lez_chunk": "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE"
+    "lez_chunk": [
+      "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE",
+      "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb"
+    ],
+    "lez_chunk_note": "Accepted lez-chunk programs: a file is read when its manifest went to any of them (its pieces must go to the same one). G6P3uso... = format 1 program; Gh1qTEP... = format 2 lean program (deployed 2026-12-07, blocks 8761-8767). Add later programs to this list; keep the old ones so old files still open."
   }
 }

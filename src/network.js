@@ -38,6 +38,39 @@ function isAllowedRpc(url) {
   });
 }
 
+/** At most this many lez-chunk program ids are read from `programs.lez_chunk`. */
+export const MAX_LEZ_CHUNK_PROGRAMS = 8;
+
+/**
+ * `programs.lez_chunk`: the accepted lez-chunk program ids, as a list (older profiles: one
+ * string). Blanks are skipped and duplicates dropped; anything else that isn't a program id throws.
+ */
+function parseLezChunkPrograms(value, source) {
+  const bad = () =>
+    new Error(
+      `programs.lez_chunk in the network profile ${source} isn't a program id (base58, 32 to 44 characters) or a list of them`,
+    );
+  let items;
+  if (value === undefined || value === null) items = [];
+  else if (typeof value === "string") items = [value];
+  else if (Array.isArray(value)) items = value;
+  else throw bad();
+  if (items.length > MAX_LEZ_CHUNK_PROGRAMS) {
+    throw new Error(
+      `programs.lez_chunk in the network profile ${source} lists more than ${MAX_LEZ_CHUNK_PROGRAMS} programs`,
+    );
+  }
+  const out = [];
+  for (const item of items) {
+    if (typeof item !== "string") throw bad();
+    const id = item.trim();
+    if (!id) continue;
+    if (!isProgramId(id)) throw bad();
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 /** A profile from its JSON text; throws a plain Error naming `source` when it doesn't read. */
 export function parseProfile(text, source) {
   let json;
@@ -71,12 +104,7 @@ export function parseProfile(text, source) {
       `programs.registry in the network profile ${source} isn't a program id (base58, 32 to 44 characters)`,
     );
   }
-  const lezChunk = textOf(json.programs?.lez_chunk);
-  if (lezChunk && !isProgramId(lezChunk)) {
-    throw new Error(
-      `programs.lez_chunk in the network profile ${source} isn't a program id (base58, 32 to 44 characters)`,
-    );
-  }
+  const lezChunk = parseLezChunkPrograms(json.programs?.lez_chunk, source);
   return {
     name,
     label: textOf(json.label) || name,

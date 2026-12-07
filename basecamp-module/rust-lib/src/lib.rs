@@ -1178,7 +1178,14 @@ struct LezBlobMeta {
     program_id: String,
     root_hex: String,
     file_sha256_hex: String,
+    /// Size of the file itself (`original_size`; for version 1 the same as the stored size).
     size: u64,
+    /// Size of the bytes stored on LEZ (`total_size`; smaller than `size` for zstd files).
+    stored_size: u64,
+    /// Manifest format version (1 or 2).
+    version: u8,
+    /// Stored encoding: "none" or "zstd".
+    encoding: &'static str,
     piece_size: u32,
     pieces: u32,
     filename: String,
@@ -1194,6 +1201,9 @@ impl LezBlobMeta {
             "root": self.root_hex,
             "file_sha256": self.file_sha256_hex,
             "size": self.size,
+            "stored_size": self.stored_size,
+            "version": self.version,
+            "encoding": self.encoding,
             "piece_size": self.piece_size,
             "pieces": self.pieces,
             "filename": clean_display_text(&self.filename, 256),
@@ -1254,10 +1264,11 @@ impl StorageByteSource for HttpStorageSource {
     }
 }
 
-/// Byte-layer backend for `lez-chunk` CIDs (LEZ transactions only).
+/// Byte-layer backend for `lez-chunk` CIDs (LEZ transactions only). `program_ids` are the
+/// accepted lez-chunk programs (the network profile's list, or one LNS `chunk.program`).
 struct LezSource<'a, L: LezTxFetcher> {
     fetcher: &'a L,
-    program_id: &'a str,
+    program_ids: &'a [String],
 }
 
 /// Validates a CID + optional SHA-256 pin pair:
@@ -1309,7 +1320,7 @@ fn fetch_cid_blob_with_sources<S: StorageByteSource, L: LezTxFetcher>(
         let verified = fetch_and_verify_with_fetcher(
             lez_src.fetcher,
             &handle,
-            lez_src.program_id,
+            lez_src.program_ids,
             *piece_budget_remaining,
             (max_bytes as u64).min(MAX_BROWSER_FILE_BYTES),
             disk_cache,
@@ -1342,7 +1353,10 @@ fn fetch_cid_blob_with_sources<S: StorageByteSource, L: LezTxFetcher>(
             program_id: verified.program_id,
             root_hex: verified.root_hex,
             file_sha256_hex: verified.file_sha256_hex.clone(),
-            size: verified.manifest.total_size,
+            size: verified.manifest.original_size,
+            stored_size: verified.manifest.total_size,
+            version: verified.manifest.version,
+            encoding: verified.manifest.encoding_name(),
             piece_size: verified.manifest.piece_size,
             pieces: verified.manifest.total,
             filename: verified.manifest.filename,
@@ -1811,7 +1825,7 @@ impl LnsBrowser {
         }
     }
 
-    fn active_lez_client(&self, program_override: &str) -> Result<(LezChunkClient, String), String> {
+    fn active_lez_client(&self, program_override: &str) -> Result<(LezChunkClient, Vec<String>), String> {
         let (rpc_url, eff_program) = self.active_lez_chunk_target(program_override)?;
         let client = LezChunkClient::new(&rpc_url)?;
         Ok((client, eff_program))
@@ -3520,7 +3534,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let lez_opt = self.active_lez_client("").ok();
         let lez_src = lez_opt.as_ref().map(|(cl, prog)| LezSource {
             fetcher: cl,
-            program_id: prog.as_str(),
+            program_ids: prog.as_slice(),
         });
         match self.fetch_site_with_sources(
             &cid,
@@ -3639,7 +3653,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
         let lez_opt = self.active_lez_client("").ok();
         let lez_src = lez_opt.as_ref().map(|(cl, prog)| LezSource {
             fetcher: cl,
-            program_id: prog.as_str(),
+            program_ids: prog.as_slice(),
         });
         match self.fetch_static_site_with_sources(
             &cid,
@@ -4327,7 +4341,7 @@ impl LnsBrowserCoreModule for LnsBrowser {
         };
         let lez_src = lez_res.as_ref().map(|(cl, prog)| LezSource {
             fetcher: cl,
-            program_id: prog.as_str(),
+            program_ids: prog.as_slice(),
         });
         let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
         match fetch_cid_blob_with_sources(
@@ -5000,7 +5014,7 @@ impl LnsBrowser {
             let (client, prog) = self.active_lez_client("")?;
             let lez = LezSource {
                 fetcher: &client,
-                program_id: prog.as_str(),
+                program_ids: prog.as_slice(),
             };
             return self.download_verified_file_with_sources(
                 &clean_cid,
@@ -5359,7 +5373,7 @@ impl LnsBrowser {
             let (client, prog) = self.active_lez_client("")?;
             let lez = LezSource {
                 fetcher: &client,
-                program_id: prog.as_str(),
+                program_ids: prog.as_slice(),
             };
             return self.fetch_verified_media_with_sources(
                 &clean_cid,
@@ -5631,7 +5645,9 @@ impl LnsBrowser {
         Ok(out)
     }
 
-    fn active_lez_chunk_target(&self, program_override: &str) -> Result<(String, String), String> {
+    /// The LEZ RPC and the accepted lez-chunk program ids: the LNS record's `chunk.program` when
+    /// given (that one id only), else every id in the network profile's `programs.lez_chunk`.
+    fn active_lez_chunk_target(&self, program_override: &str) -> Result<(String, Vec<String>), String> {
         let (active, _, _) = network::select(&self.network, self.network_dir().as_deref());
         let rpc = active.rpc.trim().to_owned();
         if rpc.is_empty() {
@@ -5646,7 +5662,7 @@ impl LnsBrowser {
                     "invalid chunk.program id `{override_trimmed}`"
                 )));
             }
-            override_trimmed.to_owned()
+            vec![override_trimmed.to_owned()]
         } else if !active.lez_chunk.is_empty() {
             active.lez_chunk.clone()
         } else {
@@ -5674,7 +5690,7 @@ impl LnsBrowser {
         let client = LezChunkClient::new(rpc_url)?;
         let root_file = client.fetch_and_verify(
             handle,
-            program_id,
+            &[program_id],
             MAX_BROWSER_PIECES_PER_VIEW,
             &mut self.disk_cache,
         )?;
@@ -5727,7 +5743,7 @@ impl LnsBrowser {
                     }
                     let Ok(img_file) = client.fetch_and_verify(
                         &img_handle,
-                        program_id,
+                        &[program_id],
                         pieces_remaining,
                         &mut self.disk_cache,
                     ) else {
@@ -5939,7 +5955,7 @@ impl LnsBrowser {
                     },
                     128,
                 ));
-                let esc_size = escape_html_text(&format_lez_byte_size(root_file.manifest.total_size));
+                let esc_size = escape_html_text(&format_lez_byte_size(root_file.manifest.original_size));
                 let esc_href = escape_html_text(&dl_href);
                 raw_html = format!(
                     "<!doctype html><html><head><title>{esc_name}</title><style>\
@@ -5955,7 +5971,7 @@ impl LnsBrowser {
                     <p class=\"meta\">SHA-256: {}</p>\
                     <p><a class=\"dlbtn\" href=\"{esc_href}\" download=\"{esc_name}\">Save to Downloads</a></p>\
                     </div></body></html>",
-                    root_file.manifest.total_size,
+                    root_file.manifest.original_size,
                     root_file.manifest.total,
                     root_file.root_hex,
                     root_file.file_sha256_hex,
@@ -5996,7 +6012,8 @@ impl LnsBrowser {
             "sha256": root_file.file_sha256_hex,
             "root_sha256": root_file.root_hex,
             "file_sha256": root_file.file_sha256_hex,
-            "size": root_file.manifest.total_size,
+            "size": root_file.manifest.original_size,
+            "stored_size": root_file.manifest.total_size,
             "piece_size": root_file.manifest.piece_size,
             "pieces": root_file.manifest.total,
             "total_pieces_verified": total_pieces_verified,
@@ -6047,7 +6064,7 @@ impl LnsBrowser {
         let client = LezChunkClient::new(rpc_url)?;
         let verified = client.fetch_and_verify(
             handle,
-            program_id,
+            &[program_id],
             MAX_BROWSER_PIECES_PER_VIEW,
             &mut self.disk_cache,
         )?;
@@ -9035,11 +9052,14 @@ mod tests {
         assert_eq!(net0["success"], true);
         assert_eq!(
             net0["value"]["lez_chunk"],
-            "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE"
+            json!([
+                "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE",
+                "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb"
+            ])
         );
         let _ = m.config_set(json!({ "network": "nameswallet-test" }).to_string());
         let net1: Value = serde_json::from_str(&m.network_get()).unwrap();
-        assert_eq!(net1["value"]["lez_chunk"], "");
+        assert_eq!(net1["value"]["lez_chunk"], json!([]));
         let _ = m.config_set(json!({ "network": "lez-testnet" }).to_string());
 
         // Helper to build a Borsh public LEZ tx for the testnet program
@@ -9067,7 +9087,7 @@ mod tests {
                 piece_txs.push(tx_h);
             }
             let manifest = crate::lez_chunk::Manifest {
-                version: crate::lez_chunk::FORMAT_VERSION,
+                version: crate::lez_chunk::VERSION_1,
                 root: bundle.root,
                 total_size: bundle.total_size,
                 piece_size: bundle.piece_size,
@@ -9076,6 +9096,8 @@ mod tests {
                 filename: filename.to_owned(),
                 mime: mime.to_owned(),
                 piece_txs,
+                encoding: crate::lez_chunk::ENCODING_NONE,
+                original_size: bundle.total_size,
             };
             let m_hash = crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes());
             let m_hex = crate::lez_chunk::hex_encode(&m_hash);
@@ -9344,7 +9366,7 @@ mod tests {
                 piece_txs.push(tx_h);
             }
             let manifest = crate::lez_chunk::Manifest {
-                version: crate::lez_chunk::FORMAT_VERSION,
+                version: crate::lez_chunk::VERSION_1,
                 root: bundle.root,
                 total_size: bundle.total_size,
                 piece_size: bundle.piece_size,
@@ -9353,6 +9375,8 @@ mod tests {
                 filename: filename.to_owned(),
                 mime: mime.to_owned(),
                 piece_txs,
+                encoding: crate::lez_chunk::ENCODING_NONE,
+                original_size: bundle.total_size,
             };
             let m_hash = crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes());
             let m_hex = crate::lez_chunk::hex_encode(&m_hash);
@@ -9364,18 +9388,57 @@ mod tests {
         }
     }
 
+    impl MemoryLezFetcher {
+        /// A format 2 file: the whole file zstd-compressed, pieces of `piece_size` stored bytes.
+        fn insert_file_v2_zstd(&mut self, tag: &str, data: &[u8], piece_size: u32, filename: &str, mime: &str) -> (String, String) {
+            let stored = zstd::bulk::compress(data, 19).unwrap();
+            let bundle = crate::lez_chunk::build_bundle(&stored, piece_size).unwrap();
+            let chunks = crate::lez_chunk::chunk_bytes(&stored, piece_size).unwrap();
+            let mut piece_txs = Vec::new();
+            for (i, ch) in chunks.iter().enumerate() {
+                let tx_h = crate::lez_chunk::sha256(format!("{tag}-p-{i}").as_bytes());
+                let ix = crate::lez_chunk::Instruction::Piece {
+                    root: bundle.root,
+                    index: i as u32,
+                    total: bundle.total,
+                    data: ch.to_vec(),
+                };
+                self.txs.insert(crate::lez_chunk::hex_encode(&tx_h), ix);
+                piece_txs.push(tx_h);
+            }
+            let file_sha256 = crate::lez_chunk::sha256(data);
+            let manifest = crate::lez_chunk::Manifest {
+                version: crate::lez_chunk::VERSION_2,
+                root: bundle.root,
+                total_size: bundle.total_size,
+                piece_size,
+                total: bundle.total,
+                file_sha256,
+                filename: filename.to_owned(),
+                mime: mime.to_owned(),
+                piece_txs,
+                encoding: crate::lez_chunk::ENCODING_ZSTD,
+                original_size: data.len() as u64,
+            };
+            let m_hex = crate::lez_chunk::hex_encode(&crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes()));
+            self.txs.insert(m_hex.clone(), crate::lez_chunk::Instruction::Manifest(manifest));
+            (cid_from_hash_hex(&m_hex).unwrap(), crate::lez_chunk::hex_encode(&file_sha256))
+        }
+    }
+
     impl LezTxFetcher for MemoryLezFetcher {
         fn fetch_tx_instruction(
             &self,
             tx_hash_hex: &str,
-            expected_program: &[u8; 32],
-        ) -> Result<crate::lez_chunk::Instruction, String> {
-            if expected_program != &self.program_bytes {
+            accepted_programs: &[[u8; 32]],
+        ) -> Result<(crate::lez_chunk::Instruction, [u8; 32]), String> {
+            if !accepted_programs.contains(&self.program_bytes) {
                 return Err("program id mismatch".to_owned());
             }
             self.txs
                 .get(tx_hash_hex)
                 .cloned()
+                .map(|ix| (ix, self.program_bytes))
                 .ok_or_else(|| format!("missing tx {tx_hash_hex}"))
         }
     }
@@ -9493,7 +9556,7 @@ mod tests {
 
         let lez = LezSource {
             fetcher: &lez_fetcher,
-            program_id: prog_str,
+            program_ids: &[prog_str.to_owned()],
         };
 
         // 1. Opening `/` loads root + index.html + style.css solely from LEZ (0 Storage calls).
@@ -9571,7 +9634,7 @@ mod tests {
 
         let lez = LezSource {
             fetcher: &lez_fetcher,
-            program_id: prog_str,
+            program_ids: &[prog_str.to_owned()],
         };
 
         // 1. Folder-list entry pin mismatch is refused.
@@ -9653,7 +9716,7 @@ mod tests {
 
         let lez = LezSource {
             fetcher: &lez_fetcher,
-            program_id: prog_str,
+            program_ids: &[prog_str.to_owned()],
         };
 
         // 1. Static site fetch, legacy fetch_site, download, and media fetch all succeed with FailingStorageSource.
@@ -9764,6 +9827,80 @@ mod tests {
     }
 
     #[test]
+    fn unified_cid_format2_zstd_files_work_like_format1() {
+        let (mut m, base) = round3_test_browser("unified-v2-zstd");
+        let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+        let mut lez_fetcher = MemoryLezFetcher::new(prog_str);
+        let html = format!(
+            "<html><head><title>Zstd Page</title></head><body><p>format two zstd body</p>{}</body></html>",
+            "<p>filler line that compresses well</p>".repeat(200)
+        );
+        let (cid, sha) = lez_fetcher.insert_file_v2_zstd("v2html", html.as_bytes(), 256, "index.html", "text/html");
+        let lez = LezSource {
+            fetcher: &lez_fetcher,
+            program_ids: &[prog_str.to_owned()],
+        };
+
+        // Opened as a site root: rendered like any LEZ html page.
+        let res = m
+            .fetch_static_site_with_sources(
+                &cid,
+                "",
+                "lns://v2",
+                "/",
+                960.0,
+                ColorScheme::Light,
+                MediaPrefs::default(),
+                &FailingStorageSource,
+                Some(&lez),
+            )
+            .unwrap();
+        assert_eq!(res["kind"], "html");
+        assert_eq!(res["title"], "Zstd Page");
+        assert_eq!(res["source"], "LEZ");
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["sha256"], sha);
+        assert!(res.to_string().contains("format two zstd body"));
+
+        // The byte layer returns the original file; page info has the file and stored sizes.
+        let mut budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let blob = fetch_cid_blob_with_sources(
+            &cid,
+            Some(sha.as_str()),
+            Some(html.len()),
+            MAX_DOWNLOAD_BYTES,
+            &FailingStorageSource,
+            Some(&lez),
+            &mut budget,
+            &mut m.disk_cache,
+        )
+        .unwrap();
+        assert_eq!(blob.bytes, html.as_bytes());
+        let meta = blob.lez_meta.as_ref().unwrap().to_json();
+        assert_eq!(meta["size"], html.len());
+        assert_eq!(meta["version"], 2);
+        assert_eq!(meta["encoding"], "zstd");
+        assert!(meta["stored_size"].as_u64().unwrap() < html.len() as u64);
+        assert_eq!(meta["program_id"], prog_str);
+        // A pinned SHA-256 of the stored (compressed) bytes is not the file's: refused.
+        let wrong_pin = crate::lez_chunk::hex_encode(&[0x11u8; 32]);
+        let mut budget = MAX_BROWSER_PIECES_PER_VIEW;
+        assert!(fetch_cid_blob_with_sources(
+            &cid,
+            Some(wrong_pin.as_str()),
+            None,
+            MAX_DOWNLOAD_BYTES,
+            &FailingStorageSource,
+            Some(&lez),
+            &mut budget,
+            &mut m.disk_cache,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn unified_cid_single_chunktech_image_root_renders_with_mime() {
         let (mut m, base) = round3_test_browser("unified-single-image");
         let prog_str = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
@@ -9781,7 +9918,7 @@ mod tests {
 
         let lez = LezSource {
             fetcher: &lez_fetcher,
-            program_id: prog_str,
+            program_ids: &[prog_str.to_owned()],
         };
 
         let res = m
