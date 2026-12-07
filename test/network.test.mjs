@@ -24,6 +24,7 @@ const OFFICIAL_ZONE = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb
 const OFFICIAL_CHANNEL = "0404040404040404040404040404040404040404040404040404040404040404";
 const OFFICIAL_REGISTRY = "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U";
 const OFFICIAL_LEZ_CHUNK = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
+const OFFICIAL_LEZ_CHUNK_V2 = "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb";
 const OUR_REGISTRY = "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA";
 
 function failingFetch() {
@@ -46,7 +47,7 @@ test("built-in profiles: official LEZ testnet is the default with its zone, chan
   assert.equal(official.channelId, OFFICIAL_CHANNEL);
   assert.equal(official.zoneId, OFFICIAL_ZONE);
   assert.equal(official.registry, OFFICIAL_REGISTRY);
-  assert.deepEqual(official.lezChunk, [OFFICIAL_LEZ_CHUNK]);
+  assert.deepEqual(official.lezChunk, [OFFICIAL_LEZ_CHUNK, OFFICIAL_LEZ_CHUNK_V2]);
   assert.equal(profileProblem(official), "");
   const ours = selectNetwork("nameswallet-test", { userDir: null });
   assert.equal(ours.rpc, "https://lez.nameswallet.app/");
@@ -63,7 +64,7 @@ test("DEFAULT_CONFIG comes from the default profile", () => {
   assert.equal(DEFAULT_CONFIG.network, "lez-testnet");
   assert.equal(DEFAULT_CONFIG.sequencer, "https://testnet.lez.logos.co/");
   assert.equal(DEFAULT_CONFIG.registry, OFFICIAL_REGISTRY);
-  assert.deepEqual(DEFAULT_CONFIG.lezChunk, [OFFICIAL_LEZ_CHUNK]);
+  assert.deepEqual(DEFAULT_CONFIG.lezChunk, [OFFICIAL_LEZ_CHUNK, OFFICIAL_LEZ_CHUNK_V2]);
   assert.equal(DEFAULT_CONFIG.zoneId, OFFICIAL_ZONE);
 });
 
@@ -106,11 +107,10 @@ test("programs.lez_chunk is a list of accepted programs; an older profile's sing
   assert.deepEqual(two.lezChunk, [OFFICIAL_LEZ_CHUNK, OFFICIAL_REGISTRY]);
   assert.deepEqual(parseProfile('{"name":"x","rpc":"https://a/","programs":{"lez_chunk":""}}', "t").lezChunk, []);
   assert.deepEqual(parseProfile('{"name":"x","rpc":"https://a/"}', "t").lezChunk, []);
-  // The built-in profile keeps the list and a marked place for the format 2 program id.
+  // The built-in profile lists both the format 1 and the format 2 program.
   const raw = JSON.parse(readFileSync(join(BUILT_IN_DIR, "lez-testnet.json"), "utf8"));
-  assert.ok(Array.isArray(raw.programs.lez_chunk));
-  assert.ok(raw.programs.lez_chunk.includes(OFFICIAL_LEZ_CHUNK));
-  assert.match(raw.programs.lez_chunk_note, /ADD THE FORMAT 2 PROGRAM ID/);
+  assert.deepEqual(raw.programs.lez_chunk, [OFFICIAL_LEZ_CHUNK, OFFICIAL_LEZ_CHUNK_V2]);
+  assert.match(raw.programs.lez_chunk_note, /format 2/);
 });
 
 test("a user file fills in the official registry without a rebuild; broken files are skipped", () => {

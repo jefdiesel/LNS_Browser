@@ -2341,10 +2341,10 @@ mod tests {
         file_txs(&mut txs, &bomb_handle, &bomb_m, &bomb_p, prog, prog);
 
         // 4. A zstd file with a corrupted piece (other content: a root of its own, not cached).
-        let html_c = [html.as_slice(), b"<p>corrupted copy</p>"].concat();
+        let html_c = [html.as_slice(), &b"<p>corrupted copy</p>"[..]].concat();
         let (cm, mut cp) = make_v2(&html_c, ENCODING_ZSTD, 512, "c.html", "text/html");
         let mut cm = cm;
-        cm.piece_txs = cm.piece_txs.iter().map(|t| sha256(&[t.as_slice(), b"-corrupt"].concat())).collect();
+        cm.piece_txs = cm.piece_txs.iter().map(|t| sha256(&[t.as_slice(), &b"-corrupt"[..]].concat())).collect();
         cp[0].data[3] ^= 0x40;
         let c_handle = hex_encode(&sha256(b"v2-corrupt-manifest"));
         file_txs(&mut txs, &c_handle, &cm, &cp, prog, prog);
@@ -2352,7 +2352,7 @@ mod tests {
         // 5. Over the 8 MiB browser limit once decoded (stored size is small).
         let (mut huge_m, huge_p) = make_v2(&html, ENCODING_ZSTD, 512, "huge.html", "text/html");
         huge_m.original_size = MAX_BROWSER_FILE_BYTES + 1;
-        huge_m.piece_txs = huge_m.piece_txs.iter().map(|t| sha256(&[t.as_slice(), b"-huge"].concat())).collect();
+        huge_m.piece_txs = huge_m.piece_txs.iter().map(|t| sha256(&[t.as_slice(), &b"-huge"[..]].concat())).collect();
         let huge_handle = hex_encode(&sha256(b"v2-huge-manifest"));
         file_txs(&mut txs, &huge_handle, &huge_m, &huge_p, prog, prog);
 

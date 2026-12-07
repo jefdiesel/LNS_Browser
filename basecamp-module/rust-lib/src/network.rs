@@ -320,7 +320,13 @@ mod tests {
         assert_eq!(official.channel_id, "0404040404040404040404040404040404040404040404040404040404040404");
         assert_eq!(official.zone_id, "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
         assert_eq!(official.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
-        assert_eq!(official.lez_chunk, vec!["G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE".to_owned()]);
+        assert_eq!(
+            official.lez_chunk,
+            vec![
+                "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE".to_owned(),
+                "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb".to_owned()
+            ]
+        );
         assert!(official.ready());
         assert_eq!(official.problem(), "");
     }
