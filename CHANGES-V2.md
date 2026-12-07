@@ -42,8 +42,7 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
   - Page info: a zstd file adds "Stored: N bytes, zstd (format 2)".
   - The CID format and all other QML are unchanged.
 - Dependency: `zstd = "=0.14.5"`, default features off, the version the ChunkTech tools use. It
-  builds C (zstd-sys) through `cc`. `ring` already brings `cc` into the lock, so the nix build
-  probably copes, but zstd-sys has NOT yet been built or linked into the plugin. Note: the zstd decoder's window limit is left at the library default (up to
+  builds C (zstd-sys) through `cc`. The nix plugin build with it passed (see Results). Note: the zstd decoder's window limit is left at the library default (up to
   128 MiB for a hostile frame header). The output cap does not bound it.
 - Tests and fixtures: `testdata/lez-chunk-vectors.json` is replaced by `chunk-v2/vectors.json`, a
   superset that adds `v1_manifests` and `v2_vectors`. New Rust tests:
@@ -77,11 +76,26 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
   lib.rs. No new warnings in the changed files (4 older warnings remain).
 - `Cargo.lock` was regenerated offline on the Mini. It only adds zstd 0.14.5, zstd-safe 8.4.0,
   zstd-sys 2.2.0+zstd.1.6.0, jobserver, pkg-config, getrandom 0.4.3 and r-efi.
-- Only the TEST configuration was compiled. The plugin build (`cfg(not(test))`, with
-  `generated/provider_gen.rs`) was not, and nor was the lgx. `verify_and_reassemble` and
-  `verify_raw_pieces` are now used by tests only; they are marked `#[allow(dead_code)]`.
-- Not yet done: a live read of a real format 2 file. Every v2 transaction in the tests comes from
-  our own encoder; only the vectors' `manifest_hex` is independent.
+- Plugin build (DONE, no lgx): `nix build .#lib --accept-flake-config` (fallback on) in a clean copy
+  of `basecamp-module` on the Mini (`/Volumes/exos162/logos/neon-build-pc/chunkv2-browser-nix`):
+  exit 0, `lns_browser_core_plugin.dylib` 0.4.4, 10.9 MB.
+  - zstd-sys 2.2.0 (libzstd 1.6.0) was built and linked statically. Its `ZSTD_*` symbols are local
+    (`t`), not exported, so they can't clash with another libzstd in Basecamp.
+  - No new warnings.
+  - The repo has no `basecamp-module/flake.lock`; nix made one on the Mini, and it is not committed.
+  - `verify_and_reassemble` and `verify_raw_pieces` are only used by tests now, so they are
+    marked `#[allow(dead_code)]`.
+- Live format 2 read (DONE): CID `zz3MgqSM5AzPQMtbnmETiw71PuVnGmx9U83j8AyonzxCZD1dAipc7`
+  (manifest tx `e72135d0…b208`, program `Gh1qTEP…KCRVb`, zstd, 2 pieces of 64 KiB, 86,832
+  stored bytes, blocks 8780-8785).
+  - The browser's real client (`LezChunkClient`), using the built-in profile's list, reads it from
+    the testnet RPC: 748,544 bytes, SHA-256 `6ef034f7…d9da`, both as expected. That is the
+    `--ignored` test `live_testnet_v2_zstd_file_over_the_network`, which passed on the Mini.
+  - Its three `getTransaction` answers are saved in `testdata/lez-live/` (118 KB).
+    `live_testnet_v2_zstd_file_reads_through_the_real_client` reads them offline: through the
+    HTTP client, from the cache, refused when only `G6P3uso…` is listed, and refused with one bit
+    flipped in a real piece.
+  - Rust after this: 120 passed, 0 failed, 3 ignored.
 - JS (laptop, `npm test`): **123 passed, 0 failed**. The QML test folders (`test/qml-*`) don't touch lez-chunk.
 
 ## Notes
@@ -102,7 +116,5 @@ No version bump, no lgx. Base: browser 0.5.6 / core 0.4.4 @ 9834594.
    copies of `lez-testnet.json` (`npm test` checks that they match).
 2. Version bump (core 0.4.4 → next, browser 0.5.6 → next), Linux and Mac lgx, release, install on
    MacBook + Mini.
-3. Live read on the testnet: an existing v1 file (`zz3MgqSM…`) and the real v2 file on `Gh1qTEP…`
-   that the coordinator is sending. Save its `getTransaction` answers under `testdata/lez-live/`
-   and assert on them, like `live_testnet_transactions_decode_and_verify`.
-4. Plugin build (non-test) and nix lgx build with zstd-sys.
+3. Done: the live v2 read (see Results). The v1 live fixture test still passes.
+4. The lgx builds (`.#lgx-portable`, Mac and Linux), with the version bump.
