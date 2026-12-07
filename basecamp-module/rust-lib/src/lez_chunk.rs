@@ -2456,4 +2456,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+
+    // ── A real format 2 file on the LEZ testnet (program Gh1qTEP…, blocks 8780-8785) ──────────
+
+    const LIVE_V2_CID: &str = "zz3MgqSM5AzPQMtbnmETiw71PuVnGmx9U83j8AyonzxCZD1dAipc7";
+    const LIVE_V2_HANDLE: &str = "e72135d061802710cd21ab384a8d075f39a687460249edb9af91137fbcc7b208";
+    const LIVE_V2_PROGRAM: &str = "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb";
+    const LIVE_V2_SIZE: usize = 748_544;
+    const LIVE_V2_SHA256: &str = "6ef034f7a7ac2823cae7dcd51521237508048df3a7ecee44d720d5e18307d9da";
+
+    /// The recorded `getTransaction` results for the live format 2 file, by transaction hash.
+    fn live_v2_results() -> HashMap<String, Value> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/lez-live");
+        [
+            LIVE_V2_HANDLE,
+            "a2a9475e872c9dafdd476d32ca149004bb519465b6c074c65680444b951bc0a4",
+            "369a4f9c498fb6a2204206691c6cf11a4303a6c9fe73ab47ac52496a2be4d1bb",
+        ]
+        .iter()
+        .map(|h| {
+            let text = std::fs::read_to_string(dir.join(format!("getTransaction-{h}.json"))).unwrap();
+            (h.to_string(), serde_json::from_str::<Value>(&text).unwrap()["result"].clone())
+        })
+        .collect()
+    }
+
+    fn check_live_v2(v: &VerifiedLezChunk) {
+        assert_eq!(v.bytes.len(), LIVE_V2_SIZE);
+        assert_eq!(hex_encode(&sha256(&v.bytes)), LIVE_V2_SHA256);
+        assert_eq!(v.file_sha256_hex, LIVE_V2_SHA256);
+        assert_eq!(v.program_id, LIVE_V2_PROGRAM);
+        let m = &v.manifest;
+        assert_eq!((m.version, m.encoding, m.original_size), (VERSION_2, ENCODING_ZSTD, LIVE_V2_SIZE as u64));
+        assert_eq!((m.total_size, m.piece_size, m.total), (86_832, 65_536, 2));
+        assert_eq!(v.root_hex, "8b676427814e93b335666bf9e6b21fb4251441a28414293b044e0d74940cd23b");
+        assert_eq!((m.filename.as_str(), m.mime.as_str()), ("site-text.tar", "application/octet-stream"));
+    }
+
+    /// The real testnet answers, served over HTTP to the browser's real client (`LezChunkClient`)
+    /// with the built-in network profile's program list.
+    #[test]
+    fn live_testnet_v2_zstd_file_reads_through_the_real_client() {
+        assert_eq!(hash_from_cid(LIVE_V2_CID).as_deref(), Some(LIVE_V2_HANDLE));
+        let (profile, _, _) = crate::network::select("lez-testnet", None);
+        assert!(profile.lez_chunk.iter().any(|p| p == LIVE_V2_PROGRAM));
+
+        let (rpc_url, calls, _in_flight, _peak, stop, bg) = spawn_mock_rpc(live_v2_results(), 0);
+        let client = LezChunkClient::new(&rpc_url).unwrap();
+        let (dir, mut cache) = fresh_cache("live-v2");
+        let first = client
+            .fetch_and_verify(LIVE_V2_HANDLE, &profile.lez_chunk, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap();
+        check_live_v2(&first);
+        assert!(!first.from_cache);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let again = client
+            .fetch_and_verify(LIVE_V2_HANDLE, &profile.lez_chunk, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap();
+        check_live_v2(&again);
+        assert!(again.from_cache);
+        // Only the format 1 program listed: refused.
+        let (dir2, mut cache2) = fresh_cache("live-v2-old");
+        let err = client
+            .fetch_and_verify(LIVE_V2_HANDLE, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache2)
+            .unwrap_err();
+        assert!(err.contains("calls program"), "{err}");
+        // A flipped bit in a real piece: refused at the Merkle root.
+        let mut bad = live_v2_results();
+        let key = "369a4f9c498fb6a2204206691c6cf11a4303a6c9fe73ab47ac52496a2be4d1bb";
+        let mut raw = base64_decode(bad[key][0].as_str().unwrap()).unwrap();
+        let (_, msg) = decode_public_root_call(&raw).unwrap();
+        let at = raw.windows(msg.len()).position(|w| w == msg.as_slice()).unwrap();
+        raw[at + msg.len() - 1] ^= 1; // the piece's last data byte
+        let block = bad[key][1].clone();
+        bad.insert(key.to_owned(), json!([base64_encode(&raw), block]));
+        let fake = VecFetcher(bad);
+        let (dir3, mut cache3) = fresh_cache("live-v2-bad");
+        let err = fetch_and_verify_with_fetcher(&fake, LIVE_V2_HANDLE, &profile.lez_chunk, 128, MAX_BROWSER_FILE_BYTES, &mut cache3)
+            .unwrap_err();
+        assert!(err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{err}");
+        assert!(err.contains("Merkle root mismatch"), "{err}");
+        // The untouched recording through the same fetcher reads fine.
+        let (dir4, mut cache4) = fresh_cache("live-v2-ok");
+        let ok = fetch_and_verify_with_fetcher(&VecFetcher(live_v2_results()), LIVE_V2_HANDLE, &profile.lez_chunk, 128, MAX_BROWSER_FILE_BYTES, &mut cache4)
+            .unwrap();
+        check_live_v2(&ok);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = bg.join();
+        for d in [dir, dir2, dir3, dir4] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Serves recorded `getTransaction` results without HTTP.
+    struct VecFetcher(HashMap<String, Value>);
+
+    impl LezTxFetcher for VecFetcher {
+        fn fetch_tx_instruction(&self, tx_hash_hex: &str, accepted: &[[u8; 32]]) -> Result<(Instruction, [u8; 32]), String> {
+            let result = self.0.get(tx_hash_hex).cloned().unwrap_or(Value::Null);
+            extract_instruction_from_rpc_result(&result, accepted)
+        }
+    }
+
+    /// Reads the same file from the real LEZ testnet RPC (network; run with `--ignored`).
+    #[test]
+    #[ignore]
+    fn live_testnet_v2_zstd_file_over_the_network() {
+        let (profile, _, _) = crate::network::select("lez-testnet", None);
+        let client = LezChunkClient::new(&profile.rpc).unwrap();
+        let (dir, mut cache) = fresh_cache("live-v2-net");
+        let v = client
+            .fetch_and_verify(LIVE_V2_HANDLE, &profile.lez_chunk, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap();
+        check_live_v2(&v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
