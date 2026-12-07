@@ -13,5 +13,8 @@ crate-type = ["staticlib"]
 [dependencies]
 serde_json = "1"
 sha2 = "0.10"
+# lez-chunk format 2: zstd-compressed files. Pinned to the version the ChunkTech tools use
+# (zone-study/chunk-v2); decoding only in production, no legacy zstd formats.
+zstd = { version = "=0.14.5", default-features = false }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 logos-rust-sdk = { path = "../logos-rust-sdk-src" }

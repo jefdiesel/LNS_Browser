@@ -23,6 +23,8 @@ const BUILT_IN: [(&str, &str); 2] = [
 const MAX_USER_PROFILES: usize = 32;
 /// A profile file larger than this is not read.
 const MAX_PROFILE_BYTES: u64 = 16 * 1024;
+/// At most this many lez-chunk program ids are read from `programs.lez_chunk`.
+pub const MAX_LEZ_CHUNK_PROGRAMS: usize = 8;
 
 const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -37,8 +39,10 @@ pub struct Profile {
     pub zone_id: String,
     /// Empty when the network has no Names registry yet.
     pub registry: String,
-    /// Default `lez-chunk` program id for files stored on LEZ (empty when not deployed).
-    pub lez_chunk: String,
+    /// Accepted `lez-chunk` program ids for files stored on LEZ (empty when none is deployed).
+    /// `programs.lez_chunk` in the profile is a list (a single string is read as a list of one);
+    /// a file is accepted when its manifest was sent to any of them.
+    pub lez_chunk: Vec<String>,
     /// "built in", or the file it was read from.
     pub source: String,
 }
@@ -106,12 +110,7 @@ impl Profile {
                 "programs.registry in the network profile {source} isn't a program id (base58, 32 to 44 characters)"
             ));
         }
-        let lez_chunk = text_of(&json["programs"]["lez_chunk"]);
-        if !lez_chunk.is_empty() && !is_program_id(&lez_chunk) {
-            return Err(format!(
-                "programs.lez_chunk in the network profile {source} isn't a program id (base58, 32 to 44 characters)"
-            ));
-        }
+        let lez_chunk = parse_lez_chunk_programs(&json["programs"]["lez_chunk"], source)?;
         let label = match text_of(&json["label"]) {
             l if l.is_empty() => name.clone(),
             l => l.chars().filter(|c| !c.is_control()).take(120).collect(),
@@ -163,6 +162,41 @@ impl Profile {
             "problem": self.problem(),
         })
     }
+}
+
+/// `programs.lez_chunk`: a list of program ids, or (older profiles) one string. Empty strings
+/// are skipped, duplicates dropped; anything else that isn't a program id refuses the profile.
+fn parse_lez_chunk_programs(value: &Value, source: &str) -> Result<Vec<String>, String> {
+    let bad = || {
+        format!(
+            "programs.lez_chunk in the network profile {source} isn't a program id (base58, 32 to 44 characters) or a list of them"
+        )
+    };
+    let items: Vec<&Value> = match value {
+        Value::Null => Vec::new(),
+        Value::String(_) => vec![value],
+        Value::Array(list) => list.iter().collect(),
+        _ => return Err(bad()),
+    };
+    if items.len() > MAX_LEZ_CHUNK_PROGRAMS {
+        return Err(format!(
+            "programs.lez_chunk in the network profile {source} lists more than {MAX_LEZ_CHUNK_PROGRAMS} programs"
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let id = item.as_str().ok_or_else(bad)?.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !is_program_id(id) {
+            return Err(bad());
+        }
+        if !out.iter().any(|known| known == id) {
+            out.push(id.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// The built-in profile's name `index.json` makes the default.
@@ -278,7 +312,7 @@ mod tests {
         let ours = all.iter().find(|p| p.name == "nameswallet-test").unwrap();
         assert_eq!(ours.rpc, "https://lez.nameswallet.app/");
         assert_eq!(ours.registry, "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA");
-        assert_eq!(ours.lez_chunk, "");
+        assert!(ours.lez_chunk.is_empty());
         assert!(ours.ready());
         assert_eq!(ours.problem(), "");
         let official = all.iter().find(|p| p.name == "lez-testnet").unwrap();
@@ -286,7 +320,7 @@ mod tests {
         assert_eq!(official.channel_id, "0404040404040404040404040404040404040404040404040404040404040404");
         assert_eq!(official.zone_id, "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb");
         assert_eq!(official.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
-        assert_eq!(official.lez_chunk, "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE");
+        assert_eq!(official.lez_chunk, vec!["G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE".to_owned()]);
         assert!(official.ready());
         assert_eq!(official.problem(), "");
     }
@@ -315,11 +349,37 @@ mod tests {
             (r#"{"name":"x","rpc":"https://a/","channel_id":"zz"}"#, "channel_id"),
             (r#"{"name":"x","rpc":"https://a/","programs":{"registry":"0OIl-not-base58-0OIl-not-base58-00"}}"#, "isn't a program id"),
             (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":"0OIl-not-base58-0OIl-not-base58-00"}}"#, "isn't a program id"),
+            (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":["G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE","0OIl-not-base58-0OIl-not-base58-00"]}}"#, "isn't a program id"),
+            (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":[7]}}"#, "isn't a program id"),
+            (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":{"a":"b"}}}"#, "isn't a program id"),
+            (r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":["","","","","","","","",""]}}"#, "more than 8"),
             ("not json", "isn't JSON"),
         ] {
             let e = Profile::parse(bad, "t").unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");
         }
+        // programs.lez_chunk: one string (older profiles) or a list; duplicates and blanks dropped.
+        let one = Profile::parse(
+            r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":" G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE "}}"#,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(one.lez_chunk, vec!["G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE".to_owned()]);
+        let two = Profile::parse(
+            r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":["G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE","","7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U","G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE"]}}"#,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(
+            two.lez_chunk,
+            vec![
+                "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE".to_owned(),
+                "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U".to_owned()
+            ]
+        );
+        assert_eq!(two.to_json()["lez_chunk"], serde_json::json!(two.lez_chunk));
+        let none = Profile::parse(r#"{"name":"x","rpc":"https://a/","programs":{"lez_chunk":""}}"#, "t").unwrap();
+        assert!(none.lez_chunk.is_empty());
         let local = r#"{"name":"local","rpc":"http://127.0.0.1:3040","programs":{"registry":"6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"}}"#;
         assert!(Profile::parse(local, "t").unwrap().ready());
         assert!(Profile::parse(r#"{"name":"x","rpc":"http://localhost.evil.com/"}"#, "t").is_err());

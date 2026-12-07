@@ -46,12 +46,12 @@ test("built-in profiles: official LEZ testnet is the default with its zone, chan
   assert.equal(official.channelId, OFFICIAL_CHANNEL);
   assert.equal(official.zoneId, OFFICIAL_ZONE);
   assert.equal(official.registry, OFFICIAL_REGISTRY);
-  assert.equal(official.lezChunk, OFFICIAL_LEZ_CHUNK);
+  assert.deepEqual(official.lezChunk, [OFFICIAL_LEZ_CHUNK]);
   assert.equal(profileProblem(official), "");
   const ours = selectNetwork("nameswallet-test", { userDir: null });
   assert.equal(ours.rpc, "https://lez.nameswallet.app/");
   assert.equal(ours.registry, OUR_REGISTRY);
-  assert.equal(ours.lezChunk, "");
+  assert.deepEqual(ours.lezChunk, []);
   assert.equal(ours.zoneId, "");
   assert.equal(profileProblem(ours), "");
   const empty = parseProfile('{"name":"empty","label":"Empty net","rpc":"https://empty.example/"}', "t");
@@ -63,7 +63,7 @@ test("DEFAULT_CONFIG comes from the default profile", () => {
   assert.equal(DEFAULT_CONFIG.network, "lez-testnet");
   assert.equal(DEFAULT_CONFIG.sequencer, "https://testnet.lez.logos.co/");
   assert.equal(DEFAULT_CONFIG.registry, OFFICIAL_REGISTRY);
-  assert.equal(DEFAULT_CONFIG.lezChunk, OFFICIAL_LEZ_CHUNK);
+  assert.deepEqual(DEFAULT_CONFIG.lezChunk, [OFFICIAL_LEZ_CHUNK]);
   assert.equal(DEFAULT_CONFIG.zoneId, OFFICIAL_ZONE);
 });
 
@@ -85,11 +85,32 @@ test("parseProfile refuses bad values with plain messages", () => {
     ['{"name":"x","rpc":"https://a/","zone_id":"abc"}', /zone_id/],
     ['{"name":"x","rpc":"https://a/","programs":{"registry":"0OIl0OIl0OIl0OIl0OIl0OIl0OIl0OIl"}}', /isn't a program id/],
     ['{"name":"x","rpc":"https://a/","programs":{"lez_chunk":"0OIl0OIl0OIl0OIl0OIl0OIl0OIl0OIl"}}', /isn't a program id/],
+    [`{"name":"x","rpc":"https://a/","programs":{"lez_chunk":["${OFFICIAL_LEZ_CHUNK}","0OIl0OIl0OIl0OIl0OIl0OIl0OIl0OIl"]}}`, /isn't a program id/],
+    ['{"name":"x","rpc":"https://a/","programs":{"lez_chunk":[7]}}', /isn't a program id/],
+    ['{"name":"x","rpc":"https://a/","programs":{"lez_chunk":{"a":"b"}}}', /isn't a program id/],
+    ['{"name":"x","rpc":"https://a/","programs":{"lez_chunk":["","","","","","","","",""]}}', /more than 8/],
     ["{", /isn't JSON/],
   ]) {
     assert.throws(() => parseProfile(text, "t"), why, text);
   }
   assert.equal(parseProfile('{"name":"l","rpc":"http://127.0.0.1:3040"}', "t").rpc, "http://127.0.0.1:3040");
+});
+
+test("programs.lez_chunk is a list of accepted programs; an older profile's single string still reads", () => {
+  const one = parseProfile(`{"name":"x","rpc":"https://a/","programs":{"lez_chunk":" ${OFFICIAL_LEZ_CHUNK} "}}`, "t");
+  assert.deepEqual(one.lezChunk, [OFFICIAL_LEZ_CHUNK]);
+  const two = parseProfile(
+    JSON.stringify({ name: "x", rpc: "https://a/", programs: { lez_chunk: [OFFICIAL_LEZ_CHUNK, "", OFFICIAL_REGISTRY, OFFICIAL_LEZ_CHUNK] } }),
+    "t",
+  );
+  assert.deepEqual(two.lezChunk, [OFFICIAL_LEZ_CHUNK, OFFICIAL_REGISTRY]);
+  assert.deepEqual(parseProfile('{"name":"x","rpc":"https://a/","programs":{"lez_chunk":""}}', "t").lezChunk, []);
+  assert.deepEqual(parseProfile('{"name":"x","rpc":"https://a/"}', "t").lezChunk, []);
+  // The built-in profile keeps the list and a marked place for the format 2 program id.
+  const raw = JSON.parse(readFileSync(join(BUILT_IN_DIR, "lez-testnet.json"), "utf8"));
+  assert.ok(Array.isArray(raw.programs.lez_chunk));
+  assert.ok(raw.programs.lez_chunk.includes(OFFICIAL_LEZ_CHUNK));
+  assert.match(raw.programs.lez_chunk_note, /ADD THE FORMAT 2 PROGRAM ID/);
 });
 
 test("a user file fills in the official registry without a rebuild; broken files are skipped", () => {

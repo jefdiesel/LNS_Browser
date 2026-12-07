@@ -1,6 +1,6 @@
 //! Verified reader for files stored permanently on LEZ v0.4.1 with `lez-chunk`.
 //!
-//! Format specification (`ref/SPEC.md`) and verification rules (`ref/lez_chunk_core.rs`):
+//! Format specification (`SPEC.md`, versions 1 and 2) and verification rules (`lez_chunk_core`):
 //! - Each piece is a public LEZ transaction calling the `lez-chunk` program with Borsh
 //!   `Instruction::Piece { root, index, total, data }`.
 //! - The manifest is a public LEZ transaction calling the `lez-chunk` program with Borsh
@@ -9,9 +9,13 @@
 //! - Every leaf hash is `SHA-256("lez-chunk/leaf/v1" || u32_le(index) || data)`.
 //! - Every internal Merkle node is `SHA-256("lez-chunk/node/v1" || left || right)`; an odd
 //!   trailing node is promoted unchanged.
-//! - Browser limits: `total_size <= 8 MiB`, `<= 128` pieces per page view, at most `4`
-//!   concurrent JSON-RPC `getTransaction` calls in flight.
-//! - Verified files are cached on disk by their 64-hex Merkle `root` and re-verified on read.
+//! - Version 2 manifests add `encoding` (0 = none, 1 = zstd of the whole file) and
+//!   `original_size`; pieces, leaves and the root are over the STORED bytes, `file_sha256` over
+//!   the original file. Pieces may be up to 448 KiB in version 2 (64 KiB in version 1).
+//! - Browser limits: stored and original size `<= 8 MiB`, `<= 128` pieces per page view, at
+//!   most `4` concurrent JSON-RPC `getTransaction` calls in flight.
+//! - Verified stored bytes are cached on disk by their 64-hex Merkle `root` and re-verified
+//!   (root, then decode, length and SHA-256) on read.
 
 use std::io::Read;
 use std::time::Duration;
@@ -21,15 +25,31 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{run_bounded_parallel, VerifiedDiskCache};
 
-/// Current manifest and hashing format version.
-pub const FORMAT_VERSION: u8 = 1;
+/// Manifest format version 1: raw file, pieces of at most 64 KiB.
+pub const VERSION_1: u8 = 1;
+
+/// Manifest format version 2: adds `encoding` and `original_size`, pieces of at most 448 KiB.
+pub const VERSION_2: u8 = 2;
 
 /// Default piece payload size in bytes (64 KiB).
 #[allow(dead_code)]
 pub const DEFAULT_PIECE_SIZE: u32 = 65_536;
 
-/// Maximum piece payload size accepted on-chain (64 KiB).
-pub const MAX_PIECE: usize = 65_536;
+/// Maximum piece size in a version 1 manifest (64 KiB).
+pub const MAX_PIECE_V1: usize = 65_536;
+
+/// Maximum piece payload size accepted on-chain (448 KiB, version 2; version 1 manifests stay
+/// at [`MAX_PIECE_V1`]).
+pub const MAX_PIECE: usize = 458_752;
+
+/// `encoding` value: the stored bytes are the file.
+pub const ENCODING_NONE: u8 = 0;
+
+/// `encoding` value: the stored bytes are one zstd stream of the whole file.
+pub const ENCODING_ZSTD: u8 = 1;
+
+/// Largest `original_size` a version 2 manifest may declare (2^32).
+pub const MAX_ORIGINAL_SIZE: u64 = 1 << 32;
 
 /// Maximum number of pieces a single format-v1 manifest may reference.
 pub const MAX_PIECES: u32 = 4_096;
@@ -58,8 +78,10 @@ pub const MAX_CONCURRENT_RPC: usize = 4;
 /// Maximum JSON-RPC response size accepted for a single transaction.
 const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum Borsh instruction payload accepted when decoding a transaction (256 KiB).
-const MAX_INSTRUCTION_BYTES: usize = 256 * 1024;
+/// Maximum Borsh instruction payload accepted when decoding a transaction: one `Piece` at the
+/// 448 KiB cap plus its header (tag, root, index, total, length), rounded up to 512 KiB.
+const MAX_INSTRUCTION_BYTES: usize = 512 * 1024;
+const _: () = assert!(MAX_INSTRUCTION_BYTES >= 1 + 32 + 4 + 4 + 4 + MAX_PIECE);
 
 /// Per-call timeout for LEZ JSON-RPC requests.
 const RPC_TIMEOUT_SECS: u64 = 20;
@@ -97,17 +119,39 @@ pub enum Instruction {
 }
 
 /// File manifest sent as the last transaction after all pieces are included.
+///
+/// Borsh layout keyed on `version`: version 1 is `version, root, total_size, piece_size, total,
+/// file_sha256, filename, mime, piece_txs`; version 2 appends `encoding: u8, original_size: u64`.
+/// Any other version decodes with the version 1 layout and is refused by [`validate_manifest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub version: u8,
+    /// Merkle root over the STORED bytes.
     pub root: [u8; 32],
+    /// Length of the stored bytes (the file itself in version 1 / encoding 0).
     pub total_size: u64,
     pub piece_size: u32,
     pub total: u32,
+    /// SHA-256 of the ORIGINAL file.
     pub file_sha256: [u8; 32],
     pub filename: String,
     pub mime: String,
     pub piece_txs: Vec<[u8; 32]>,
+    /// Version 2: [`ENCODING_NONE`] or [`ENCODING_ZSTD`]. Version 1: always `ENCODING_NONE`
+    /// (not on the wire).
+    pub encoding: u8,
+    /// Version 2: length of the original file. Version 1: equals `total_size` (not on the wire).
+    pub original_size: u64,
+}
+
+impl Manifest {
+    /// Short name of the stored encoding, for page info: `"none"` or `"zstd"`.
+    pub fn encoding_name(&self) -> &'static str {
+        match self.encoding {
+            ENCODING_ZSTD => "zstd",
+            _ => "none",
+        }
+    }
 }
 
 /// Decoded `Instruction::Piece` fields used during retrieval and verification.
@@ -286,21 +330,52 @@ pub fn validate_piece(index: u32, total: u32, data: &[u8]) -> Result<(), String>
     Ok(())
 }
 
-/// Validates a `Manifest`'s structural invariants.
+/// Validates a `Manifest`'s structural invariants (versions 1 and 2; any other version, and
+/// any encoding other than 0 or 1, is refused).
 pub fn validate_manifest(m: &Manifest) -> Result<(), String> {
-    if m.version != FORMAT_VERSION {
-        return Err(format!(
-            "unsupported format version {}, expected {FORMAT_VERSION}",
-            m.version
-        ));
-    }
+    let max_piece = match m.version {
+        VERSION_1 => {
+            // Not on the wire in version 1; the decoder sets them, a builder must too.
+            if m.encoding != ENCODING_NONE || m.original_size != m.total_size {
+                return Err(
+                    "a version 1 manifest has no encoding: encoding must be 0 and original_size == total_size"
+                        .into(),
+                );
+            }
+            MAX_PIECE_V1
+        }
+        VERSION_2 => {
+            match m.encoding {
+                ENCODING_NONE if m.original_size != m.total_size => {
+                    return Err(format!(
+                        "encoding 0 stores the file as is: original_size ({}) must equal total_size ({})",
+                        m.original_size, m.total_size
+                    ));
+                }
+                ENCODING_NONE | ENCODING_ZSTD => {}
+                other => return Err(format!("unknown encoding {other} (0 = none, 1 = zstd)")),
+            }
+            if m.original_size == 0 || m.original_size > MAX_ORIGINAL_SIZE {
+                return Err(format!(
+                    "original_size must be in 1..={MAX_ORIGINAL_SIZE}, got {}",
+                    m.original_size
+                ));
+            }
+            MAX_PIECE
+        }
+        other => {
+            return Err(format!(
+                "unsupported manifest version {other}, expected {VERSION_1} or {VERSION_2}"
+            ));
+        }
+    };
     if m.total_size == 0 {
         return Err("empty file is refused (total_size must be > 0)".into());
     }
-    if m.piece_size == 0 || (m.piece_size as usize) > MAX_PIECE {
+    if m.piece_size == 0 || (m.piece_size as usize) > max_piece {
         return Err(format!(
-            "piece_size must be in 1..={MAX_PIECE}, got {}",
-            m.piece_size
+            "piece_size must be in 1..={max_piece} for version {}, got {}",
+            m.version, m.piece_size
         ));
     }
     if m.total == 0 || m.total > MAX_PIECES {
@@ -346,8 +421,16 @@ pub fn validate_manifest(m: &Manifest) -> Result<(), String> {
 
 /// Verifies raw piece payloads in order `0..manifest.total` against `manifest`:
 /// checks manifest invariants, exact piece count, exact piece sizes, every leaf hash,
-/// the Merkle root, total length, and whole-file SHA-256.
+/// the Merkle root and stored length, then decodes (version 2) and checks the original file's
+/// length and SHA-256. Returns the original file.
 pub fn verify_raw_pieces(manifest: &Manifest, pieces: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let stored = verify_stored_pieces(manifest, pieces)?;
+    decode_stored(manifest, stored)
+}
+
+/// Verifies raw piece payloads against `manifest` (count, sizes, every leaf, the Merkle root,
+/// stored length) and returns the joined STORED bytes, not yet decoded.
+pub fn verify_stored_pieces(manifest: &Manifest, pieces: &[&[u8]]) -> Result<Vec<u8>, String> {
     validate_manifest(manifest)?;
     if pieces.len() != manifest.total as usize {
         return Err(format!(
@@ -398,7 +481,45 @@ pub fn verify_raw_pieces(manifest: &Manifest, pieces: &[&[u8]]) -> Result<Vec<u8
         ));
     }
 
-    let computed_sha = sha256(&assembled);
+    Ok(assembled)
+}
+
+/// Decompresses a zstd stream, refusing to produce more than `cap` bytes (zip-bomb guard).
+/// Nothing is allocated up front from `cap`: output grows as it is decoded and decoding stops
+/// one byte past the cap.
+pub fn zstd_decompress_capped(stored: &[u8], cap: u64) -> Result<Vec<u8>, String> {
+    let decoder = zstd::stream::read::Decoder::new(stored).map_err(|e| format!("zstd: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zstd decompression failed: {e}"))?;
+    if out.len() as u64 > cap {
+        return Err(format!(
+            "zstd stream decompresses to more than original_size ({cap} bytes): refused"
+        ));
+    }
+    Ok(out)
+}
+
+/// Turns verified STORED bytes back into the original file: decodes `encoding` (zstd output is
+/// capped at `original_size`), then checks the length against `original_size` and the SHA-256
+/// against `file_sha256`.
+pub fn decode_stored(manifest: &Manifest, stored: Vec<u8>) -> Result<Vec<u8>, String> {
+    let original = match manifest.encoding {
+        ENCODING_NONE => stored,
+        ENCODING_ZSTD => zstd_decompress_capped(&stored, manifest.original_size)?,
+        other => return Err(format!("unknown encoding {other}")),
+    };
+    if original.len() as u64 != manifest.original_size {
+        return Err(format!(
+            "decoded size {} does not match manifest original_size {}",
+            original.len(),
+            manifest.original_size
+        ));
+    }
+
+    let computed_sha = sha256(&original);
     if computed_sha != manifest.file_sha256 {
         return Err(format!(
             "file SHA-256 mismatch: computed {}, manifest has {}",
@@ -407,12 +528,18 @@ pub fn verify_raw_pieces(manifest: &Manifest, pieces: &[&[u8]]) -> Result<Vec<u8
         ));
     }
 
-    Ok(assembled)
+    Ok(original)
 }
 
 /// Verifies decoded `Piece` instructions in order `0..manifest.total` against `manifest` and
-/// returns the verified raw file bytes.
+/// returns the verified original file bytes (decoded for version 2 zstd files).
 pub fn verify_and_reassemble(manifest: &Manifest, pieces: &[PieceData]) -> Result<Vec<u8>, String> {
+    let stored = verify_and_reassemble_stored(manifest, pieces)?;
+    decode_stored(manifest, stored)
+}
+
+/// Like [`verify_and_reassemble`], but returns the verified STORED bytes (not yet decoded).
+pub fn verify_and_reassemble_stored(manifest: &Manifest, pieces: &[PieceData]) -> Result<Vec<u8>, String> {
     validate_manifest(manifest)?;
     if pieces.len() != manifest.total as usize {
         return Err(format!(
@@ -446,23 +573,20 @@ pub fn verify_and_reassemble(manifest: &Manifest, pieces: &[PieceData]) -> Resul
         validate_piece(piece.index, piece.total, &piece.data)?;
         raw_slices.push(piece.data.as_slice());
     }
-    verify_raw_pieces(manifest, &raw_slices)
+    verify_stored_pieces(manifest, &raw_slices)
 }
 
-/// Re-verifies cached assembled bytes against `expected_root`, `expected_file_sha256`,
-/// `expected_total_size`, and `piece_size`.
+/// Re-verifies cached STORED bytes against `expected_root`, `expected_total_size` (stored
+/// length) and `piece_size`: the length and the full Merkle root. The caller then runs
+/// [`decode_stored`], which checks the original length and SHA-256.
 pub fn verify_cached_bytes(
     bytes: &[u8],
     expected_root: &[u8; 32],
-    expected_file_sha256: &[u8; 32],
     expected_total_size: u64,
     piece_size: u32,
 ) -> Result<(), String> {
     if bytes.is_empty() || bytes.len() as u64 != expected_total_size {
         return Err("cached byte length mismatch".into());
-    }
-    if sha256(bytes) != *expected_file_sha256 {
-        return Err("cached file SHA-256 mismatch".into());
     }
     let pieces = chunk_bytes(bytes, piece_size)?;
     let mut leaves = Vec::with_capacity(pieces.len());
@@ -763,6 +887,13 @@ pub fn decode_instruction_borsh(bytes: &[u8]) -> Result<Instruction, String> {
             for _ in 0..tx_count {
                 piece_txs.push(r.read_fixed_32()?);
             }
+            // The version byte picks the layout: version 2 appends `encoding, original_size`;
+            // any other version is read as version 1 and refused by `validate_manifest`.
+            let (encoding, original_size) = if version == VERSION_2 {
+                (r.read_u8()?, r.read_u64()?)
+            } else {
+                (ENCODING_NONE, total_size)
+            };
             Instruction::Manifest(Manifest {
                 version,
                 root,
@@ -773,6 +904,8 @@ pub fn decode_instruction_borsh(bytes: &[u8]) -> Result<Instruction, String> {
                 filename,
                 mime,
                 piece_txs,
+                encoding,
+                original_size,
             })
         }
         other => {
@@ -821,6 +954,10 @@ pub fn encode_instruction_borsh(ix: &Instruction) -> Vec<u8> {
             out.extend_from_slice(&(m.piece_txs.len() as u32).to_le_bytes());
             for tx in &m.piece_txs {
                 out.extend_from_slice(tx);
+            }
+            if m.version == VERSION_2 {
+                out.push(m.encoding);
+                out.extend_from_slice(&m.original_size.to_le_bytes());
             }
         }
     }
@@ -894,18 +1031,45 @@ pub fn decode_public_root_call(raw_tx: &[u8]) -> Result<([u8; 32], Vec<u8>), Str
     Ok((program, message))
 }
 
-/// Decodes a Borsh `LeeTransaction` and returns its lez-chunk `Instruction`, after checking it is
-/// public and its root call goes to `expected_program`.
-pub fn decode_public_tx_instruction(raw_tx: &[u8], expected_program: &[u8; 32]) -> Result<Instruction, String> {
+/// Decodes a Borsh `LeeTransaction` and returns its lez-chunk `Instruction` and the program it
+/// calls, after checking it is public and its root call goes to one of `accepted_programs`.
+pub fn decode_public_tx_instruction(
+    raw_tx: &[u8],
+    accepted_programs: &[[u8; 32]],
+) -> Result<(Instruction, [u8; 32]), String> {
     let (program, message) = decode_public_root_call(raw_tx)?;
-    if program != *expected_program {
+    if !accepted_programs.contains(&program) {
+        let expected: Vec<String> = accepted_programs.iter().map(base58_encode_32).collect();
         return Err(format!(
             "transaction calls program {}, expected {}",
             base58_encode_32(&program),
-            base58_encode_32(expected_program)
+            if expected.is_empty() { "a configured lez-chunk program".to_owned() } else { expected.join(" or ") }
         ));
     }
-    decode_instruction_borsh(&message)
+    Ok((decode_instruction_borsh(&message)?, program))
+}
+
+/// Parses the accepted lez-chunk program ids (base58) into bytes, refusing an empty list or any
+/// id that is not a 32-byte base58 account id. Duplicates are dropped.
+pub fn parse_program_ids<S: AsRef<str>>(program_ids: &[S]) -> Result<Vec<[u8; 32]>, String> {
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(program_ids.len());
+    for id in program_ids {
+        let clean = id.as_ref().trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let bytes = base58_decode_32(clean)
+            .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
+        if !out.contains(&bytes) {
+            out.push(bytes);
+        }
+    }
+    if out.is_empty() {
+        return Err(lez_check_err(
+            "no lez-chunk program id is configured on this network profile or LNS record",
+        ));
+    }
+    Ok(out)
 }
 
 /// Standard base64 (RFC 4648, `=` padding), as LEZ's RPC sends a transaction.
@@ -985,9 +1149,13 @@ pub fn encode_public_tx_borsh(sender: [u8; 32], program: [u8; 32], _nonce: u128,
 
 // ── JSON-RPC `getTransaction` Response Parsing ──────────────────────────────
 
-/// Extracts the lez-chunk `Instruction` from a `getTransaction` result: LEZ v0.4.1 answers
-/// `[<base64 Borsh LeeTransaction>, <block id>]`, or `null` for an unknown transaction.
-pub fn extract_instruction_from_rpc_result(result: &Value, expected_program: &[u8; 32]) -> Result<Instruction, String> {
+/// Extracts the lez-chunk `Instruction` (and the program it calls) from a `getTransaction`
+/// result: LEZ v0.4.1 answers `[<base64 Borsh LeeTransaction>, <block id>]`, or `null` for an
+/// unknown transaction.
+pub fn extract_instruction_from_rpc_result(
+    result: &Value,
+    accepted_programs: &[[u8; 32]],
+) -> Result<(Instruction, [u8; 32]), String> {
     if result.is_null() {
         return Err("transaction not found on LEZ".into());
     }
@@ -998,20 +1166,21 @@ pub fn extract_instruction_from_rpc_result(result: &Value, expected_program: &[u
     }
     arr[1].as_u64().ok_or("getTransaction's block id is not a number")?;
     let raw = base64_decode(text)?;
-    decode_public_tx_instruction(&raw, expected_program)
+    decode_public_tx_instruction(&raw, accepted_programs)
 }
 
 // ── LEZ JSON-RPC Client & Full Fetch-and-Verify Pipeline ────────────────────
 
 /// Transport abstraction for fetching a decoded `lez-chunk` transaction instruction by its
 /// 64-hex LEZ transaction hash. Implemented by `LezChunkClient` over JSON-RPC and by in-memory
-/// fakes in unit tests (no network required).
+/// fakes in unit tests (no network required). The transaction must call one of
+/// `accepted_programs`; the program it calls is returned with the instruction.
 pub trait LezTxFetcher: Sync {
     fn fetch_tx_instruction(
         &self,
         tx_hash_hex: &str,
-        expected_program: &[u8; 32],
-    ) -> Result<Instruction, String>;
+        accepted_programs: &[[u8; 32]],
+    ) -> Result<(Instruction, [u8; 32]), String>;
 }
 
 #[derive(Clone)]
@@ -1024,32 +1193,21 @@ impl LezTxFetcher for LezChunkClient {
     fn fetch_tx_instruction(
         &self,
         tx_hash_hex: &str,
-        expected_program: &[u8; 32],
-    ) -> Result<Instruction, String> {
-        LezChunkClient::fetch_tx_instruction(self, tx_hash_hex, expected_program)
+        accepted_programs: &[[u8; 32]],
+    ) -> Result<(Instruction, [u8; 32]), String> {
+        LezChunkClient::fetch_tx_instruction(self, tx_hash_hex, accepted_programs)
     }
 }
 
-/// Fetches ONLY the manifest transaction for `handle_hex` and returns its validated `total_size`
-/// without downloading any piece transactions (used for media size probes).
-pub fn probe_manifest_size_with_fetcher<F: LezTxFetcher>(
+/// Fetches and validates the manifest transaction `handle` (any program in `accepted`); returns
+/// the manifest and the program it was sent to.
+fn fetch_manifest<F: LezTxFetcher>(
     fetcher: &F,
-    handle_hex: &str,
-    program_id: &str,
-) -> Result<u64, String> {
-    let handle = handle_hex.trim().to_ascii_lowercase();
-    hex_decode_32(&handle)
-        .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
-    let clean_program = program_id.trim();
-    if clean_program.is_empty() {
-        return Err(lez_check_err(
-            "no lez-chunk program id is configured on this network profile or LNS record",
-        ));
-    }
-    let expected_program = base58_decode_32(clean_program)
-        .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
-    let manifest_ix = fetcher
-        .fetch_tx_instruction(&handle, &expected_program)
+    handle: &str,
+    accepted: &[[u8; 32]],
+) -> Result<(Manifest, [u8; 32]), String> {
+    let (manifest_ix, program) = fetcher
+        .fetch_tx_instruction(handle, accepted)
         .map_err(lez_check_err)?;
     let manifest = match manifest_ix {
         Instruction::Manifest(m) => m,
@@ -1060,16 +1218,36 @@ pub fn probe_manifest_size_with_fetcher<F: LezTxFetcher>(
         }
     };
     validate_manifest(&manifest).map_err(lez_check_err)?;
-    Ok(manifest.total_size)
+    Ok((manifest, program))
 }
 
-/// Fetches and verifies a `lez-chunk` file through any `LezTxFetcher` (`LezChunkClient` or
-/// in-memory test fake), enforcing browser limits (`<= min(max_bytes, 8 MiB)`,
-/// `<= piece_budget_remaining` pieces, `<= 4` concurrent fetches) and Merkle-root disk caching.
-pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
+/// Fetches ONLY the manifest transaction for `handle_hex` and returns the validated size of the
+/// file (`original_size`: the decoded size for a version 2 zstd file) without downloading any
+/// piece transactions (used for media size probes).
+pub fn probe_manifest_size_with_fetcher<F: LezTxFetcher, S: AsRef<str>>(
     fetcher: &F,
     handle_hex: &str,
-    program_id: &str,
+    program_ids: &[S],
+) -> Result<u64, String> {
+    let handle = handle_hex.trim().to_ascii_lowercase();
+    hex_decode_32(&handle)
+        .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
+    let accepted = parse_program_ids(program_ids)?;
+    let (manifest, _) = fetch_manifest(fetcher, &handle, &accepted)?;
+    Ok(manifest.original_size)
+}
+
+/// Fetches and verifies a `lez-chunk` file (manifest version 1 or 2) through any
+/// `LezTxFetcher` (`LezChunkClient` or in-memory test fake), enforcing browser limits (stored and
+/// original size `<= min(max_bytes, 8 MiB)`, `<= piece_budget_remaining` pieces, `<= 4`
+/// concurrent fetches) and Merkle-root disk caching.
+///
+/// The manifest may be sent to any program in `program_ids`; every piece must be sent to the
+/// same program as the manifest. That program is reported as `program_id`.
+pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher, S: AsRef<str>>(
+    fetcher: &F,
+    handle_hex: &str,
+    program_ids: &[S],
     piece_budget_remaining: usize,
     max_bytes: u64,
     cache: &mut VerifiedDiskCache,
@@ -1078,41 +1256,24 @@ pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
     hex_decode_32(&handle)
         .map_err(|e| lez_check_err(format!("invalid manifest handle: {e}")))?;
 
-    let clean_program = program_id.trim();
-    if clean_program.is_empty() {
-        return Err(lez_check_err(
-            "no lez-chunk program id is configured on this network profile or LNS record",
-        ));
-    }
-    let expected_program = base58_decode_32(clean_program)
-        .map_err(|e| lez_check_err(format!("invalid lez-chunk program id: {e}")))?;
+    let accepted = parse_program_ids(program_ids)?;
 
-    // 1. Fetch & verify manifest transaction
-    let manifest_ix = fetcher
-        .fetch_tx_instruction(&handle, &expected_program)
-        .map_err(lez_check_err)?;
-    let manifest = match manifest_ix {
-        Instruction::Manifest(m) => m,
-        Instruction::Piece { .. } => {
-            return Err(lez_check_err(
-                "handle points to a Piece transaction, expected a Manifest",
-            ));
-        }
-    };
-    validate_manifest(&manifest).map_err(lez_check_err)?;
+    // 1. Fetch & verify manifest transaction (any accepted program)
+    let (manifest, manifest_program) = fetch_manifest(fetcher, &handle, &accepted)?;
+    let program_id = base58_encode_32(&manifest_program);
 
-    // 2. Enforce browser limits BEFORE fetching any pieces
+    // 2. Enforce browser limits BEFORE fetching any pieces: on the stored size and on the
+    //    original (decoded) size.
     let effective_max = max_bytes.min(MAX_BROWSER_FILE_BYTES);
-    if manifest.total_size > MAX_BROWSER_FILE_BYTES {
+    let largest = manifest.total_size.max(manifest.original_size);
+    if largest > MAX_BROWSER_FILE_BYTES {
         return Err(lez_check_err(format!(
-            "file size ({} bytes) exceeds the 8 MiB browser limit",
-            manifest.total_size
+            "file size ({largest} bytes) exceeds the 8 MiB browser limit"
         )));
     }
-    if manifest.total_size > effective_max {
+    if largest > effective_max {
         return Err(lez_check_err(format!(
-            "file size ({} bytes) exceeds the {effective_max}-byte limit",
-            manifest.total_size
+            "file size ({largest} bytes) exceeds the {effective_max}-byte limit"
         )));
     }
     let effective_budget = piece_budget_remaining.min(MAX_BROWSER_PIECES_PER_VIEW);
@@ -1126,25 +1287,29 @@ pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
     let root_hex = hex_encode(&manifest.root);
     let file_sha256_hex = hex_encode(&manifest.file_sha256);
 
-    // 3. Check verified disk cache by Merkle root (re-verifies SHA-256 & Merkle root on read)
-    if let Some(cached_bytes) = cache.get_verified_lez_chunk(
+    // 3. Check verified disk cache by Merkle root: the cache holds the STORED bytes and
+    //    re-verifies length and Merkle root on read; decoding then checks original length and
+    //    SHA-256 exactly as for a fresh fetch.
+    if let Some(cached_stored) = cache.get_verified_lez_chunk(
         &root_hex,
-        &file_sha256_hex,
         manifest.total_size,
         manifest.piece_size,
     ) {
+        let bytes = decode_stored(&manifest, cached_stored).map_err(lez_check_err)?;
         return Ok(VerifiedLezChunk {
             handle,
-            program_id: clean_program.to_owned(),
+            program_id,
             manifest,
             root_hex,
             file_sha256_hex,
-            bytes: cached_bytes,
+            bytes,
             from_cache: true,
         });
     }
 
-    // 4. Fetch all piece transactions with at most 4 RPC calls in flight
+    // 4. Fetch all piece transactions with at most 4 RPC calls in flight; each must be sent to
+    //    the manifest's program.
+    let piece_programs = [manifest_program];
     let expected_root = manifest.root;
     let expected_total = manifest.total;
     let piece_jobs: Vec<(u32, String)> = manifest
@@ -1156,7 +1321,7 @@ pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
 
     let fetched: Vec<Result<PieceData, String>> =
         run_bounded_parallel(piece_jobs, MAX_CONCURRENT_RPC, |(idx, tx_hex)| {
-            let ix = fetcher.fetch_tx_instruction(&tx_hex, &expected_program)?;
+            let (ix, _) = fetcher.fetch_tx_instruction(&tx_hex, &piece_programs)?;
             let piece = PieceData::from_instruction(ix)?;
             if piece.root != expected_root {
                 return Err(format!(
@@ -1186,20 +1351,18 @@ pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher>(
         pieces.push(item.map_err(lez_check_err)?);
     }
 
-    // 5. Verify every leaf, Merkle root, total_size, and whole-file SHA-256
-    let bytes = verify_and_reassemble(&manifest, &pieces).map_err(lez_check_err)?;
+    // 5. Verify every leaf, Merkle root and stored size, then decode (zstd capped at
+    //    original_size) and check the original size and whole-file SHA-256.
+    let stored = verify_and_reassemble_stored(&manifest, &pieces).map_err(lez_check_err)?;
+    drop(pieces);
+    let bytes = decode_stored(&manifest, stored.clone()).map_err(lez_check_err)?;
 
-    // 6. Cache verified bytes by root (best-effort when disk cache is configured)
-    let _ = cache.put_verified_lez_chunk(
-        &bytes,
-        &root_hex,
-        &file_sha256_hex,
-        manifest.piece_size,
-    );
+    // 6. Cache the verified stored bytes by root (best-effort when disk cache is configured)
+    let _ = cache.put_verified_lez_chunk(&stored, &root_hex, manifest.piece_size);
 
     Ok(VerifiedLezChunk {
         handle,
-        program_id: clean_program.to_owned(),
+        program_id,
         manifest,
         root_hex,
         file_sha256_hex,
@@ -1226,12 +1389,13 @@ impl LezChunkClient {
     }
 
     /// Fetches one transaction by 64-hex hash via `getTransaction` `[hash]` and verifies it is
-    /// a public LEZ transaction calling `expected_program` with a valid Borsh `Instruction`.
+    /// a public LEZ transaction calling one of `accepted_programs` with a valid Borsh
+    /// `Instruction`; returns the instruction and the program it calls.
     pub fn fetch_tx_instruction(
         &self,
         tx_hash_hex: &str,
-        expected_program: &[u8; 32],
-    ) -> Result<Instruction, String> {
+        accepted_programs: &[[u8; 32]],
+    ) -> Result<(Instruction, [u8; 32]), String> {
         let clean = tx_hash_hex.trim().to_ascii_lowercase();
         if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid 64-hex transaction handle `{tx_hash_hex}`"));
@@ -1269,34 +1433,34 @@ impl LezChunkClient {
         let result = parsed
             .get("result")
             .ok_or_else(|| "LEZ RPC response missing `result` field".to_string())?;
-        extract_instruction_from_rpc_result(result, expected_program)
+        extract_instruction_from_rpc_result(result, accepted_programs)
     }
 
     /// Probes a `lez-chunk` manifest's declared byte size without downloading any pieces.
     #[allow(dead_code)]
-    pub fn probe_manifest_size(
+    pub fn probe_manifest_size<S: AsRef<str>>(
         &self,
         handle_hex: &str,
-        program_id: &str,
+        program_ids: &[S],
     ) -> Result<u64, String> {
-        probe_manifest_size_with_fetcher(self, handle_hex, program_id)
+        probe_manifest_size_with_fetcher(self, handle_hex, program_ids)
     }
 
     /// Fetches a `lez-chunk` file by its 64-hex manifest handle, verifies every manifest and piece
     /// invariant (public tx, `to.program_account_id`, Merkle leaves & root, `total_size`, whole-file
     /// SHA-256), enforces browser limits (`<= 8 MiB`, `<= piece_budget_remaining` pieces, `<= 4`
     /// concurrent RPC calls), and caches verified bytes by `root`.
-    pub fn fetch_and_verify(
+    pub fn fetch_and_verify<S: AsRef<str>>(
         &self,
         handle_hex: &str,
-        program_id: &str,
+        program_ids: &[S],
         piece_budget_remaining: usize,
         cache: &mut VerifiedDiskCache,
     ) -> Result<VerifiedLezChunk, String> {
         fetch_and_verify_with_fetcher(
             self,
             handle_hex,
-            program_id,
+            program_ids,
             piece_budget_remaining,
             MAX_BROWSER_FILE_BYTES,
             cache,
@@ -1334,7 +1498,7 @@ mod tests {
             .map(|i| sha256(format!("piece-tx-{i}-{}", hex_encode(&bundle.root)).as_bytes()))
             .collect();
         let manifest = Manifest {
-            version: FORMAT_VERSION,
+            version: VERSION_1,
             root: bundle.root,
             total_size: bundle.total_size,
             piece_size: bundle.piece_size,
@@ -1343,6 +1507,8 @@ mod tests {
             filename: filename.to_owned(),
             mime: mime.to_owned(),
             piece_txs,
+            encoding: ENCODING_NONE,
+            original_size: bundle.total_size,
         };
         (manifest, pieces)
     }
@@ -1493,16 +1659,22 @@ mod tests {
         let ix = Instruction::Manifest(manifest);
 
         let good_tx = encode_public_tx_borsh(sender, good_prog, 7, &ix);
-        assert_eq!(decode_public_tx_instruction(&good_tx, &good_prog).unwrap(), ix);
+        assert_eq!(decode_public_tx_instruction(&good_tx, &[good_prog]).unwrap(), (ix.clone(), good_prog));
+        // Any program in the accepted list is fine; the one called is reported.
+        assert_eq!(
+            decode_public_tx_instruction(&good_tx, &[other_prog, good_prog]).unwrap(),
+            (ix, good_prog)
+        );
 
         // Wrong program rejected
-        let err_prog = decode_public_tx_instruction(&good_tx, &other_prog).unwrap_err();
+        let err_prog = decode_public_tx_instruction(&good_tx, &[other_prog]).unwrap_err();
         assert!(err_prog.contains("calls program"), "{err_prog}");
+        assert!(decode_public_tx_instruction(&good_tx, &[]).is_err());
 
         // Non-public transaction variant rejected
         let mut priv_tx = good_tx.clone();
         priv_tx[0] = 1;
-        let err_priv = decode_public_tx_instruction(&priv_tx, &good_prog).unwrap_err();
+        let err_priv = decode_public_tx_instruction(&priv_tx, &[good_prog]).unwrap_err();
         assert!(err_priv.contains("not a public LEZ transaction"), "{err_priv}");
     }
 
@@ -1627,6 +1799,7 @@ mod tests {
         big_manifest.piece_size = 65_536;
         big_manifest.total = 129;
         big_manifest.total_size = MAX_BROWSER_FILE_BYTES + 1;
+        big_manifest.original_size = MAX_BROWSER_FILE_BYTES + 1;
         big_manifest.piece_txs = vec![[1u8; 32]; 129];
         let big_tx = encode_public_tx_borsh(sender, prog_bytes, 50, &Instruction::Manifest(big_manifest));
         txs.insert(big_handle.clone(), json!([base64_encode(&big_tx), 101]));
@@ -1665,7 +1838,7 @@ mod tests {
 
         // 1. First fetch verifies all 10 pieces & caches by root; peak RPC <= 4
         let v1 = client
-            .fetch_and_verify(&manifest_handle, TESTNET_LEZ_CHUNK_PROGRAM, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .fetch_and_verify(&manifest_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap();
         assert_eq!(v1.bytes, payload);
         assert!(!v1.from_cache);
@@ -1674,7 +1847,7 @@ mod tests {
 
         // 2. Second fetch hits root cache (only 1 RPC for manifest, 0 for pieces!)
         let v2 = client
-            .fetch_and_verify(&manifest_handle, TESTNET_LEZ_CHUNK_PROGRAM, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .fetch_and_verify(&manifest_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap();
         assert_eq!(v2.bytes, payload);
         assert!(v2.from_cache);
@@ -1684,7 +1857,7 @@ mod tests {
         let cached_path = dir.join(format!("lezchunk-{}.bin", v1.root_hex));
         std::fs::write(&cached_path, vec![0x99u8; payload.len()]).unwrap();
         let v3 = client
-            .fetch_and_verify(&manifest_handle, TESTNET_LEZ_CHUNK_PROGRAM, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .fetch_and_verify(&manifest_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap();
         assert_eq!(v3.bytes, payload);
         assert!(!v3.from_cache);
@@ -1692,7 +1865,7 @@ mod tests {
         // 4. Oversize (> 8 MiB) rejected before fetching pieces
         let calls_before_big = calls.load(Ordering::SeqCst);
         let big_err = client
-            .fetch_and_verify(&big_handle, TESTNET_LEZ_CHUNK_PROGRAM, MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .fetch_and_verify(&big_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap_err();
         assert!(big_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{big_err}");
         assert!(big_err.contains("8 MiB"), "{big_err}");
@@ -1700,7 +1873,7 @@ mod tests {
 
         // 5. Piece budget exhausted rejected before fetching pieces
         let budget_err = client
-            .fetch_and_verify(&manifest_handle, TESTNET_LEZ_CHUNK_PROGRAM, 5, &mut cache)
+            .fetch_and_verify(&manifest_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], 5, &mut cache)
             .unwrap_err();
         assert!(budget_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{budget_err}");
         assert!(budget_err.contains("128-piece"), "{budget_err}");
@@ -1709,7 +1882,7 @@ mod tests {
         let dir2 = dir.join("fresh");
         let mut cache2 = VerifiedDiskCache::new(&dir2).unwrap();
         let bad_err = client
-            .fetch_and_verify(&bad_handle, TESTNET_LEZ_CHUNK_PROGRAM, MAX_BROWSER_PIECES_PER_VIEW, &mut cache2)
+            .fetch_and_verify(&bad_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache2)
             .unwrap_err();
         assert!(bad_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{bad_err}");
         assert!(bad_err.contains("Merkle root mismatch"), "{bad_err}");
@@ -1733,16 +1906,18 @@ mod tests {
         let root = hex_decode_32("1bb75c3fd7dd29c2338ffb3ff425a97cc22aad9e980c3c81ef31d7fca62a6927").unwrap();
         let piece_hash = "28522367745d78f45103af429a8f00aec0bc2bf9bfec7429f6ecd6b7bf1ca168";
 
-        let Instruction::Manifest(m) = extract_instruction_from_rpc_result(&read("582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"), &program).unwrap() else {
+        let (Instruction::Manifest(m), called) = extract_instruction_from_rpc_result(&read("582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"), &[program]).unwrap() else {
             panic!("expected the manifest")
         };
+        assert_eq!(called, program);
         assert_eq!((m.version, m.root, m.total_size, m.piece_size, m.total), (1, root, 1297, 65536, 1));
+        assert_eq!((m.encoding, m.original_size), (ENCODING_NONE, 1297));
         assert_eq!(m.file_sha256, sha256(&html));
         assert_eq!((m.filename.as_str(), m.mime.as_str()), ("chunktech-index.html", "text/html"));
         assert_eq!(m.piece_txs, vec![hex_decode_32(piece_hash).unwrap()]);
 
         let piece_result = read(piece_hash);
-        let ix = extract_instruction_from_rpc_result(&piece_result, &program).unwrap();
+        let (ix, _) = extract_instruction_from_rpc_result(&piece_result, &[program]).unwrap();
         let piece = PieceData::from_instruction(ix).unwrap();
         assert_eq!((piece.root, piece.index, piece.total), (root, 0, 1));
         assert_eq!(piece.data, html);
@@ -1751,16 +1926,18 @@ mod tests {
         // Another program id: refused.
         let mut other = program;
         other[0] ^= 1;
-        assert!(extract_instruction_from_rpc_result(&piece_result, &other).unwrap_err().contains("expected"));
+        assert!(extract_instruction_from_rpc_result(&piece_result, &[other]).unwrap_err().contains("expected"));
+        // The live format 1 file still reads with a second (future format 2) program listed.
+        assert!(extract_instruction_from_rpc_result(&piece_result, &[other, program]).is_ok());
         // Truncated payload: refused.
         let text = piece_result[0].as_str().unwrap();
         let raw = base64_decode(text).unwrap();
         let cut = json!([base64_encode(&raw[..raw.len() / 2]), 3643]);
-        assert!(extract_instruction_from_rpc_result(&cut, &program).is_err());
+        assert!(extract_instruction_from_rpc_result(&cut, &[program]).is_err());
         // Not the real shape: refused.
-        assert!(extract_instruction_from_rpc_result(&json!({"transaction": text}), &program).is_err());
-        assert!(extract_instruction_from_rpc_result(&json!([text]), &program).is_err());
-        assert!(extract_instruction_from_rpc_result(&Value::Null, &program).unwrap_err().contains("not found"));
+        assert!(extract_instruction_from_rpc_result(&json!({"transaction": text}), &[program]).is_err());
+        assert!(extract_instruction_from_rpc_result(&json!([text]), &[program]).is_err());
+        assert!(extract_instruction_from_rpc_result(&Value::Null, &[program]).unwrap_err().contains("not found"));
         // base64 round trip.
         assert_eq!(base64_encode(&raw), text);
     }
@@ -1808,10 +1985,10 @@ mod tests {
             fn fetch_tx_instruction(
                 &self,
                 tx_hash_hex: &str,
-                _expected_program: &[u8; 32],
-            ) -> Result<Instruction, String> {
+                accepted_programs: &[[u8; 32]],
+            ) -> Result<(Instruction, [u8; 32]), String> {
                 if tx_hash_hex == self.manifest_handle {
-                    Ok(Instruction::Manifest(self.manifest.clone()))
+                    Ok((Instruction::Manifest(self.manifest.clone()), accepted_programs[0]))
                 } else {
                     panic!("probe_manifest_size must not fetch piece tx {tx_hash_hex}");
                 }
@@ -1822,7 +1999,7 @@ mod tests {
         let bundle = build_bundle(payload, 65_536).unwrap();
         let manifest_handle = hex_encode(&sha256(b"probe-manifest"));
         let manifest = Manifest {
-            version: FORMAT_VERSION,
+            version: VERSION_1,
             root: bundle.root,
             total_size: bundle.total_size,
             piece_size: bundle.piece_size,
@@ -1831,14 +2008,450 @@ mod tests {
             filename: "clip.mp4".to_owned(),
             mime: "video/mp4".to_owned(),
             piece_txs: vec![sha256(b"piece-0-should-not-be-fetched")],
+            encoding: ENCODING_NONE,
+            original_size: bundle.total_size,
         };
         let fetcher = ManifestOnlyFetcher {
             manifest_handle: manifest_handle.clone(),
             manifest,
         };
         let prog = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
-        let sz = probe_manifest_size_with_fetcher(&fetcher, &manifest_handle, prog).unwrap();
+        let sz = probe_manifest_size_with_fetcher(&fetcher, &manifest_handle, &[prog]).unwrap();
         assert_eq!(sz, payload.len() as u64);
+
+        // A format 2 zstd file reports its original (decoded) size, not the stored size.
+        let mut v2 = fetcher.manifest.clone();
+        v2.version = VERSION_2;
+        v2.encoding = ENCODING_ZSTD;
+        v2.original_size = 5_000;
+        let fetcher_v2 = ManifestOnlyFetcher { manifest_handle: manifest_handle.clone(), manifest: v2 };
+        assert_eq!(probe_manifest_size_with_fetcher(&fetcher_v2, &manifest_handle, &[prog]).unwrap(), 5_000);
+        let none: [&str; 0] = [];
+        assert!(probe_manifest_size_with_fetcher(&fetcher_v2, &manifest_handle, &none).is_err());
     }
 
+    // ── Format version 2 (zstd + bigger pieces) ─────────────────────────────────
+
+    /// The mock transaction hashes `vectors.json` puts in its manifests.
+    fn mock_txs(n: u32) -> Vec<[u8; 32]> {
+        (0..n).map(|i| sha256(format!("mock-tx-{i}").as_bytes())).collect()
+    }
+
+    /// Deterministic incompressible bytes (xorshift64).
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A format 2 file: `original` stored as is (encoding 0) or as one zstd stream (encoding 1).
+    fn make_v2(original: &[u8], encoding: u8, piece_size: u32, filename: &str, mime: &str) -> (Manifest, Vec<PieceData>) {
+        let stored = match encoding {
+            ENCODING_ZSTD => zstd::bulk::compress(original, 19).unwrap(),
+            _ => original.to_vec(),
+        };
+        let (mut m, pieces) = make_manifest_and_pieces(&stored, piece_size, filename, mime);
+        m.version = VERSION_2;
+        m.encoding = encoding;
+        m.original_size = original.len() as u64;
+        m.file_sha256 = sha256(original);
+        (m, pieces)
+    }
+
+    fn vector_bytes(v: &Value) -> Vec<u8> {
+        if let Some(hex) = v["data_hex"].as_str() {
+            hex_decode(hex).unwrap()
+        } else {
+            pattern_mod251(v["size"].as_u64().unwrap() as usize)
+        }
+    }
+
+    #[test]
+    fn v1_manifest_vectors_decode_byte_for_byte() {
+        let root_val: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let list = root_val["v1_manifests"].as_array().expect("v1_manifests");
+        assert!(!list.is_empty());
+        for mv in list {
+            let name = mv["vector"].as_str().unwrap();
+            let v = root_val["vectors"].as_array().unwrap().iter().find(|v| v["name"] == name).unwrap();
+            let data = vector_bytes(v);
+            let bundle = build_bundle(&data, v["piece_size"].as_u64().unwrap() as u32).unwrap();
+            let expected = Manifest {
+                version: VERSION_1,
+                root: bundle.root,
+                total_size: bundle.total_size,
+                piece_size: bundle.piece_size,
+                total: bundle.total,
+                file_sha256: bundle.file_sha256,
+                filename: "sample.bin".into(),
+                mime: "application/octet-stream".into(),
+                piece_txs: mock_txs(bundle.total),
+                encoding: ENCODING_NONE,
+                original_size: bundle.total_size,
+            };
+            let bytes = hex_decode(mv["manifest_hex"].as_str().unwrap()).unwrap();
+            let Instruction::Manifest(m) = decode_instruction_borsh(&bytes).unwrap() else { panic!("{name}") };
+            assert_eq!(m, expected, "{name}");
+            validate_manifest(&m).unwrap();
+            assert_eq!(encode_instruction_borsh(&Instruction::Manifest(m)), bytes, "{name}");
+            // A version 1 manifest followed by version 2 fields is refused (trailing bytes).
+            let mut extra = bytes.clone();
+            extra.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(decode_instruction_borsh(&extra).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn v2_vectors_decode_verify_and_decompress() {
+        let root_val: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let list = root_val["v2_vectors"].as_array().expect("v2_vectors");
+        assert!(list.iter().any(|v| v["encoding"] == 1), "a zstd vector");
+        assert!(list.iter().any(|v| v["encoding"] == 0), "a raw vector");
+        for v in list {
+            let name = v["name"].as_str().unwrap();
+            let original = hex_decode(v["original_hex"].as_str().unwrap()).unwrap();
+            let stored = hex_decode(v["stored_hex"].as_str().unwrap()).unwrap();
+            let piece_size = v["piece_size"].as_u64().unwrap() as u32;
+            let bundle = build_bundle(&stored, piece_size).unwrap();
+            assert_eq!(u64::from(bundle.total), v["expected_total"].as_u64().unwrap(), "{name}");
+            assert_eq!(hex_encode(&bundle.root), v["root"].as_str().unwrap(), "{name}");
+            let want_leaves: Vec<String> =
+                v["leaves"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect();
+            assert_eq!(bundle.leaves.iter().map(|l| hex_encode(l)).collect::<Vec<_>>(), want_leaves, "{name}");
+
+            // The manifest bytes decode to the fields of SPEC.md version 2 and re-encode identically.
+            let bytes = hex_decode(v["manifest_hex"].as_str().unwrap()).unwrap();
+            let Instruction::Manifest(m) = decode_instruction_borsh(&bytes).unwrap() else { panic!("{name}") };
+            let expected = Manifest {
+                version: VERSION_2,
+                root: bundle.root,
+                total_size: v["total_size"].as_u64().unwrap(),
+                piece_size,
+                total: bundle.total,
+                file_sha256: hex_decode_32(v["file_sha256"].as_str().unwrap()).unwrap(),
+                filename: v["filename"].as_str().unwrap().to_owned(),
+                mime: v["mime"].as_str().unwrap().to_owned(),
+                piece_txs: mock_txs(bundle.total),
+                encoding: v["encoding"].as_u64().unwrap() as u8,
+                original_size: v["original_size"].as_u64().unwrap(),
+            };
+            assert_eq!(m, expected, "{name}");
+            assert_eq!(encode_instruction_borsh(&Instruction::Manifest(m.clone())), bytes, "{name}");
+            validate_manifest(&m).unwrap();
+
+            // Readers get the original file back.
+            let pieces: Vec<PieceData> = chunk_bytes(&stored, piece_size)
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, d)| PieceData { root: bundle.root, index: i as u32, total: bundle.total, data: d.to_vec() })
+                .collect();
+            assert_eq!(verify_and_reassemble(&m, &pieces).unwrap(), original, "{name}");
+
+            // Wrong file SHA-256: refused.
+            let mut wrong_sha = m.clone();
+            wrong_sha.file_sha256[0] ^= 1;
+            assert!(verify_and_reassemble(&wrong_sha, &pieces).unwrap_err().contains("SHA-256"), "{name}");
+            // Corrupted piece: refused at the Merkle root, before any decompression.
+            let mut flipped = pieces.clone();
+            flipped[0].data[0] ^= 1;
+            assert!(verify_and_reassemble(&m, &flipped).unwrap_err().contains("Merkle root mismatch"), "{name}");
+            if m.encoding == ENCODING_ZSTD {
+                // Wrong original_size, too small: the decoder stops at the cap and refuses.
+                let mut small = m.clone();
+                small.original_size -= 1;
+                let err = verify_and_reassemble(&small, &pieces).unwrap_err();
+                assert!(err.contains("more than original_size"), "{name}: {err}");
+                // Wrong original_size, too big: the length check refuses.
+                let mut big = m.clone();
+                big.original_size += 1;
+                assert!(verify_and_reassemble(&big, &pieces).unwrap_err().contains("decoded size"), "{name}");
+            } else {
+                // Encoding 0 must declare original_size == total_size.
+                let mut odd = m.clone();
+                odd.original_size += 1;
+                assert!(validate_manifest(&odd).is_err(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn zip_bomb_is_refused_without_allocating_original_size() {
+        // 8 MiB of zeros compresses to a few hundred bytes.
+        let bomb = zstd::bulk::compress(&vec![0u8; 8 << 20], 19).unwrap();
+        assert!(bomb.len() < 4096, "8 MiB of zeros compresses to {} bytes", bomb.len());
+        let err = zstd_decompress_capped(&bomb, 1000).unwrap_err();
+        assert!(err.contains("more than original_size"), "{err}");
+        assert_eq!(zstd_decompress_capped(&bomb, 8 << 20).unwrap().len(), 8 << 20);
+        assert!(zstd_decompress_capped(b"not zstd", 100).is_err());
+        // A cap of 2^32 is never preallocated: a tiny stream with a huge cap is fine.
+        let tiny = zstd::bulk::compress(b"hello", 19).unwrap();
+        assert_eq!(zstd_decompress_capped(&tiny, MAX_ORIGINAL_SIZE).unwrap(), b"hello");
+
+        // Through the reader: a manifest claiming 1,000 bytes for the bomb is refused, with every
+        // piece and the root over the stored bytes checked first (they are valid here).
+        let (mut m, pieces) = make_manifest_and_pieces(&bomb, 64, "bomb.bin", "application/octet-stream");
+        m.version = VERSION_2;
+        m.encoding = ENCODING_ZSTD;
+        m.original_size = 1000;
+        m.file_sha256 = [0u8; 32];
+        validate_manifest(&m).unwrap();
+        assert!(verify_and_reassemble_stored(&m, &pieces).is_ok());
+        let err = verify_and_reassemble(&m, &pieces).unwrap_err();
+        assert!(err.contains("more than original_size"), "{err}");
+    }
+
+    #[test]
+    fn unknown_version_and_encoding_are_refused() {
+        let (m, pieces) = make_v2(&pattern_mod251(1000), ENCODING_NONE, 100, "f", "m");
+        validate_manifest(&m).unwrap();
+        assert_eq!(verify_and_reassemble(&m, &pieces).unwrap(), pattern_mod251(1000));
+
+        for version in [0u8, 3, 255] {
+            let mut x = m.clone();
+            x.version = version;
+            x.encoding = ENCODING_NONE;
+            x.original_size = x.total_size;
+            let err = validate_manifest(&x).unwrap_err();
+            assert!(err.contains("unsupported manifest version"), "{version}: {err}");
+            assert!(verify_and_reassemble(&x, &pieces).is_err());
+            // On the wire: decodes with the version 1 layout, then is refused.
+            let wire = encode_instruction_borsh(&Instruction::Manifest(x.clone()));
+            let Instruction::Manifest(back) = decode_instruction_borsh(&wire).unwrap() else { panic!() };
+            assert!(validate_manifest(&back).is_err());
+        }
+        for encoding in [2u8, 3, 255] {
+            let mut x = m.clone();
+            x.encoding = encoding;
+            let err = validate_manifest(&x).unwrap_err();
+            assert!(err.contains("unknown encoding"), "{encoding}: {err}");
+            let wire = encode_instruction_borsh(&Instruction::Manifest(x.clone()));
+            let Instruction::Manifest(back) = decode_instruction_borsh(&wire).unwrap() else { panic!() };
+            assert_eq!(back.encoding, encoding);
+            assert!(validate_manifest(&back).is_err());
+            assert!(verify_and_reassemble(&x, &pieces).is_err());
+        }
+        // A version 1 manifest cannot carry an encoding.
+        let mut x = m.clone();
+        x.version = VERSION_1;
+        validate_manifest(&x).unwrap();
+        x.encoding = ENCODING_ZSTD;
+        assert!(validate_manifest(&x).is_err());
+        // original_size bounds in version 2.
+        let mut z = m.clone();
+        z.encoding = ENCODING_ZSTD;
+        z.original_size = 0;
+        assert!(validate_manifest(&z).is_err());
+        z.original_size = MAX_ORIGINAL_SIZE + 1;
+        assert!(validate_manifest(&z).is_err());
+        z.original_size = MAX_ORIGINAL_SIZE;
+        validate_manifest(&z).unwrap();
+    }
+
+    #[test]
+    fn piece_size_caps_are_64_kib_in_v1_and_448_kib_in_v2() {
+        assert_eq!(MAX_PIECE, 448 * 1024);
+        assert_eq!(MAX_PIECE_V1, 64 * 1024);
+        let data = noise(MAX_PIECE + 10, 7);
+        let (v2, pieces) = make_v2(&data, ENCODING_NONE, MAX_PIECE as u32, "big.bin", "application/octet-stream");
+        assert_eq!(v2.total, 2);
+        assert_eq!(verify_and_reassemble(&v2, &pieces).unwrap(), data);
+        // The same pieces under a version 1 manifest: refused (piece_size over 64 KiB).
+        let mut v1 = v2.clone();
+        v1.version = VERSION_1;
+        assert!(validate_manifest(&v1).unwrap_err().contains("piece_size"));
+        assert!(verify_and_reassemble(&v1, &pieces).is_err());
+        // Over 448 KiB: refused in a manifest and in a piece.
+        let mut over = v2.clone();
+        over.piece_size = MAX_PIECE as u32 + 1;
+        assert!(validate_manifest(&over).is_err());
+        assert!(validate_piece(0, 1, &vec![1u8; MAX_PIECE + 1]).is_err());
+        validate_piece(0, 1, &vec![1u8; MAX_PIECE]).unwrap();
+        // A piece at the cap survives the Borsh and transaction decoders.
+        let ix = Instruction::Piece { root: [9; 32], index: 0, total: 1, data: vec![7; MAX_PIECE] };
+        let prog = base58_decode_32(TESTNET_LEZ_CHUNK_PROGRAM).unwrap();
+        let tx = encode_public_tx_borsh([1; 32], prog, 0, &ix);
+        let rpc = json!([base64_encode(&tx), 1]);
+        assert!(rpc[0].as_str().unwrap().len() < MAX_RPC_RESPONSE_BYTES);
+        assert_eq!(extract_instruction_from_rpc_result(&rpc, &[prog]).unwrap(), (ix, prog));
+        let over_ix = Instruction::Piece { root: [9; 32], index: 0, total: 1, data: vec![7; MAX_PIECE + 1] };
+        assert!(decode_instruction_borsh(&encode_instruction_borsh(&over_ix)).is_err());
+    }
+
+    /// Mock RPC entries for one file: the manifest under `manifest_program`, its pieces under
+    /// `piece_program`.
+    fn file_txs(
+        txs: &mut HashMap<String, Value>,
+        handle: &str,
+        manifest: &Manifest,
+        pieces: &[PieceData],
+        manifest_program: [u8; 32],
+        piece_program: [u8; 32],
+    ) {
+        let sender = [0x33u8; 32];
+        let m_tx = encode_public_tx_borsh(sender, manifest_program, 1, &Instruction::Manifest(manifest.clone()));
+        txs.insert(handle.to_owned(), json!([base64_encode(&m_tx), 200]));
+        for (i, p) in pieces.iter().enumerate() {
+            let ix = Instruction::Piece { root: p.root, index: p.index, total: p.total, data: p.data.clone() };
+            let p_tx = encode_public_tx_borsh(sender, piece_program, 2, &ix);
+            txs.insert(hex_encode(&manifest.piece_txs[i]), json!([base64_encode(&p_tx), 199]));
+        }
+    }
+
+    fn fresh_cache(tag: &str) -> (std::path::PathBuf, VerifiedDiskCache) {
+        let dir = std::env::temp_dir().join(format!(
+            "lns-lezchunk-v2-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cache = VerifiedDiskCache::new(&dir).unwrap();
+        (dir, cache)
+    }
+
+    #[test]
+    fn rpc_reads_v2_zstd_and_big_pieces_and_caches_stored_bytes() {
+        let prog = base58_decode_32(TESTNET_LEZ_CHUNK_PROGRAM).unwrap();
+        let mut txs: HashMap<String, Value> = HashMap::new();
+
+        // 1. zstd HTML (compresses well), two pieces.
+        let html: Vec<u8> = "<p>lez-chunk version 2 stores this paragraph compressed.</p>\n".repeat(200).into_bytes();
+        let (zm, zp) = make_v2(&html, ENCODING_ZSTD, 512, "index.html", "text/html");
+        assert!(zm.total_size < zm.original_size);
+        let z_handle = hex_encode(&sha256(b"v2-zstd-manifest"));
+        file_txs(&mut txs, &z_handle, &zm, &zp, prog, prog);
+
+        // 2. 300 KB of noise as one 448 KiB-cap piece (over the old 64 KiB limit), zstd.
+        let big = noise(300_000, 11);
+        let (bm, bp) = make_v2(&big, ENCODING_ZSTD, MAX_PIECE as u32, "noise.bin", "application/octet-stream");
+        assert_eq!(bm.total, 1);
+        assert!(bp[0].data.len() > MAX_PIECE_V1);
+        let b_handle = hex_encode(&sha256(b"v2-big-manifest"));
+        file_txs(&mut txs, &b_handle, &bm, &bp, prog, prog);
+
+        // 3. A zstd file whose manifest claims too small an original_size (a zip bomb).
+        let (mut bomb_m, bomb_p) = make_v2(&vec![0u8; 1 << 20], ENCODING_ZSTD, 4096, "bomb.bin", "application/octet-stream");
+        bomb_m.original_size = 10_000;
+        let bomb_handle = hex_encode(&sha256(b"v2-bomb-manifest"));
+        file_txs(&mut txs, &bomb_handle, &bomb_m, &bomb_p, prog, prog);
+
+        // 4. A zstd file with a corrupted piece (other content: a root of its own, not cached).
+        let html_c = [html.as_slice(), b"<p>corrupted copy</p>"].concat();
+        let (cm, mut cp) = make_v2(&html_c, ENCODING_ZSTD, 512, "c.html", "text/html");
+        let mut cm = cm;
+        cm.piece_txs = cm.piece_txs.iter().map(|t| sha256(&[t.as_slice(), b"-corrupt"].concat())).collect();
+        cp[0].data[3] ^= 0x40;
+        let c_handle = hex_encode(&sha256(b"v2-corrupt-manifest"));
+        file_txs(&mut txs, &c_handle, &cm, &cp, prog, prog);
+
+        // 5. Over the 8 MiB browser limit once decoded (stored size is small).
+        let (mut huge_m, huge_p) = make_v2(&html, ENCODING_ZSTD, 512, "huge.html", "text/html");
+        huge_m.original_size = MAX_BROWSER_FILE_BYTES + 1;
+        huge_m.piece_txs = huge_m.piece_txs.iter().map(|t| sha256(&[t.as_slice(), b"-huge"].concat())).collect();
+        let huge_handle = hex_encode(&sha256(b"v2-huge-manifest"));
+        file_txs(&mut txs, &huge_handle, &huge_m, &huge_p, prog, prog);
+
+        let (rpc_url, calls, _in_flight, _peak, stop, bg) = spawn_mock_rpc(txs, 0);
+        let client = LezChunkClient::new(&rpc_url).unwrap();
+        let (dir, mut cache) = fresh_cache("rpc");
+
+        let z1 = client.fetch_and_verify(&z_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
+        assert_eq!(z1.bytes, html);
+        assert!(!z1.from_cache);
+        assert_eq!((z1.manifest.version, z1.manifest.encoding_name()), (VERSION_2, "zstd"));
+        assert_eq!(z1.program_id, TESTNET_LEZ_CHUNK_PROGRAM);
+        // The cache holds the stored (compressed) bytes under the root.
+        let cached = std::fs::read(dir.join(format!("lezchunk-{}.bin", z1.root_hex))).unwrap();
+        assert_eq!(cached.len() as u64, zm.total_size);
+        let z2 = client.fetch_and_verify(&z_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
+        assert!(z2.from_cache, "second read comes from the cache");
+        assert_eq!(z2.bytes, html);
+
+        let b1 = client.fetch_and_verify(&b_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
+        assert_eq!(b1.bytes, big);
+        assert!(!b1.from_cache);
+        let b2 = client.fetch_and_verify(&b_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
+        assert!(b2.from_cache);
+        assert_eq!(b2.bytes, big);
+
+        let bomb_err = client
+            .fetch_and_verify(&bomb_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap_err();
+        assert!(bomb_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{bomb_err}");
+        assert!(bomb_err.contains("more than original_size"), "{bomb_err}");
+
+        let c_err = client
+            .fetch_and_verify(&c_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap_err();
+        assert!(c_err.contains("Merkle root mismatch"), "{c_err}");
+
+        let before = calls.load(Ordering::SeqCst);
+        let huge_err = client
+            .fetch_and_verify(&huge_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
+            .unwrap_err();
+        assert!(huge_err.contains("8 MiB"), "{huge_err}");
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "refused before fetching pieces");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = bg.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_listed_program_is_accepted_and_pieces_must_match_the_manifest_program() {
+        let old_prog = base58_decode_32(TESTNET_LEZ_CHUNK_PROGRAM).unwrap();
+        let new_prog = [0x5au8; 32];
+        let new_id = base58_encode_32(&new_prog);
+        let stranger = [0x77u8; 32];
+        let mut txs: HashMap<String, Value> = HashMap::new();
+
+        let text = b"a file stored with the next lez-chunk program".to_vec();
+        let (m, p) = make_v2(&text, ENCODING_NONE, 16, "n.txt", "text/plain");
+        let on_new = hex_encode(&sha256(b"on-new"));
+        file_txs(&mut txs, &on_new, &m, &p, new_prog, new_prog);
+
+        let (m2, p2) = make_v2(b"mixed programs file", ENCODING_NONE, 8, "m.txt", "text/plain");
+        let mixed = hex_encode(&sha256(b"mixed"));
+        file_txs(&mut txs, &mixed, &m2, &p2, new_prog, old_prog);
+
+        let (m3, p3) = make_v2(b"a stranger's program", ENCODING_NONE, 8, "s.txt", "text/plain");
+        let foreign = hex_encode(&sha256(b"foreign"));
+        file_txs(&mut txs, &foreign, &m3, &p3, stranger, stranger);
+
+        let (rpc_url, _calls, _in_flight, _peak, stop, bg) = spawn_mock_rpc(txs, 0);
+        let client = LezChunkClient::new(&rpc_url).unwrap();
+        let (dir, mut cache) = fresh_cache("progs");
+        let both = [TESTNET_LEZ_CHUNK_PROGRAM.to_owned(), new_id.clone()];
+
+        // Second listed id: accepted, and reported as the file's program.
+        let ok = client.fetch_and_verify(&on_new, &both, MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
+        assert_eq!(ok.bytes, text);
+        assert_eq!(ok.program_id, new_id);
+        // Only the old id listed: refused.
+        let (dir2, mut cache2) = fresh_cache("progs-old-only");
+        let err = client
+            .fetch_and_verify(&on_new, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache2)
+            .unwrap_err();
+        assert!(err.contains("calls program"), "{err}");
+        // Pieces sent to a different (even listed) program than the manifest: refused.
+        let err = client.fetch_and_verify(&mixed, &both, MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap_err();
+        assert!(err.contains("calls program"), "{err}");
+        // A program not in the list: refused.
+        let err = client.fetch_and_verify(&foreign, &both, MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap_err();
+        assert!(err.contains("calls program"), "{err}");
+        // An empty list or a bad id: refused before any RPC.
+        let none: [&str; 0] = [];
+        assert!(client.fetch_and_verify(&on_new, &none, 1, &mut cache).unwrap_err().contains("no lez-chunk program id"));
+        assert!(client.fetch_and_verify(&on_new, &["not-base58-0OIl"], 1, &mut cache).unwrap_err().contains("invalid lez-chunk program id"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = bg.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }

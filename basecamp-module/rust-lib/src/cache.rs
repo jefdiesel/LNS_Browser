@@ -1613,13 +1613,13 @@ impl VerifiedDiskCache {
         }
     }
 
-    /// Stores verified `lez-chunk` file bytes keyed strictly by their 64-hex Merkle `root`
-    /// (`lezchunk-<root>.bin`), re-verifying size, SHA-256, and Merkle root before writing.
+    /// Stores verified `lez-chunk` STORED bytes (the file in version 1 / encoding 0, the zstd
+    /// stream in version 2 encoding 1) keyed strictly by their 64-hex Merkle `root`
+    /// (`lezchunk-<root>.bin`), re-verifying size and Merkle root before writing.
     pub fn put_verified_lez_chunk(
         &mut self,
         bytes: &[u8],
         expected_root: &str,
-        expected_file_sha256: &str,
         piece_size: u32,
     ) -> Result<PathBuf, String> {
         let root_dir = self.require_root()?.to_path_buf();
@@ -1627,16 +1627,8 @@ impl VerifiedDiskCache {
             return Err("lez-chunk payload is empty or exceeds the 8 MiB cache limit".to_owned());
         }
         let root_hex = expected_root.trim().to_ascii_lowercase();
-        let sha_hex = expected_file_sha256.trim().to_ascii_lowercase();
         let root_arr = crate::lez_chunk::hex_decode_32(&root_hex)?;
-        let sha_arr = crate::lez_chunk::hex_decode_32(&sha_hex)?;
-        crate::lez_chunk::verify_cached_bytes(
-            bytes,
-            &root_arr,
-            &sha_arr,
-            bytes.len() as u64,
-            piece_size,
-        )?;
+        crate::lez_chunk::verify_cached_bytes(bytes, &root_arr, bytes.len() as u64, piece_size)?;
         let fname = format!("lezchunk-{root_hex}.bin");
         let target = resolve_cache_entry_path(&root_dir, &fname)?;
         let mut already_valid = false;
@@ -1646,7 +1638,6 @@ impl VerifiedDiskCache {
                     if crate::lez_chunk::verify_cached_bytes(
                         &existing,
                         &root_arr,
-                        &sha_arr,
                         bytes.len() as u64,
                         piece_size,
                     )
@@ -1666,12 +1657,12 @@ impl VerifiedDiskCache {
         Ok(target)
     }
 
-    /// Reads a cached `lez-chunk` file by its 64-hex Merkle `root`, re-checking size, whole-file
-    /// SHA-256, and full Merkle root on disk. Any corruption deletes the file and returns `None`.
+    /// Reads cached `lez-chunk` STORED bytes by their 64-hex Merkle `root`, re-checking the
+    /// stored size and the full Merkle root on disk. Any corruption deletes the file and returns
+    /// `None`. The caller decodes them and checks the original size and SHA-256.
     pub fn get_verified_lez_chunk(
         &mut self,
         expected_root: &str,
-        expected_file_sha256: &str,
         expected_total_size: u64,
         piece_size: u32,
     ) -> Option<Vec<u8>> {
@@ -1681,9 +1672,7 @@ impl VerifiedDiskCache {
             return None;
         }
         let root_hex = expected_root.trim().to_ascii_lowercase();
-        let sha_hex = expected_file_sha256.trim().to_ascii_lowercase();
         let root_arr = crate::lez_chunk::hex_decode_32(&root_hex).ok()?;
-        let sha_arr = crate::lez_chunk::hex_decode_32(&sha_hex).ok()?;
         let fname = format!("lezchunk-{root_hex}.bin");
         let candidate = root_dir.join(&fname);
         let meta = match fs::symlink_metadata(&candidate) {
@@ -1703,7 +1692,6 @@ impl VerifiedDiskCache {
         if crate::lez_chunk::verify_cached_bytes(
             &bytes,
             &root_arr,
-            &sha_arr,
             expected_total_size,
             piece_size,
         )

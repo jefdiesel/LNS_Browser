@@ -8960,8 +8960,13 @@ export function networkFromCore(value) {
   if (!name || !rpc) return null;
   let registry = typeof value.registry === "string" ? value.registry.trim() : "";
   if (registry && !PROGRAM_ID_RE.test(registry)) registry = "";
-  let lezChunk = typeof value.lez_chunk === "string" ? value.lez_chunk.trim() : "";
-  if (lezChunk && !PROGRAM_ID_RE.test(lezChunk)) lezChunk = "";
+  // Accepted lez-chunk programs: a list (older cores: one string); invalid entries are dropped.
+  const lezChunkRaw = typeof value.lez_chunk === "string" ? [value.lez_chunk] : (Array.isArray(value.lez_chunk) ? value.lez_chunk : []);
+  const lezChunk = [];
+  for (let i = 0; i < lezChunkRaw.length && i < 8; i++) {
+    const id = typeof lezChunkRaw[i] === "string" ? lezChunkRaw[i].trim() : "";
+    if (id && PROGRAM_ID_RE.test(id) && lezChunk.indexOf(id) < 0) lezChunk.push(id);
+  }
   const label = typeof value.label === "string" && value.label.trim() ? value.label.trim() : name;
   const list = [];
   const raw = value.networks;
