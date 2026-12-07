@@ -3899,6 +3899,11 @@ export function formatLezChunkPageInfo(info) {
     lines.push("Size: " + human);
   }
   if (isFinite(piecesNum) && piecesNum > 0) lines.push("Pieces: " + Math.floor(piecesNum));
+  // Format 2 files may be stored zstd-compressed: Size is the file, Stored is what LEZ holds.
+  const storedNum = Number(info.stored_size || 0);
+  if (info.encoding === "zstd" && isFinite(storedNum) && storedNum > 0) {
+    lines.push("Stored: " + Math.floor(storedNum) + " bytes, zstd (format " + (Number(info.version) === 2 ? 2 : "?") + ")");
+  }
   lines.push("MIME: " + mime);
   if (filename) lines.push("Filename: " + filename);
   if (programId) lines.push("Program: " + programId);
