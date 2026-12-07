@@ -86,14 +86,15 @@ A name can also point directly to a file stored permanently in LEZ transactions 
 
 ```bash
 names set-text <name> chunk <handle>
-# Optional: override the network profile's default lez-chunk program id
+# Optional: use this one lez-chunk program id instead of the network profile's list
 names set-text <name> chunk.program <program_id>
 ```
 
-- `<handle>` is the 64-hex transaction hash of the file's `lez-chunk` manifest (default testnet program `G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE` in `networks/lez-testnet.json`).
-- `lns_browser_core` fetches the manifest and piece transactions via LEZ JSON-RPC (`getTransaction`), checks that every transaction is a public call to the expected `lez-chunk` program, verifies every Merkle leaf and the Merkle root plus the whole-file SHA-256, and caches verified bytes on disk by Merkle root.
+- `<handle>` is the 64-hex transaction hash of the file's `lez-chunk` manifest. The accepted programs are the list `programs.lez_chunk` in `networks/lez-testnet.json` (today `G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE`; the format 2 program is added there once deployed). The manifest may go to any listed program; its pieces must go to the same one.
+- Format 1 and format 2 files are read. Format 2 adds bigger pieces (up to 448 KiB) and optional zstd compression of the whole file (`encoding` 1); pieces and the Merkle root are over the stored bytes, the SHA-256 over the original file.
+- `lns_browser_core` fetches the manifest and piece transactions via LEZ JSON-RPC (`getTransaction`), checks that every transaction is a public call to an accepted `lez-chunk` program, verifies every Merkle leaf and the Merkle root, decompresses zstd files with a hard cap of `original_size` (zip-bomb guard), checks the length and whole-file SHA-256, and caches the verified stored bytes on disk by Merkle root.
 - Supported types: HTML (rendered through the same zero-JS LNS Static Profile v1 sanitizer, with `<img src="lezchunk:<handle>">` images), PNG/JPEG/GIF/WebP, SVG, `text/plain`, and a verified **Save to Downloads** card for any other MIME type.
-- Browser limits: `total_size <= 8 MiB`, at most `128` pieces per page view, and at most `4` concurrent RPC calls. On any check failure, the browser displays **"This file failed its check on LEZ"** and renders zero file bytes.
+- Browser limits: stored and original size `<= 8 MiB`, at most `128` pieces per page view, and at most `4` concurrent RPC calls. On any check failure, the browser displays **"This file failed its check on LEZ"** and renders zero file bytes.
 
 ## Basecamp App (`basecamp/` v0.5.2 + `basecamp-module/` v0.4.2)
 
