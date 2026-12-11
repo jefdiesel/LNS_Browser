@@ -944,9 +944,16 @@ pub fn export_dest_dir(module_data: &Path, raw: &str) -> Result<PathBuf, String>
     Ok(dir)
 }
 
-/// File name for `fetch_cid_to_dir`: the file's own name when it is a plain name with an
-/// extension, else `<first 16 of sha256>.<pdf|bin>`.
+/// File name for `fetch_cid_to_dir`: always `lez-<first 16 of sha256>-...`, so a name chosen by
+/// whoever uploaded the file can never match a file another app keeps in its folder. After the
+/// prefix: the file's own name when it is a plain name with an extension, else `file.<pdf|bin>`.
 pub fn export_file_name(filename: &str, sha256: &str, is_pdf: bool) -> String {
+    let prefix: String = sha256.chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect();
+    let prefix = if prefix.is_empty() { "0".to_owned() } else { prefix.to_ascii_lowercase() };
+    format!("lez-{prefix}-{}", export_plain_name(filename, is_pdf))
+}
+
+fn export_plain_name(filename: &str, is_pdf: bool) -> String {
     let base = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let clean: String = base
         .chars()
@@ -961,9 +968,7 @@ pub fn export_file_name(filename: &str, sha256: &str, is_pdf: bool) -> String {
     if has_ext {
         return clean;
     }
-    let prefix: String = sha256.chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect();
-    let prefix = if prefix.is_empty() { "file".to_owned() } else { prefix };
-    format!("{prefix}.{}", if is_pdf { "pdf" } else { "bin" })
+    format!("file.{}", if is_pdf { "pdf" } else { "bin" })
 }
 
 /// Writes `body` to a NEW owner-only file `dir/name` (never replaces one; adds `-1`, `-2`, ...).
@@ -1040,11 +1045,13 @@ mod export_tests {
 
     #[test]
     fn export_names() {
-        assert_eq!(export_file_name("lan-issue-03.pdf", "ab", true), "lan-issue-03.pdf");
-        assert_eq!(export_file_name("../../etc/passwd", "6814f64427f035fa00", false), "6814f64427f035fa.bin");
-        assert_eq!(export_file_name("noext", "6814f64427f035fa00", true), "6814f64427f035fa.pdf");
-        assert_eq!(export_file_name(".hidden.pdf", "ab", true), "hidden.pdf");
-        assert_eq!(export_file_name("a:b?.epub", "ab", false), "a_b_.epub");
+        let sha = "6814f64427f035faaf789ebe6e7754cd";
+        assert_eq!(export_file_name("lan-issue-03.pdf", sha, true), "lez-6814f64427f035fa-lan-issue-03.pdf");
+        assert_eq!(export_file_name("../../etc/passwd", sha, false), "lez-6814f64427f035fa-file.bin");
+        assert_eq!(export_file_name("config.json", sha, false), "lez-6814f64427f035fa-config.json");
+        assert_eq!(export_file_name("noext", sha, true), "lez-6814f64427f035fa-file.pdf");
+        assert_eq!(export_file_name(".hidden.pdf", sha, true), "lez-6814f64427f035fa-hidden.pdf");
+        assert_eq!(export_file_name("a:b?.epub", sha, false), "lez-6814f64427f035fa-a_b_.epub");
     }
 }
 
@@ -4654,6 +4661,10 @@ impl LnsBrowserCoreModule for LnsBrowser {
         program_id: String,
         dest_dir: String,
     ) -> String {
+        // Writes into another app's folder: only Parallel Shelf (and the host) may ask.
+        if let Err(refused) = only_from(&SHELF_APPS) {
+            return refused;
+        }
         let Some(module_data) = self
             .config_dir()
             .and_then(|d| d.parent().and_then(Path::parent).map(Path::to_path_buf))
@@ -4664,6 +4675,12 @@ impl LnsBrowserCoreModule for LnsBrowser {
             Ok(d) => d,
             Err(e) => return err(e),
         };
+        // Never into this core's own data folder (its config, history and inbox live there).
+        if let Some(own) = self.config_dir().and_then(|d| fs::canonicalize(d).ok()) {
+            if dir.starts_with(&own) {
+                return err("that folder is not an app data folder inside Basecamp");
+            }
+        }
         let (clean_cid, blob) = match self.fetch_cid_blob_bytes(&cid, &expected_sha256, &max_bytes, &program_id) {
             Ok(v) => v,
             Err(e) => return err(e),
