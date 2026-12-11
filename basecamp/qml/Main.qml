@@ -4303,7 +4303,7 @@ Item {
             if (isLezCid) {
                 // lez-chunk CID: route strictly to LEZ via fetch_cid_blob — NEVER contact Logos Storage.
                 if (dl.stageFile) setLoadStage(tabId, navSeq, { step: "lez_chunk", file: dl.stageFile })
-                callCore("lns_browser_core", "fetch_cid_blob", [cid, expLower, String(maxBytes), dl.chunkProgram], function(res) {
+                callCore("lns_browser_core", "fetch_cid_blob_pdf_ref", [cid, expLower, String(maxBytes), dl.chunkProgram], function(res) {
                     if (tabId !== root.activeNavTabId || navSeq !== root.activeNavSeq) return
                     if (!res || typeof res.base64 !== "string") {
                         var badMsg = "This file failed its check on LEZ: empty reply from core."

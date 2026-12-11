@@ -4814,7 +4814,7 @@ test("0.5.2 lez-chunk: unified CID record parsing, badge, page info, image patch
   assert.ok(!mainQml.includes('"download_lez_chunk_file"'), "legacy download_lez_chunk_file path removed");
   assert.ok(!mainQml.includes("info.hasChunk"), "legacy hasChunk branch removed");
   assert.ok(!mainQml.includes("chunkHandle"), "legacy chunkHandle special path removed");
-  assert.ok(mainQml.includes('"fetch_cid_blob"'));
+  assert.ok(mainQml.includes('"fetch_cid_blob_pdf_ref"'), "the browser's own pages use the PDF-ref fetch");
   assert.ok(mainQml.includes('"download_verified_file"'));
   assert.ok(mainQml.includes("This file failed its check on LEZ"));
   assert.ok(mainQml.includes("on LEZ (lez-chunk)"));

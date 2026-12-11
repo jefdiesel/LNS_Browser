@@ -314,6 +314,17 @@ pub trait LnsBrowserCoreModule: Send + 'static {
         program_id: String,
     ) -> String;
 
+    /// Same as `fetch_cid_blob`, for the browser's own pages: a PDF it has verified and cached is
+    /// returned without its bytes (`base64` empty, `base64_omitted: true`, `pdf_cached: true`), so a
+    /// large PDF does not cross IPC; the viewer draws it from the core's cache by CID and SHA-256.
+    fn fetch_cid_blob_pdf_ref(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+    ) -> String;
+
     /// Renders a single 1-based page of a verified PDF (`cid`, pinned/verified `expected_sha256`,
     /// 1-based `page`, target pixel width `width_px`) to PNG using the module's bundled `pdfinfo`
     /// and `pdftoppm` tools in `bin/` (never `PATH`). Only renders bytes already verified by
@@ -4377,98 +4388,17 @@ impl LnsBrowserCoreModule for LnsBrowser {
         max_bytes: String,
         program_id: String,
     ) -> String {
-        let clean_cid = cid.trim().to_owned();
-        let max_cap = if is_lez_chunk_cid(&clean_cid) {
-            MAX_BROWSER_FILE_BYTES as usize
-        } else {
-            MAX_DOWNLOAD_BYTES
-        };
-        let cap = max_bytes
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(max_cap)
-            .min(max_cap);
-        let exp_opt = {
-            let e = expected_sha256.trim();
-            if e.is_empty() {
-                None
-            } else {
-                Some(e)
-            }
-        };
-        let storage = self.http_storage_source();
-        let lez_res = if is_lez_chunk_cid(&clean_cid) {
-            match self.active_lez_client(&program_id) {
-                Ok(v) => Some(v),
-                Err(e) => return err(e),
-            }
-        } else {
-            None
-        };
-        let lez_src = lez_res.as_ref().map(|(cl, prog)| LezSource {
-            fetcher: cl,
-            program_ids: prog.as_slice(),
-        });
-        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
-        match fetch_cid_blob_with_sources(
-            &clean_cid,
-            exp_opt,
-            None,
-            cap,
-            &storage,
-            lez_src.as_ref(),
-            &mut piece_budget,
-            &mut self.disk_cache,
-        ) {
-            Ok(blob) => {
-                let filename = blob
-                    .lez_meta
-                    .as_ref()
-                    .map(|m| clean_display_text(&m.filename, 256))
-                    .unwrap_or_default();
-                let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
-                let is_pdf = is_pdf_bytes(&blob.bytes);
-                let mut pdf_cached = false;
-                if is_pdf {
-                    if self.disk_cache.put_verified_pdf(&blob.bytes, &blob.sha256).is_ok() {
-                        self.disk_cache.remember_verified_pdf_cid(&clean_cid, &blob.sha256);
-                        pdf_cached = true;
-                    }
-                }
-                let content_type = if is_pdf
-                    && (bare_mime_type(&blob.content_type).is_empty()
-                        || bare_mime_type(&blob.content_type) == "application/octet-stream")
-                {
-                    "application/pdf".to_owned()
-                } else {
-                    blob.content_type
-                };
-                // Avoid base64-encoding multi-megabyte PDFs across IPC when already cached in core.
-                let omit_b64 = is_pdf && pdf_cached;
-                let base64_payload = if omit_b64 {
-                    String::new()
-                } else {
-                    base64_encode(&blob.bytes)
-                };
-                ok(json!({
-                    "cid": clean_cid,
-                    "base64": base64_payload,
-                    "base64_omitted": omit_b64,
-                    "is_pdf": is_pdf,
-                    "pdf_cached": pdf_cached,
-                    "sha256": blob.sha256,
-                    "size": blob.bytes.len(),
-                    "content_type": content_type,
-                    "filename": filename,
-                    "source": blob.origin.source_label(),
-                    "from_cache": from_cache,
-                    "lez_chunk": blob.lez_meta.as_ref().map(LezBlobMeta::to_json),
-                }))
-            }
-            Err(e) => err(e),
-        }
+        self.fetch_cid_blob_inner(cid, expected_sha256, max_bytes, program_id, false)
+    }
+
+    fn fetch_cid_blob_pdf_ref(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+    ) -> String {
+        self.fetch_cid_blob_inner(cid, expected_sha256, max_bytes, program_id, true)
     }
 
     fn render_pdf_page(
@@ -4997,6 +4927,109 @@ fn open_url_windows(url: &str) -> Result<(), String> {
 }
 
 impl LnsBrowser {
+    fn fetch_cid_blob_inner(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+        allow_pdf_ref: bool,
+    ) -> String {
+        let clean_cid = cid.trim().to_owned();
+        let max_cap = if is_lez_chunk_cid(&clean_cid) {
+            MAX_BROWSER_FILE_BYTES as usize
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
+        let cap = max_bytes
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(max_cap)
+            .min(max_cap);
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let storage = self.http_storage_source();
+        let lez_res = if is_lez_chunk_cid(&clean_cid) {
+            match self.active_lez_client(&program_id) {
+                Ok(v) => Some(v),
+                Err(e) => return err(e),
+            }
+        } else {
+            None
+        };
+        let lez_src = lez_res.as_ref().map(|(cl, prog)| LezSource {
+            fetcher: cl,
+            program_ids: prog.as_slice(),
+        });
+        let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        match fetch_cid_blob_with_sources(
+            &clean_cid,
+            exp_opt,
+            None,
+            cap,
+            &storage,
+            lez_src.as_ref(),
+            &mut piece_budget,
+            &mut self.disk_cache,
+        ) {
+            Ok(blob) => {
+                let filename = blob
+                    .lez_meta
+                    .as_ref()
+                    .map(|m| clean_display_text(&m.filename, 256))
+                    .unwrap_or_default();
+                let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
+                let is_pdf = is_pdf_bytes(&blob.bytes);
+                let mut pdf_cached = false;
+                if is_pdf {
+                    if self.disk_cache.put_verified_pdf(&blob.bytes, &blob.sha256).is_ok() {
+                        self.disk_cache.remember_verified_pdf_cid(&clean_cid, &blob.sha256);
+                        pdf_cached = true;
+                    }
+                }
+                let content_type = if is_pdf
+                    && (bare_mime_type(&blob.content_type).is_empty()
+                        || bare_mime_type(&blob.content_type) == "application/octet-stream")
+                {
+                    "application/pdf".to_owned()
+                } else {
+                    blob.content_type
+                };
+                // Only `fetch_cid_blob_pdf_ref` (the browser itself) skips the bytes of a cached PDF; other
+                // apps (Parallel Shelf) call `fetch_cid_blob` and always get the bytes.
+                let omit_b64 = allow_pdf_ref && is_pdf && pdf_cached;
+                let base64_payload = if omit_b64 {
+                    String::new()
+                } else {
+                    base64_encode(&blob.bytes)
+                };
+                ok(json!({
+                    "cid": clean_cid,
+                    "base64": base64_payload,
+                    "base64_omitted": omit_b64,
+                    "is_pdf": is_pdf,
+                    "pdf_cached": pdf_cached,
+                    "sha256": blob.sha256,
+                    "size": blob.bytes.len(),
+                    "content_type": content_type,
+                    "filename": filename,
+                    "source": blob.origin.source_label(),
+                    "from_cache": from_cache,
+                    "lez_chunk": blob.lez_meta.as_ref().map(LezBlobMeta::to_json),
+                }))
+            }
+            Err(e) => err(e),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_pdf_page_inner(
         &mut self,
