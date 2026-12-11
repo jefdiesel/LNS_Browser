@@ -22,8 +22,9 @@ permissions:
 
 env:
   BUILDER: github:logos-co/logos-module-builder/de169fd45d7bdf6e28ce1f151b4c34880523ace9
-  # Names 0.19.3 (jefdiesel/logos-names wallet-019 da2d400): the Names module the app calls.
-  NAMES_INPUT: github:jefdiesel/logos-names/da2d40055f285ec8a6bf84d5f157f525486a6f76?dir=basecamp-module
+  # Names 0.20.4 (jefdiesel/logos-names names-041-no-pm 8291bb2): the Names module the app calls, the same
+  # source the Mac build used, so the merged package carries one names.lidl.
+  NAMES_INPUT: github:jefdiesel/logos-names/8291bb257ef009492418d6c0636f4ec5e3f5f0fc?dir=basecamp-module
 
 jobs:
   build:
