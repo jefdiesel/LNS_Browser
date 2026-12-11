@@ -24,6 +24,9 @@ Rectangle {
     property string pdfPath: ""
     property real pdfSize: 0
     property string pdfTitle: ""
+    property string pdfTabKind: ""
+    property string pdfTabHost: ""
+    property string pdfRootCid: ""
 
     // Layout & theme properties (matching the rest of the browser).
     property real resolvedBoxW: 640
@@ -94,6 +97,10 @@ Rectangle {
     property int renderGen: 0
     property bool viewAlive: true
     property bool initialized: false
+    property bool shelfBusy: false
+    property string shelfStatusText: ""
+    property bool shelfStatusError: false
+    property int shelfReqGen: 0
 
     // Map of `pageNum` -> `{ fileUrl, sandboxUrl, width, height, widthPx }`
     property var pageCache: ({})
@@ -296,6 +303,10 @@ Rectangle {
 
     function resetAndLoadFirstPage() {
         renderGen += 1
+        shelfReqGen += 1
+        shelfBusy = false
+        shelfStatusText = ""
+        shelfStatusError = false
         releaseAllCachedPages()
         currentPage = 1
         totalPages = 0
@@ -374,6 +385,43 @@ Rectangle {
         saveRequested(effCid, effSha256, effFilename, effSource, effPath)
     }
 
+    function triggerSaveToShelf() {
+        if (shelfBusy) return
+        var payload = Logic.buildShelfIncomingPayload({
+            tabKind: embedded ? "" : pdfTabKind,
+            tabHost: embedded ? "" : pdfTabHost,
+            cid: effCid,
+            rootCid: pdfRootCid,
+            path: effPath,
+            filename: effFilename,
+            embedded: embedded,
+        })
+        if (!payload.ok) {
+            shelfStatusError = true
+            shelfStatusText = payload.error
+            return
+        }
+        shelfBusy = true
+        shelfStatusError = false
+        shelfStatusText = Logic.SHELF_SENDING_MSG
+        var gen = ++shelfReqGen
+        var onDone = function(res) {
+            if (!viewAlive || gen !== shelfReqGen) return
+            shelfBusy = false
+            shelfStatusError = !(res && res.ok)
+            shelfStatusText = (res && res.message) ? String(res.message) : Logic.SHELF_NOT_INSTALLED_MSG
+        }
+        if (hostObj && hostObj.requestSaveToShelf) {
+            hostObj.requestSaveToShelf(payload.source, payload.title, onDone)
+            return
+        }
+        if (pageController && pageController.requestSaveToShelf) {
+            pageController.requestSaveToShelf(payload.source, payload.title, onDone)
+            return
+        }
+        onDone(Logic.interpretShelfQueueReply(false, "module not loaded"))
+    }
+
     Keys.onLeftPressed: function(event) {
         goPreviousPage()
         event.accepted = true
@@ -404,6 +452,7 @@ Rectangle {
     Component.onDestruction: {
         viewAlive = false
         renderGen += 1
+        shelfReqGen += 1
         releaseAllCachedPages()
     }
 
@@ -653,6 +702,43 @@ Rectangle {
                             onClicked: pdfView.triggerSave()
                         }
                     }
+
+                    // Save to my shelf button
+                    Rectangle {
+                        id: saveShelfBtn
+                        objectName: "lnsb.pdf.saveShelf"
+                        width: saveShelfTxt.implicitWidth + 22
+                        height: 30
+                        radius: 6
+                        color: pdfView.cardSurface
+                        border.width: saveShelfBtn.activeFocus ? 2 : 1
+                        border.color: saveShelfBtn.activeFocus ? pdfView.focusRingColor : pdfView.cardAccent
+                        enabled: !pdfView.shelfBusy
+                        opacity: pdfView.shelfBusy ? 0.55 : 1.0
+                        activeFocusOnTab: !pdfView.shelfBusy
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Save " + pdfView.effFilename + " to my shelf"
+                        Accessible.onPressAction: if (!pdfView.shelfBusy) pdfView.triggerSaveToShelf()
+                        Keys.onReturnPressed: function(e) { if (!pdfView.shelfBusy) pdfView.triggerSaveToShelf(); e.accepted = true }
+                        Keys.onEnterPressed: function(e) { if (!pdfView.shelfBusy) pdfView.triggerSaveToShelf(); e.accepted = true }
+                        Keys.onSpacePressed: function(e) { if (!pdfView.shelfBusy) pdfView.triggerSaveToShelf(); e.accepted = true }
+                        Text {
+                            id: saveShelfTxt
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "Save to my shelf"
+                            color: pdfView.cardInk
+                            font.family: pdfView.sansFont
+                            font.pixelSize: Math.round(12 * pdfView.textZoom)
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !pdfView.shelfBusy
+                            cursorShape: pdfView.shelfBusy ? Qt.ArrowCursor : Qt.PointingHandCursor
+                            onClicked: pdfView.triggerSaveToShelf()
+                        }
+                    }
                 }
 
                 // Left-aligned immediate status / filename feedback line
@@ -668,6 +754,25 @@ Rectangle {
                     color: pdfView.failed ? (pdfView.isDark ? "#fca5a5" : "#b91c1c") : pdfView.cardDim
                     font.family: pdfView.monoFont
                     font.pixelSize: Math.round(11 * pdfView.textZoom)
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                // Persistent Parallel Shelf hand-off status line
+                Text {
+                    id: shelfStatusLine
+                    objectName: "lnsb.pdf.shelfStatus"
+                    visible: pdfView.shelfStatusText !== ""
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    text: pdfView.shelfStatusText
+                    color: pdfView.shelfStatusError
+                        ? (pdfView.isDark ? "#fca5a5" : "#b91c1c")
+                        : (pdfView.isDark ? "#86efac" : "#15803d")
+                    font.family: pdfView.sansFont
+                    font.pixelSize: Math.round(12 * pdfView.textZoom)
+                    font.weight: Font.Medium
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
                 }
@@ -730,26 +835,77 @@ Rectangle {
                         font.family: pdfView.monoFont
                         font.pixelSize: Math.round(11 * pdfView.textZoom)
                     }
-                    Rectangle {
-                        width: fbSaveTxt.implicitWidth + 24
-                        height: 34
-                        radius: 6
-                        color: "#1e66f5"
-                        Text {
-                            id: fbSaveTxt
-                            anchors.centerIn: parent
-                            textFormat: Text.PlainText
-                            text: "Save to Downloads"
-                            color: "#ffffff"
-                            font.family: pdfView.sansFont
-                            font.pixelSize: Math.round(13 * pdfView.textZoom)
-                            font.weight: Font.DemiBold
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            width: fbSaveTxt.implicitWidth + 24
+                            height: 34
+                            radius: 6
+                            color: "#1e66f5"
+                            Text {
+                                id: fbSaveTxt
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: "Save to Downloads"
+                                color: "#ffffff"
+                                font.family: pdfView.sansFont
+                                font.pixelSize: Math.round(13 * pdfView.textZoom)
+                                font.weight: Font.DemiBold
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: pdfView.triggerSave()
+                            }
                         }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: pdfView.triggerSave()
+
+                        Rectangle {
+                            width: fbShelfTxt.implicitWidth + 24
+                            height: 34
+                            radius: 6
+                            color: pdfView.cardSurface
+                            border.width: 1
+                            border.color: pdfView.cardAccent
+                            enabled: !pdfView.shelfBusy
+                            opacity: pdfView.shelfBusy ? 0.55 : 1.0
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "Save " + pdfView.effFilename + " to my shelf"
+                            Accessible.onPressAction: if (!pdfView.shelfBusy) pdfView.triggerSaveToShelf()
+                            Text {
+                                id: fbShelfTxt
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: "Save to my shelf"
+                                color: pdfView.cardInk
+                                font.family: pdfView.sansFont
+                                font.pixelSize: Math.round(13 * pdfView.textZoom)
+                                font.weight: Font.DemiBold
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !pdfView.shelfBusy
+                                cursorShape: pdfView.shelfBusy ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                onClicked: pdfView.triggerSaveToShelf()
+                            }
                         }
+                    }
+
+                    Text {
+                        visible: pdfView.shelfStatusText !== ""
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: pdfView.shelfStatusText
+                        color: pdfView.shelfStatusError
+                            ? (pdfView.isDark ? "#fca5a5" : "#b91c1c")
+                            : (pdfView.isDark ? "#86efac" : "#15803d")
+                        font.family: pdfView.sansFont
+                        font.pixelSize: Math.round(12 * pdfView.textZoom)
+                        font.weight: Font.Medium
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                 }
             }

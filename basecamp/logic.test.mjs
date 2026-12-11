@@ -5359,3 +5359,245 @@ test("PDF viewer: 128 MiB LEZ size limit, tab badge/reset state, and Basecamp 0.
   const stageScript = fs.readFileSync(path.join(__dirname, "../basecamp-module/nix/stage-pdftoppm.sh"), "utf8");
   assert.ok(stageScript.includes("stage_poppler_bin pdftoppm") && stageScript.includes("stage_poppler_bin pdfinfo"));
 });
+
+test("Save to my shelf: source/title choice (name vs CID, extension stripped, title length)", () => {
+  const lezCid = "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2";
+  const storageCid = "zDvZRwzkzrrYB6sS1rRpRLt4gBhc1pWoyTSjkfszfmj1seaYYLCZ";
+
+  // Opened by LNS name -> source is lns://<name>, title strips .pdf
+  assert.deepEqual(
+    Logic.buildShelfIncomingPayload({
+      tabKind: "lns",
+      tabHost: "lan-03",
+      cid: lezCid,
+      rootCid: lezCid,
+      path: "/",
+      filename: "lan-03.pdf",
+      embedded: false,
+    }),
+    { ok: true, source: "lns://lan-03", title: "lan-03", error: "" }
+  );
+
+  // Opened by CID -> source is the bare CID (no cid:// prefix)
+  assert.deepEqual(
+    Logic.buildShelfIncomingPayload({
+      tabKind: "cid",
+      tabHost: lezCid,
+      cid: "cid://" + lezCid,
+      rootCid: lezCid,
+      path: "/",
+      filename: "Farewell to Westphalia.pdf",
+      embedded: false,
+    }),
+    { ok: true, source: lezCid, title: "Farewell to Westphalia", error: "" }
+  );
+
+  // Embedded PDF inside an LNS page -> uses the PDF's own CID, not the host page's LNS name
+  assert.deepEqual(
+    Logic.buildShelfIncomingPayload({
+      tabKind: "lns",
+      tabHost: "magazine-site",
+      cid: storageCid,
+      rootCid: lezCid,
+      path: "/issues/issue-3.pdf",
+      filename: "issue-3.pdf",
+      embedded: true,
+    }),
+    { ok: true, source: storageCid, title: "issue-3", error: "" }
+  );
+
+  // Multi-file site subpath (different CID than root) -> uses the file's CID
+  assert.deepEqual(
+    Logic.buildShelfIncomingPayload({
+      tabKind: "lns",
+      tabHost: "library-site",
+      cid: storageCid,
+      rootCid: lezCid,
+      path: "/books/my.book.v2.epub",
+      filename: "my.book.v2.epub",
+      embedded: false,
+    }),
+    { ok: true, source: storageCid, title: "my.book.v2", error: "" }
+  );
+
+  // One-level subname (contains dot, not accepted by Parallel Shelf's LNS name rule) -> falls back to CID
+  assert.deepEqual(
+    Logic.buildShelfIncomingPayload({
+      tabKind: "lns",
+      tabHost: "docs.mysite",
+      cid: storageCid,
+      rootCid: storageCid,
+      path: "/",
+      filename: "guide.md",
+      embedded: false,
+    }),
+    { ok: true, source: storageCid, title: "guide", error: "" }
+  );
+
+  // Extension stripping, whitespace/control cleaning, and 200-char title cap
+  assert.equal(Logic.shelfTitleFromFilename("AUDIO.MP3"), "AUDIO");
+  assert.equal(Logic.shelfTitleFromFilename("/folder/track.v1.ogg"), "track.v1");
+  assert.equal(Logic.shelfTitleFromFilename("README"), "README");
+  assert.equal(Logic.shelfTitleFromFilename(".hidden"), ".hidden");
+  assert.equal(Logic.shelfTitleFromFilename("  My\u202E  Book\tName.epub  "), "My Book Name");
+  const longStem = "A".repeat(260);
+  const longTitle = Logic.shelfTitleFromFilename(longStem + ".pdf");
+  assert.equal(longTitle.length, 200);
+  assert.equal(longTitle, "A".repeat(200));
+
+  // Missing both name and CID -> error
+  assert.equal(Logic.buildShelfIncomingPayload({ filename: "x.pdf" }).ok, false);
+});
+
+test("Save to my shelf: three result messages and button disabled while in flight", () => {
+  // 1. OK (direct object and double-wrapped core JSON string)
+  const rOk1 = Logic.interpretShelfQueueReply(true, { queued: 1 });
+  assert.equal(rOk1.ok, true);
+  assert.equal(rOk1.message, "Sent. Open Parallel Shelf to share it.");
+
+  const rOk2 = Logic.interpretShelfQueueReply(true, JSON.stringify({ success: true, value: { queued: 3 }, error: "" }));
+  assert.equal(rOk2.ok, true);
+  assert.equal(rOk2.queued, 3);
+  assert.equal(rOk2.message, "Sent. Open Parallel Shelf to share it.");
+
+  // 2. Module missing / no answer
+  const missingErrors = [
+    "module not loaded",
+    "Unknown module: parallel_shelf_core",
+    "No such module",
+    "timeout waiting for parallel_shelf_core",
+    "Request timed out",
+    "no answer from module",
+    "Run inside Basecamp with `parallel_shelf_core` loaded.",
+  ];
+  for (const err of missingErrors) {
+    const r = Logic.interpretShelfQueueReply(false, err);
+    assert.equal(r.ok, false);
+    assert.equal(r.missing, true, `expected missing for: ${err}`);
+    assert.equal(
+      r.message,
+      "Parallel Shelf is not installed. Install it from the Package Manager to keep this on a shelf."
+    );
+  }
+
+  // 3. Any other error -> its text (both direct and core reply envelope)
+  const rOther1 = Logic.interpretShelfQueueReply(false, "Could not save to the Parallel Shelf inbox.");
+  assert.equal(rOther1.ok, false);
+  assert.equal(rOther1.missing, false);
+  assert.equal(rOther1.message, "Could not save to the Parallel Shelf inbox.");
+
+  const rOther2 = Logic.interpretShelfQueueReply(
+    true,
+    JSON.stringify({ success: false, value: null, error: "Invalid source: expected an LNS name (lns://<name>) or CID." })
+  );
+  assert.equal(rOther2.ok, false);
+  assert.equal(rOther2.missing, false);
+  assert.equal(rOther2.message, "Invalid source: expected an LNS name (lns://<name>) or CID.");
+
+  // In-flight controller: immediate "Sending to Parallel Shelf…", button disabled while in flight,
+  // second click ignored, then enabled again with persistent result message.
+  const calls = [];
+  const snapshots = [];
+  let pendingDone = null;
+  const ctrl = Logic.createShelfSendController((source, title, done) => {
+    calls.push({ source, title });
+    pendingDone = done;
+  });
+
+  const payloadOpts = { tabKind: "lns", tabHost: "lan-03", cid: "zz3test", rootCid: "zz3test", path: "/", filename: "lan-03.pdf" };
+  assert.equal(ctrl.trigger(payloadOpts, (st) => snapshots.push(st)), true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { source: "lns://lan-03", title: "lan-03" });
+  assert.deepEqual(ctrl.state(), {
+    busy: true,
+    disabled: true,
+    statusText: "Sending to Parallel Shelf…",
+    isError: false,
+  });
+
+  // Second press while in flight is ignored
+  assert.equal(ctrl.trigger(payloadOpts, (st) => snapshots.push(st)), false);
+  assert.equal(calls.length, 1);
+
+  // Resolve ok -> stays on screen, re-enables button
+  pendingDone(true, { queued: 1 });
+  assert.deepEqual(ctrl.state(), {
+    busy: false,
+    disabled: false,
+    statusText: "Sent. Open Parallel Shelf to share it.",
+    isError: false,
+  });
+
+  // Subsequent missing-module call
+  assert.equal(ctrl.trigger(payloadOpts), true);
+  pendingDone(false, "module not found");
+  assert.deepEqual(ctrl.state(), {
+    busy: false,
+    disabled: false,
+    statusText: "Parallel Shelf is not installed. Install it from the Package Manager to keep this on a shelf.",
+    isError: true,
+  });
+
+  // Reset while in flight drops stale reply
+  assert.equal(ctrl.trigger(payloadOpts), true);
+  const staleDone = pendingDone;
+  ctrl.reset();
+  staleDone(true, { queued: 2 });
+  assert.deepEqual(ctrl.state(), { busy: false, disabled: false, statusText: "", isError: false });
+});
+
+test("Save to my shelf: button shown only for supported Parallel Shelf file types and QML/metadata wiring", () => {
+  // Supported extensions (txt, md, pdf, epub, mp3, m4a, ogg)
+  for (const name of ["book.txt", "notes.md", "lan-03.pdf", "novel.epub", "track.mp3", "talk.m4a", "audio.ogg", "ISSUE.PDF", "STORY.EPUB"]) {
+    assert.equal(Logic.isParallelShelfSupportedFile(name, "application/octet-stream"), true, `expected supported: ${name}`);
+  }
+  // Supported MIME types when filename fell back to .bin
+  for (const mime of ["application/pdf", "application/epub+zip", "text/plain", "text/markdown", "audio/mpeg", "audio/mp4", "audio/ogg"]) {
+    assert.equal(Logic.isParallelShelfSupportedFile("file-abc123.bin", mime), true, `expected supported MIME: ${mime}`);
+  }
+  // Unsupported file types -> button hidden
+  for (const [name, mime] of [
+    ["archive.zip", "application/zip"],
+    ["image.png", "image/png"],
+    ["clip.mp4", "video/mp4"],
+    ["movie.webm", "video/webm"],
+    ["index.html", "text/html"],
+    ["data.json", "application/json"],
+    ["installer.dmg", "application/octet-stream"],
+    ["file-abc123.bin", "application/octet-stream"],
+    ["", ""],
+  ]) {
+    assert.equal(Logic.isParallelShelfSupportedFile(name, mime), false, `expected unsupported: ${name} (${mime})`);
+  }
+
+  // Verified badge works on fallbackCardState tabs and clears on error/404
+  const fbTab = Logic.createTab(2, {
+    url: "lns://my-book",
+    kind: "lns",
+    host: "my-book",
+    verified: true,
+    source: "LEZ",
+    fallbackCardState: { cid: "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2", filename: "my-book.epub", canSaveToShelf: true },
+  });
+  assert.equal(Logic.formatBadgeState(fbTab, true).verified, true);
+  assert.equal(Logic.errorTabState(fbTab, "cid", "/", "boom").fallbackCardState, null);
+  assert.equal(Logic.notFoundTabState(fbTab, "/missing", "lns://my-book", false).fallbackCardState, null);
+
+  // QML wiring and optional dependency checks
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pdfViewQml = fs.readFileSync(path.join(__dirname, "qml/PdfView.qml"), "utf8");
+  const meta = JSON.parse(fs.readFileSync(path.join(__dirname, "metadata.json"), "utf8"));
+
+  assert.ok(pdfViewQml.includes('objectName: "lnsb.pdf.saveShelf"'), "PdfView must expose lnsb.pdf.saveShelf");
+  assert.ok(pdfViewQml.includes('"Save to my shelf"'), "PdfView must label button Save to my shelf");
+  assert.ok(pdfViewQml.includes("enabled: !pdfView.shelfBusy"), "PdfView button must disable while in flight");
+  assert.ok(pdfViewQml.includes('objectName: "lnsb.pdf.shelfStatus"'), "PdfView must show persistent shelf status line");
+  assert.ok(mainQml.includes('objectName: "lnsb.fallback.saveShelf"'), "Main.qml fallback card must expose lnsb.fallback.saveShelf");
+  assert.ok(mainQml.includes('"queueIncoming"'), "Main.qml must call parallel_shelf_core.queueIncoming");
+  assert.ok(mainQml.includes("Logic.isParallelShelfSupportedFile("), "Main.qml must gate fallback shelf button on supported file types");
+
+  // Do not add Parallel Shelf to browser metadata dependencies (it is optional).
+  const depNames = (meta.dependencies || []).map((d) => (typeof d === "string" ? d : d.name));
+  assert.ok(!depNames.includes("parallel_shelf"), "metadata.json must not depend on parallel_shelf");
+  assert.ok(!depNames.includes("parallel_shelf_core"), "metadata.json must not depend on parallel_shelf_core");
+});

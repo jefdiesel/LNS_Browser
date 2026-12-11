@@ -1238,6 +1238,7 @@ Item {
             skippedUnverifiedCount: 0,
             staticDoc: null,
             pdfState: null,
+            fallbackCardState: null,
             pageData: null,
             siteInfo: null,
             lezChunkInfo: null,
@@ -1315,6 +1316,7 @@ Item {
             skippedUnverifiedCount: 0,
             staticDoc: null,
             pdfState: null,
+            fallbackCardState: null,
             pageData: null,
             siteInfo: null,
             lezChunkInfo: null,
@@ -1753,6 +1755,7 @@ Item {
             loadProgress: 100,
             staticDoc: patchedDoc,
             pdfState: null,
+            fallbackCardState: null,
             pageData: pd,
             siteInfo: siteInfoObj || t.siteInfo,
             lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
@@ -1878,6 +1881,7 @@ Item {
             loadProgress: 100,
             staticDoc: null,
             pdfState: pdfObj,
+            fallbackCardState: null,
             pageData: pd,
             siteInfo: siteInfoObj || t.siteInfo,
             lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
@@ -1912,6 +1916,163 @@ Item {
         }
     }
 
+    function requestSaveToShelf(source, title, done) {
+        var cleanSource = String(source || "").trim()
+        var cleanTitle = Logic.sanitizeDisplayText(String(title || ""), Logic.PARALLEL_SHELF_TITLE_MAX)
+        callCore(Logic.PARALLEL_SHELF_MODULE, "queueIncoming", [cleanSource, cleanTitle], function(v) {
+            if (done) done(Logic.interpretShelfQueueReply(true, v))
+        }, function(err) {
+            if (done) done(Logic.interpretShelfQueueReply(false, err))
+        }, 8000)
+    }
+
+    function attachFallbackCardPage(tabId, navSeq, cardInfo, meta, siteInfoObj) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!Logic.canAttachPageToTab(t, navSeq, meta)) return
+        var rawCid = String((cardInfo && cardInfo.cid) || (meta && meta.cid) || "")
+        var rawSha = String((cardInfo && cardInfo.sha256) || (meta && meta.sha256) || "").trim().toLowerCase()
+        var rawMime = String((cardInfo && cardInfo.mime) || "application/octet-stream").trim() || "application/octet-stream"
+        var rawName = Logic.sanitizeFilenameDisplay((cardInfo && cardInfo.filename) || (meta && meta.title) || "")
+        var nameCheck = rawName ? Logic.validateSaveFilename(rawName) : { ok: false }
+        var safeName = nameCheck.ok ? nameCheck.filename : ("file-" + rawCid.slice(0, 12) + ".bin")
+        var cardSource = String((cardInfo && cardInfo.source) || (meta && meta.source) || (Logic.lezChunkHashFromCid(rawCid) ? "LEZ" : "Logos Storage"))
+        var cardMode = (meta && meta.mode) ? meta.mode : (t.mode || "single")
+        var cardRootCid = (meta && (meta.root_cid || meta.cid)) ? (meta.root_cid || meta.cid) : (rawCid || t.rootCid || "")
+        var cardRootSha = (meta && (meta.root_sha256 || meta.sha256)) ? (meta.root_sha256 || meta.sha256) : (rawSha || t.rootSha256 || "")
+        var cardPath = String((cardInfo && cardInfo.path) || (meta && meta.path) || t.path || "/")
+        var cardSize = Number((cardInfo && cardInfo.size) || 0)
+        var cardReason = Logic.sanitizeDisplayText(String((cardInfo && cardInfo.reason) || ""), 200)
+        var verified = !!(meta && meta.verified !== false)
+        var dlEntry = {
+            href: "cid://" + rawCid,
+            cid: rawCid,
+            sha256: rawSha,
+            path: cardPath,
+            source: cardSource,
+            filename: safeName,
+            label: safeName,
+        }
+        var pd = {
+            mode: cardMode,
+            source: cardSource,
+            cid: rawCid,
+            root_cid: cardRootCid,
+            sha256: rawSha,
+            root_sha256: cardRootSha,
+            verified: verified,
+            files: Logic.toArray(meta && meta.files),
+            downloads: [dlEntry],
+        }
+        var fbObj = {
+            cid: rawCid,
+            sha256: rawSha,
+            filename: safeName,
+            mime: rawMime,
+            source: cardSource,
+            path: cardPath,
+            size: cardSize,
+            reason: cardReason,
+            rootCid: cardRootCid,
+            canSaveToShelf: Logic.isParallelShelfSupportedFile(safeName, rawMime),
+            shelfBusy: false,
+            shelfStatusText: "",
+            shelfStatusError: false,
+            shelfReqGen: 0,
+        }
+        var updatedMeta = Logic.updateTabHistoryMeta(t, safeName, t.kind === "lns" ? t.host : "")
+        patchTabById(tabId, {
+            loading: false,
+            loadProgress: 100,
+            staticDoc: null,
+            pdfState: null,
+            fallbackCardState: fbObj,
+            pageData: pd,
+            siteInfo: siteInfoObj || t.siteInfo,
+            lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
+            title: safeName,
+            mode: pd.mode,
+            source: pd.source,
+            rootCid: pd.root_cid,
+            rootSha256: pd.root_sha256,
+            verified: verified,
+            onChainVerified: false,
+            staleVersion: null,
+            skippedUnverifiedCount: 0,
+            rawHtml: "",
+            historyMeta: updatedMeta,
+            notFoundState: null,
+            storageError: null,
+            noSiteState: null,
+        })
+        if (Logic.isTransientBusyNotice(notice)) {
+            notice = ""
+        }
+        if (idx === activeTabIndex && verified) {
+            flashVerifiedBadge()
+        }
+        if (t.url) {
+            recordVisitedPage({
+                url: t.url,
+                title: safeName || t.host || t.url,
+                name: t.host || "",
+                visited_at: Math.floor(Date.now() / 1000)
+            })
+        }
+    }
+
+    function saveFallbackCardToShelf(tabId, navSeq) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq || !t.fallbackCardState) return
+        var fb = t.fallbackCardState
+        if (!fb.canSaveToShelf || fb.shelfBusy) return
+        var payload = Logic.buildShelfIncomingPayload({
+            tabKind: t.kind || "",
+            tabHost: t.host || "",
+            cid: fb.cid || "",
+            rootCid: fb.rootCid || t.rootCid || "",
+            path: fb.path || t.path || "/",
+            filename: fb.filename || "",
+            embedded: false,
+        })
+        if (!payload.ok) {
+            patchTabById(tabId, {
+                fallbackCardState: Object.assign({}, fb, {
+                    shelfBusy: false,
+                    shelfStatusError: true,
+                    shelfStatusText: payload.error,
+                })
+            })
+            return
+        }
+        var nextGen = Number(fb.shelfReqGen || 0) + 1
+        patchTabById(tabId, {
+            fallbackCardState: Object.assign({}, fb, {
+                shelfBusy: true,
+                shelfStatusError: false,
+                shelfStatusText: Logic.SHELF_SENDING_MSG,
+                shelfReqGen: nextGen,
+            })
+        })
+        requestSaveToShelf(payload.source, payload.title, function(res) {
+            var curIdx = findTabIndexById(tabId)
+            if (curIdx === -1) return
+            var curTab = tabs[curIdx]
+            if (!curTab || curTab.navSeq !== navSeq || !curTab.fallbackCardState) return
+            if (Number(curTab.fallbackCardState.shelfReqGen || 0) !== nextGen) return
+            patchTabById(tabId, {
+                fallbackCardState: Object.assign({}, curTab.fallbackCardState, {
+                    shelfBusy: false,
+                    shelfStatusError: !(res && res.ok),
+                    shelfStatusText: (res && res.message) ? String(res.message) : Logic.SHELF_NOT_INSTALLED_MSG,
+                })
+            })
+        })
+    }
+
     function fallbackPdfToBinaryCard(tabId, navSeq, pdfInfo, reason) {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
@@ -1920,26 +2081,18 @@ Item {
         var info = pdfInfo || t.pdfState
         if (!info) return
         var safeName = info.filename || ("document-" + String(info.cid || "").slice(0, 12) + ".pdf")
-        var cardHtml = Logic.formatPdfFallbackCardHtml({
-            filename: safeName,
+        var baseMeta = info.meta || {}
+        attachFallbackCardPage(tabId, navSeq, {
             cid: info.cid || "",
             sha256: info.sha256 || "",
+            filename: safeName,
+            mime: "application/pdf",
             source: info.source || "LEZ",
-            size: info.size || 0,
+            path: String(info.path || "/"),
+            size: Number(info.size || 0),
             reason: reason || "",
-        })
-        var baseMeta = info.meta || {}
-        renderHtmlStatic(tabId, navSeq, cardHtml, Logic.createSafeMap(), Object.assign({}, baseMeta, {
+        }, Object.assign({}, baseMeta, {
             title: safeName,
-            downloads: [{
-                href: "cid://" + String(info.cid || ""),
-                cid: String(info.cid || ""),
-                sha256: String(info.sha256 || ""),
-                path: String(info.path || "/"),
-                source: String(info.source || "LEZ"),
-                filename: safeName,
-                label: safeName,
-            }],
         }), info.siteInfo || t.siteInfo)
     }
 
@@ -2863,8 +3016,15 @@ Item {
                             }, siteInfoObj)
                             return
                         }
-                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
-                        renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
+                        attachFallbackCardPage(tabId, outSeq, {
+                            cid: binCid,
+                            sha256: binSha,
+                            filename: binName,
+                            mime: String(data.content_type || "application/octet-stream"),
+                            source: binSource,
+                            path: data.path || reqPath,
+                            size: Number(data.size || 0),
+                        }, {
                             mode: data.mode || "links",
                             source: binSource,
                             title: binName,
@@ -4827,32 +4987,16 @@ Item {
             var rawCandidateName = Logic.sanitizeFilenameDisplay(dl.filename || "")
             var nameCheck = rawCandidateName ? Logic.validateSaveFilename(rawCandidateName) : { ok: false }
             var safeBinName = nameCheck.ok ? nameCheck.filename : ("file-" + dl.cid.slice(0, 12) + ".bin")
-            var escBinName = Logic.escapeHtml(safeBinName)
-            var escBinMime = Logic.escapeHtml(bareMime || "application/octet-stream")
-            var dlHref = "cid://" + dl.cid
-            var binCardHtml = "<!doctype html><html><head><title>" + escBinName + "</title><style>"
-                + "body{margin:0;padding:32px 24px;}"
-                + ".card{max-width:640px;margin:0 auto;padding:24px;border:1px solid #8884;border-radius:10px;}"
-                + ".meta{font-family:monospace;font-size:13px;word-break:break-all;}"
-                + ".dlbtn{display:inline-block;margin-top:12px;padding:10px 16px;border-radius:6px;background:#1e66f5;color:#ffffff;text-decoration:none;font-weight:600;}"
-                + "</style></head><body><div class=\"card\">"
-                + "<h1>" + escBinName + "</h1>"
-                + "<p>Verified file from " + Logic.escapeHtml(pageSource) + ". This MIME type (<code>" + escBinMime + "</code>) is not rendered inline; you can save the verified file to your Downloads folder.</p>"
-                + "<p class=\"meta\">Size: " + allBytes.length + " bytes</p>"
-                + "<p class=\"meta\">CID: " + Logic.escapeHtml(dl.cid) + "</p>"
-                + "<p class=\"meta\">SHA-256: " + actualHash + "</p>"
-                + "<p><a class=\"dlbtn\" href=\"" + dlHref + "\" download=\"" + escBinName + "\">Save to Downloads</a></p>"
-                + "</div></body></html>"
-            renderHtmlStatic(dl.tabId, dl.navSeq, binCardHtml, Logic.createSafeMap(), Object.assign({}, pageMeta, {
+            attachFallbackCardPage(dl.tabId, dl.navSeq, {
+                cid: dl.cid,
+                sha256: actualHash,
+                filename: safeBinName,
+                mime: bareMime || "application/octet-stream",
+                source: pageSource,
+                path: dl.path || "/",
+                size: allBytes.length,
+            }, Object.assign({}, pageMeta, {
                 title: safeBinName,
-                downloads: [{
-                    href: dlHref,
-                    cid: dl.cid,
-                    sha256: actualHash,
-                    source: pageSource,
-                    filename: safeBinName,
-                    label: safeBinName,
-                }],
             }), readerSiteInfo)
             return
         }
@@ -8399,6 +8543,7 @@ Item {
                             && !root.activeTabReadingMode
                             && root.activeTab.staticDoc !== null
                             && !root.activeTab.pdfState
+                            && !root.activeTab.fallbackCardState
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
                             && !root.activeTab.noSiteState
@@ -8487,6 +8632,9 @@ Item {
                         pdfPath: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.path || "/") : "/"
                         pdfSize: (visible && root.activeTab && root.activeTab.pdfState) ? Number(root.activeTab.pdfState.size || 0) : 0
                         pdfTitle: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.title || "") : ""
+                        pdfTabKind: (visible && root.activeTab) ? String(root.activeTab.kind || "") : ""
+                        pdfTabHost: (visible && root.activeTab) ? String(root.activeTab.host || "") : ""
+                        pdfRootCid: (visible && root.activeTab) ? String(root.activeTab.rootCid || "") : ""
                         isDark: Theme.isDark
                         surfaceBg: root.slate
                         cardSurface: root.card
@@ -8517,12 +8665,263 @@ Item {
                         }
                     }
 
+                    // A4. Native "not rendered inline" Fallback Card (with Save to Downloads + optional Save to my shelf)
+                    Flickable {
+                        id: fallbackCardView
+                        objectName: "lnsb.fallback.card"
+                        anchors.fill: parent
+                        clip: true
+                        contentWidth: width
+                        contentHeight: fallbackCardBox.implicitHeight + px(64)
+                        visible: root.activeTab !== null
+                            && !root.activeTabIsHistory
+                            && !root.activeTabReadingMode
+                            && root.activeTab.fallbackCardState !== null
+                            && root.activeTab.fallbackCardState !== undefined
+                            && !root.activeTab.pdfState
+                            && !root.activeTab.notFoundState
+                            && !root.activeTab.storageError
+                            && !root.activeTab.noSiteState
+
+                        readonly property var fb: (visible && root.activeTab) ? root.activeTab.fallbackCardState : null
+
+                        Rectangle {
+                            anchors.fill: parent
+                            color: root.slate
+                        }
+
+                        Rectangle {
+                            id: fallbackCardBox
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            y: px(32)
+                            width: Math.min(parent.width - px(48), px(640))
+                            implicitHeight: fbCol.implicitHeight + px(48)
+                            radius: px(10)
+                            color: root.card
+                            border.width: 1
+                            border.color: root.line
+
+                            ColumnLayout {
+                                id: fbCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: px(24)
+                                spacing: px(12)
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: fallbackCardView.fb ? fallbackCardView.fb.filename : ""
+                                    color: root.ink
+                                    font.family: root.sans
+                                    font.pixelSize: px(20)
+                                    font.bold: true
+                                    Accessible.role: Accessible.Heading
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: fallbackCardView.fb
+                                        ? ("Verified file from " + fallbackCardView.fb.source + ". This MIME type (" + fallbackCardView.fb.mime + ") is not rendered inline; you can save the verified file to your Downloads folder.")
+                                        : ""
+                                    color: root.ink
+                                    font.family: root.sans
+                                    font.pixelSize: px(13)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.reason)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: fallbackCardView.fb ? (fallbackCardView.fb.reason || "") : ""
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(12)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.size > 0)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    text: fallbackCardView.fb ? ("Size: " + fallbackCardView.fb.size + " bytes") : ""
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(12)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.cid)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    text: fallbackCardView.fb ? ("CID: " + fallbackCardView.fb.cid) : ""
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(12)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.sha256)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    text: fallbackCardView.fb ? ("SHA-256: " + fallbackCardView.fb.sha256) : ""
+                                    color: root.dim
+                                    font.family: root.mono
+                                    font.pixelSize: px(12)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: px(4)
+                                    spacing: px(10)
+
+                                    Rectangle {
+                                        id: fbSaveBtn
+                                        objectName: "lnsb.fallback.save"
+                                        width: fbSaveLabel.implicitWidth + px(28)
+                                        height: px(36)
+                                        radius: px(6)
+                                        color: "#1e66f5"
+                                        border.width: fbSaveBtn.activeFocus ? 2 : 0
+                                        border.color: root.focusRing
+                                        activeFocusOnTab: true
+                                        function triggerSave() {
+                                            if (fallbackCardView.fb) {
+                                                root.requestNativeDownload({
+                                                    href: "cid://" + fallbackCardView.fb.cid,
+                                                    cid: fallbackCardView.fb.cid,
+                                                    sha256: fallbackCardView.fb.sha256,
+                                                    filename: fallbackCardView.fb.filename,
+                                                    source: fallbackCardView.fb.source,
+                                                    path: fallbackCardView.fb.path,
+                                                    label: fallbackCardView.fb.filename,
+                                                })
+                                            }
+                                        }
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: fallbackCardView.fb ? ("Save " + fallbackCardView.fb.filename + " to Downloads") : "Save to Downloads"
+                                        Accessible.onPressAction: fbSaveBtn.triggerSave()
+                                        Keys.onReturnPressed: function(e) { fbSaveBtn.triggerSave(); e.accepted = true }
+                                        Keys.onEnterPressed: function(e) { fbSaveBtn.triggerSave(); e.accepted = true }
+                                        Keys.onSpacePressed: function(e) { fbSaveBtn.triggerSave(); e.accepted = true }
+                                        Text {
+                                            id: fbSaveLabel
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: "Save to Downloads"
+                                            color: "#ffffff"
+                                            font.family: root.sans
+                                            font.pixelSize: px(13)
+                                            font.weight: Font.DemiBold
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: fbSaveBtn.triggerSave()
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        id: fbSaveShelfBtn
+                                        objectName: "lnsb.fallback.saveShelf"
+                                        visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.canSaveToShelf)
+                                        width: fbSaveShelfLabel.implicitWidth + px(28)
+                                        height: px(36)
+                                        radius: px(6)
+                                        color: root.card
+                                        border.width: fbSaveShelfBtn.activeFocus ? 2 : 1
+                                        border.color: fbSaveShelfBtn.activeFocus ? root.focusRing : root.brass
+                                        enabled: Boolean(fallbackCardView.fb && !fallbackCardView.fb.shelfBusy)
+                                        opacity: enabled ? 1.0 : 0.55
+                                        activeFocusOnTab: visible && enabled
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: fallbackCardView.fb ? ("Save " + fallbackCardView.fb.filename + " to my shelf") : "Save to my shelf"
+                                        Accessible.onPressAction: {
+                                            if (enabled && root.activeTab) {
+                                                root.saveFallbackCardToShelf(root.activeTab.id, root.activeTab.navSeq)
+                                            }
+                                        }
+                                        Keys.onReturnPressed: function(e) {
+                                            if (enabled && root.activeTab) root.saveFallbackCardToShelf(root.activeTab.id, root.activeTab.navSeq)
+                                            e.accepted = true
+                                        }
+                                        Keys.onEnterPressed: function(e) {
+                                            if (enabled && root.activeTab) root.saveFallbackCardToShelf(root.activeTab.id, root.activeTab.navSeq)
+                                            e.accepted = true
+                                        }
+                                        Keys.onSpacePressed: function(e) {
+                                            if (enabled && root.activeTab) root.saveFallbackCardToShelf(root.activeTab.id, root.activeTab.navSeq)
+                                            e.accepted = true
+                                        }
+                                        Text {
+                                            id: fbSaveShelfLabel
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: "Save to my shelf"
+                                            color: root.ink
+                                            font.family: root.sans
+                                            font.pixelSize: px(13)
+                                            font.weight: Font.DemiBold
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            enabled: fbSaveShelfBtn.enabled
+                                            cursorShape: fbSaveShelfBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: {
+                                                if (root.activeTab) {
+                                                    root.saveFallbackCardToShelf(root.activeTab.id, root.activeTab.navSeq)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    id: fbShelfStatusTxt
+                                    objectName: "lnsb.fallback.shelfStatus"
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.shelfStatusText)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: fallbackCardView.fb ? (fallbackCardView.fb.shelfStatusText || "") : ""
+                                    color: (fallbackCardView.fb && fallbackCardView.fb.shelfStatusError)
+                                        ? (Theme.isDark ? "#fca5a5" : "#b91c1c")
+                                        : (Theme.isDark ? "#86efac" : "#15803d")
+                                    font.family: root.sans
+                                    font.pixelSize: px(13)
+                                    font.weight: Font.Medium
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+                            }
+                        }
+                    }
+
                     // B. Loading Indicator
                     Rectangle {
                         visible: root.activeTab !== null
                             && root.activeTab.loading
                             && root.activeTab.staticDoc === null
                             && !root.activeTab.pdfState
+                            && !root.activeTab.fallbackCardState
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
                             && !root.activeTab.noSiteState

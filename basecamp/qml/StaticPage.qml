@@ -79,6 +79,14 @@ Rectangle {
         pdfSaveRequested(String(cid || ""), String(sha256 || ""), String(filename || ""), String(source || ""), String(path || ""))
     }
 
+    function requestSaveToShelf(source, title, done) {
+        if (imageHost && imageHost.requestSaveToShelf) {
+            imageHost.requestSaveToShelf(source, title, done)
+        } else if (done) {
+            done(Logic.interpretShelfQueueReply(false, "module not loaded"))
+        }
+    }
+
     readonly property int effectiveSkippedCount: Math.max(
         Number(skippedUnverifiedCount || 0),
         (doc && doc.skipped_unverified) ? Number(doc.skipped_unverified) : 0

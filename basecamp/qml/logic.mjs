@@ -693,7 +693,7 @@ export function isTransientBusyNotice(rawNotice) {
 export function shouldShowNoticeBanner(rawNotice, activeTab) {
   const s = String(rawNotice || "").trim();
   if (!s) return false;
-  if (isTransientBusyNotice(s) && activeTab && (activeTab.staticDoc || activeTab.pdfState) && !activeTab.loading) {
+  if (isTransientBusyNotice(s) && activeTab && (activeTab.staticDoc || activeTab.pdfState || activeTab.fallbackCardState) && !activeTab.loading) {
     return false;
   }
   return true;
@@ -3540,6 +3540,7 @@ export function createTab(id, opts) {
     stylesheetsMap: o.stylesheetsMap || null,
     staticDoc: o.staticDoc || null,
     pdfState: o.pdfState || null,
+    fallbackCardState: o.fallbackCardState || null,
     imageDataMap: o.imageDataMap || null,
     fontUrlMap: o.fontUrlMap || null,
     assetBudget: o.assetBudget || createPageAssetBudget(0, 0),
@@ -3573,6 +3574,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     rootSha256: "",
     staticDoc: null,
     pdfState: null,
+    fallbackCardState: null,
     pageData: null,
     siteInfo: null,
     lezChunkInfo: null,
@@ -3588,7 +3590,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
 }
 
 export function stopTabLoadingState(tab) {
-  const hasDoc = Boolean(tab && (tab.staticDoc || tab.pdfState));
+  const hasDoc = Boolean(tab && (tab.staticDoc || tab.pdfState || tab.fallbackCardState));
   const isStale = Boolean(hasDoc && tab && tab.staleVersion);
   return Object.assign({}, tab, {
     loading: false,
@@ -3618,6 +3620,7 @@ export function errorTabState(tab, cid, path, message, extra) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     pdfState: null,
+    fallbackCardState: null,
     pageData: null,
     source: "",
     lezChunkInfo: null,
@@ -3637,6 +3640,7 @@ export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     pdfState: null,
+    fallbackCardState: null,
     lezChunkInfo: null,
     storageError: null,
     noSiteState: null,
@@ -3694,6 +3698,7 @@ export function noSiteTabState(tab, nameOrInfo) {
     skippedUnverifiedCount: 0,
     staticDoc: null,
     pdfState: null,
+    fallbackCardState: null,
     pageData: null,
     siteInfo: null,
     lezChunkInfo: null,
@@ -3862,7 +3867,7 @@ export function formatBadgeState(tab, badgeExpanded) {
   if (tab.loading) {
     return { visible: true, verified: false, label: "..." };
   }
-  const canVerify = Boolean(tab.verified && (tab.staticDoc || tab.pdfState) && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
+  const canVerify = Boolean(tab.verified && (tab.staticDoc || tab.pdfState || tab.fallbackCardState) && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
   }
@@ -9700,4 +9705,225 @@ export function formatPdfFallbackCardHtml(opts) {
     + (sha ? ("<p class=\"meta\">SHA-256: " + sha + "</p>") : "")
     + "<p><a class=\"dlbtn\" href=\"" + dlHref + "\" download=\"" + escName + "\">Save to Downloads</a></p>"
     + "</div></body></html>";
+}
+
+// ── Save to Parallel Shelf ───────────────────────────────────────────────────
+
+export const PARALLEL_SHELF_MODULE = "parallel_shelf_core";
+export const PARALLEL_SHELF_EXTENSIONS = ["txt", "md", "pdf", "epub", "mp3", "m4a", "ogg"];
+export const PARALLEL_SHELF_TITLE_MAX = 200;
+export const SHELF_SENDING_MSG = "Sending to Parallel Shelf…";
+export const SHELF_SENT_MSG = "Sent. Open Parallel Shelf to share it.";
+export const SHELF_NOT_INSTALLED_MSG =
+  "Parallel Shelf is not installed. Install it from the Package Manager to keep this on a shelf.";
+
+const SHELF_LNS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+
+export function isParallelShelfSupportedFile(filename, mimeType) {
+  const name = String(filename === undefined || filename === null ? "" : filename).trim();
+  const slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+  const base = slash >= 0 ? name.slice(slash + 1) : name;
+  const dot = base.lastIndexOf(".");
+  if (dot > 0 && dot < base.length - 1) {
+    const ext = base.slice(dot + 1).toLowerCase();
+    if (PARALLEL_SHELF_EXTENSIONS.indexOf(ext) >= 0) return true;
+    if (ext !== "bin") return false;
+  }
+  const bare = String(mimeType === undefined || mimeType === null ? "" : mimeType)
+    .toLowerCase()
+    .split(";")[0]
+    .trim();
+  return bare === "application/pdf"
+    || bare === "application/epub+zip"
+    || bare === "text/plain"
+    || bare === "text/markdown"
+    || bare === "text/x-markdown"
+    || bare === "audio/mpeg"
+    || bare === "audio/mp3"
+    || bare === "audio/mp4"
+    || bare === "audio/x-m4a"
+    || bare === "audio/m4a"
+    || bare === "audio/aac"
+    || bare === "audio/ogg"
+    || bare === "application/ogg";
+}
+
+export function shelfTitleFromFilename(filename) {
+  const raw = String(filename === undefined || filename === null ? "" : filename)
+    .replace(/\s+/g, " ")
+    .replace(BIDI_OR_CTRL_GLOBAL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!raw) return "";
+  const slash = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+  const base = (slash >= 0 ? raw.slice(slash + 1) : raw).trim();
+  const dot = base.lastIndexOf(".");
+  const stem = (dot > 0 && dot < base.length - 1) ? base.slice(0, dot) : base;
+  return sanitizeDisplayText(stem, PARALLEL_SHELF_TITLE_MAX);
+}
+
+/**
+ * Picks `{ source, title }` to send to `parallel_shelf_core.queueIncoming(source, title)`.
+ * - `source` is `lns://<name>` when the tab was opened directly by name (and the name fits
+ *   Parallel Shelf's LNS name rule and points at this file, not a multi-file subpath or embedded iframe),
+ *   else the bare CID.
+ * - `title` is the file name without its extension, plain text, trimmed, <= 200 chars.
+ */
+export function buildShelfIncomingPayload(opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const embedded = Boolean(o.embedded);
+  const tabKind = String(o.tabKind || "").toLowerCase();
+  const rawHost = String(o.tabHost || "").trim().toLowerCase();
+  const rawPath = String(o.path || "/").trim();
+  let cid = String(o.cid || "").trim();
+  if (cid.toLowerCase().indexOf("cid://") === 0) cid = cid.slice(6).trim();
+  let rootCid = String(o.rootCid || "").trim();
+  if (rootCid.toLowerCase().indexOf("cid://") === 0) rootCid = rootCid.slice(6).trim();
+
+  const isRootTarget = !rawPath || rawPath === "/" || (cid && rootCid && cid === rootCid);
+  let source = "";
+  if (!embedded && tabKind === "lns" && isRootTarget && SHELF_LNS_NAME_RE.test(rawHost)) {
+    source = "lns://" + rawHost;
+  } else if (cid) {
+    source = cid;
+  } else if (!embedded && tabKind === "lns" && SHELF_LNS_NAME_RE.test(rawHost)) {
+    source = "lns://" + rawHost;
+  }
+
+  if (!source) {
+    return { ok: false, source: "", title: "", error: "No LNS name or CID is available for this file." };
+  }
+
+  const title = shelfTitleFromFilename(o.filename || "");
+  return { ok: true, source, title, error: "" };
+}
+
+export function isParallelShelfMissingError(err) {
+  const s = String(err === undefined || err === null ? "" : err).toLowerCase();
+  if (!s) return true;
+  return s.indexOf("module not loaded") >= 0
+    || s.indexOf("module is not loaded") >= 0
+    || s.indexOf("module not found") >= 0
+    || s.indexOf("unknown module") >= 0
+    || s.indexOf("no such module") >= 0
+    || s.indexOf("not installed") >= 0
+    || s.indexOf("not running") >= 0
+    || s.indexOf("not loaded") >= 0
+    || s.indexOf("not available") >= 0
+    || s.indexOf("not registered") >= 0
+    || s.indexOf("cannot find module") >= 0
+    || s.indexOf("plugin not found") >= 0
+    || s.indexOf("no logos bridge") >= 0
+    || s.indexOf("run inside basecamp") >= 0
+    || s.indexOf("timeout") >= 0
+    || s.indexOf("timed out") >= 0
+    || s.indexOf("no answer") >= 0
+    || s.indexOf("did not answer") >= 0
+    || s.indexOf("empty reply") >= 0;
+}
+
+/**
+ * Interprets the outcome of `callCore("parallel_shelf_core", "queueIncoming", [source, title])`.
+ * Handles both direct `{queued: n}` values and double-wrapped JSON strings from `parallel_shelf_core`.
+ */
+export function interpretShelfQueueReply(ok, valueOrError) {
+  if (!ok) {
+    if (isParallelShelfMissingError(valueOrError)) {
+      return { ok: false, missing: true, message: SHELF_NOT_INSTALLED_MSG, queued: 0 };
+    }
+    const text = sanitizeDisplayText(String(valueOrError || ""), 240);
+    return { ok: false, missing: false, message: text || "Could not send to Parallel Shelf.", queued: 0 };
+  }
+
+  let cur = valueOrError;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth++) {
+    try {
+      cur = JSON.parse(cur);
+    } catch (e) {
+      break;
+    }
+  }
+
+  if (cur && typeof cur === "object") {
+    if (cur.success === false) {
+      const errText = String(cur.error || cur.message || "");
+      if (isParallelShelfMissingError(errText)) {
+        return { ok: false, missing: true, message: SHELF_NOT_INSTALLED_MSG, queued: 0 };
+      }
+      return {
+        ok: false,
+        missing: false,
+        message: sanitizeDisplayText(errText, 240) || "Could not send to Parallel Shelf.",
+        queued: 0,
+      };
+    }
+    if (cur.success === true && cur.value !== undefined) {
+      cur = cur.value;
+      if (typeof cur === "string") {
+        try { cur = JSON.parse(cur); } catch (e) { /* keep */ }
+      }
+    }
+  }
+
+  if (cur && typeof cur === "object" && typeof cur.queued === "number" && cur.queued >= 0) {
+    return { ok: true, missing: false, message: SHELF_SENT_MSG, queued: cur.queued };
+  }
+  if (cur && typeof cur === "object" && cur.error) {
+    const errText = String(cur.error);
+    if (isParallelShelfMissingError(errText)) {
+      return { ok: false, missing: true, message: SHELF_NOT_INSTALLED_MSG, queued: 0 };
+    }
+    return { ok: false, missing: false, message: sanitizeDisplayText(errText, 240), queued: 0 };
+  }
+  return { ok: false, missing: true, message: SHELF_NOT_INSTALLED_MSG, queued: 0 };
+}
+
+/**
+ * Pure state machine for the "Save to my shelf" button (in-flight lock, immediate
+ * "Sending to Parallel Shelf…" status, persistent result message, reset on doc change).
+ */
+export function createShelfSendController(invokeQueue) {
+  let busy = false;
+  let statusText = "";
+  let isError = false;
+  let gen = 0;
+
+  function trigger(payloadOpts, onUpdate) {
+    if (busy) return false;
+    const payload = buildShelfIncomingPayload(payloadOpts);
+    if (!payload.ok) {
+      isError = true;
+      statusText = payload.error;
+      if (typeof onUpdate === "function") onUpdate(state());
+      return false;
+    }
+    busy = true;
+    isError = false;
+    statusText = SHELF_SENDING_MSG;
+    const myGen = ++gen;
+    if (typeof onUpdate === "function") onUpdate(state());
+
+    invokeQueue(payload.source, payload.title, function (ok, valueOrError) {
+      if (myGen !== gen) return;
+      const res = interpretShelfQueueReply(ok, valueOrError);
+      busy = false;
+      isError = !res.ok;
+      statusText = res.message;
+      if (typeof onUpdate === "function") onUpdate(state());
+    });
+    return true;
+  }
+
+  function reset() {
+    gen += 1;
+    busy = false;
+    statusText = "";
+    isError = false;
+  }
+
+  function state() {
+    return { busy, disabled: busy, statusText, isError };
+  }
+
+  return { trigger, reset, state };
 }
