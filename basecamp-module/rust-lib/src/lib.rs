@@ -333,6 +333,21 @@ pub trait LnsBrowserCoreModule: Send + 'static {
         program_id: String,
     ) -> String;
 
+    /// Same fetch and checks as `fetch_cid_blob`, but the verified bytes never cross IPC: they are
+    /// written to a new file in `dest_dir`, which must be an existing folder inside Basecamp's
+    /// `module_data` (another app's own data folder, e.g. Parallel Shelf's staging folder). The
+    /// file is named from the file's own name (or `<sha256-prefix>.<ext>`), never replaces a file,
+    /// and is owner-only. Returns `{path, filename, sha256, size, content_type, source,
+    /// from_cache}`. The caller should still check the SHA-256 of the file it reads.
+    fn fetch_cid_to_dir(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+        dest_dir: String,
+    ) -> String;
+
     /// Renders a single 1-based page of a verified PDF (`cid`, pinned/verified `expected_sha256`,
     /// 1-based `page`, target pixel width `width_px`) to PNG using the module's bundled `pdfinfo`
     /// and `pdftoppm` tools in `bin/` (never `PATH`). Only renders bytes already verified by
@@ -904,6 +919,134 @@ fn effective_storage_peers(configured: &[String], use_default_seed_peer: bool) -
 
 /// Short Settings text: what using the built-in seed peer means for privacy.
 const DEFAULT_SEED_PEER_PRIVACY_NOTE: &str = "While the built-in seed peer is in use, that node sees your IP address and which files you fetch from Logos Storage, and your DNS resolver sees a lookup of its host name, seed.lnsweb.online. Turn it off in Settings to use only your own peers or Storage's own peer discovery.";
+
+/// `fetch_cid_to_dir`: the destination must be an existing, real folder inside Basecamp's
+/// `module_data` folder (where every app keeps its own data), after resolving symlinks.
+pub fn export_dest_dir(module_data: &Path, raw: &str) -> Result<PathBuf, String> {
+    const OUTSIDE: &str = "that folder is not an app data folder inside Basecamp";
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(OUTSIDE.to_owned());
+    }
+    let wanted = Path::new(raw);
+    if !wanted.is_absolute() {
+        return Err(OUTSIDE.to_owned());
+    }
+    if module_data.file_name().and_then(|n| n.to_str()) != Some("module_data") {
+        return Err("this browser's data folder is not inside Basecamp's module_data".to_owned());
+    }
+    let root = fs::canonicalize(module_data).map_err(|_| OUTSIDE.to_owned())?;
+    let dir = fs::canonicalize(wanted).map_err(|_| OUTSIDE.to_owned())?;
+    let meta = fs::metadata(&dir).map_err(|_| OUTSIDE.to_owned())?;
+    if !meta.is_dir() || dir == root || !dir.starts_with(&root) {
+        return Err(OUTSIDE.to_owned());
+    }
+    Ok(dir)
+}
+
+/// File name for `fetch_cid_to_dir`: the file's own name when it is a plain name with an
+/// extension, else `<first 16 of sha256>.<pdf|bin>`.
+pub fn export_file_name(filename: &str, sha256: &str, is_pdf: bool) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .take(180)
+        .collect();
+    let clean = clean.trim_start_matches('.').trim().to_owned();
+    let has_ext = clean
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+    if has_ext {
+        return clean;
+    }
+    let prefix: String = sha256.chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect();
+    let prefix = if prefix.is_empty() { "file".to_owned() } else { prefix };
+    format!("{prefix}.{}", if is_pdf { "pdf" } else { "bin" })
+}
+
+/// Writes `body` to a NEW owner-only file `dir/name` (never replaces one; adds `-1`, `-2`, ...).
+pub fn write_new_private_file(dir: &Path, name: &str, body: &[u8]) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        return Err("invalid file name".to_owned());
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((a, b)) if !a.is_empty() => (a.to_owned(), format!(".{b}")),
+        _ => (name.to_owned(), String::new()),
+    };
+    for n in 0..100u32 {
+        let candidate = if n == 0 { name.to_owned() } else { format!("{stem}-{n}{ext}") };
+        let path = dir.join(&candidate);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                let res = file.write_all(body).and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("could not write the file: {e}"));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not create the file: {e}")),
+        }
+    }
+    Err("too many files with that name".to_owned())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn dest_must_be_inside_module_data() {
+        let base = std::env::temp_dir().join(format!("lnsb-export-{}", std::process::id()));
+        let md = base.join("module_data");
+        let shelf = md.join("parallel_shelf_core").join("stage");
+        fs::create_dir_all(&shelf).unwrap();
+        let outside = base.join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        assert!(export_dest_dir(&md, shelf.to_str().unwrap()).is_ok());
+        assert!(export_dest_dir(&md, outside.to_str().unwrap()).is_err());
+        assert!(export_dest_dir(&md, md.to_str().unwrap()).is_err());
+        assert!(export_dest_dir(&md, "relative/dir").is_err());
+        assert!(export_dest_dir(&md, shelf.join("missing").to_str().unwrap()).is_err());
+        let dotdot = format!("{}/../../elsewhere", shelf.to_str().unwrap());
+        assert!(export_dest_dir(&md, &dotdot).is_err());
+        #[cfg(unix)]
+        {
+            let link = md.join("parallel_shelf_core").join("link-out");
+            let _ = std::os::unix::fs::symlink(&outside, &link);
+            assert!(export_dest_dir(&md, link.to_str().unwrap()).is_err());
+        }
+        assert!(export_dest_dir(&base.join("not_module_data"), shelf.to_str().unwrap()).is_err());
+
+        let p1 = write_new_private_file(&shelf, "lan-issue-03.pdf", b"%PDF-1").unwrap();
+        let p2 = write_new_private_file(&shelf, "lan-issue-03.pdf", b"%PDF-2").unwrap();
+        assert_eq!(p1.file_name().unwrap(), "lan-issue-03.pdf");
+        assert_eq!(p2.file_name().unwrap(), "lan-issue-03-1.pdf");
+        assert_eq!(fs::read(&p1).unwrap(), b"%PDF-1");
+        assert!(write_new_private_file(&shelf, "../x.pdf", b"x").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_names() {
+        assert_eq!(export_file_name("lan-issue-03.pdf", "ab", true), "lan-issue-03.pdf");
+        assert_eq!(export_file_name("../../etc/passwd", "6814f64427f035fa00", false), "6814f64427f035fa.bin");
+        assert_eq!(export_file_name("noext", "6814f64427f035fa00", true), "6814f64427f035fa.pdf");
+        assert_eq!(export_file_name(".hidden.pdf", "ab", true), "hidden.pdf");
+        assert_eq!(export_file_name("a:b?.epub", "ab", false), "a_b_.epub");
+    }
+}
 
 /// Security (Round 3 Finding 3): every `~/.config/lns-browser/*.json` file is written atomically
 /// (private temp file in the same directory + rename) with owner-only `0600` permissions, and a
@@ -4503,6 +4646,61 @@ impl LnsBrowserCoreModule for LnsBrowser {
         self.fetch_cid_blob_inner(cid, expected_sha256, max_bytes, program_id, true)
     }
 
+    fn fetch_cid_to_dir(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+        dest_dir: String,
+    ) -> String {
+        let Some(module_data) = self
+            .config_dir()
+            .and_then(|d| d.parent().and_then(Path::parent).map(Path::to_path_buf))
+        else {
+            return err("this browser has no data folder, so it cannot hand over files");
+        };
+        let dir = match export_dest_dir(&module_data, &dest_dir) {
+            Ok(d) => d,
+            Err(e) => return err(e),
+        };
+        let (clean_cid, blob) = match self.fetch_cid_blob_bytes(&cid, &expected_sha256, &max_bytes, &program_id) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let filename = blob
+            .lez_meta
+            .as_ref()
+            .map(|m| clean_display_text(&m.filename, 256))
+            .unwrap_or_default();
+        let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
+        let is_pdf = is_pdf_bytes(&blob.bytes);
+        let content_type = if is_pdf
+            && (bare_mime_type(&blob.content_type).is_empty()
+                || bare_mime_type(&blob.content_type) == "application/octet-stream")
+        {
+            "application/pdf".to_owned()
+        } else {
+            blob.content_type.clone()
+        };
+        let name = export_file_name(&filename, &blob.sha256, is_pdf);
+        let path = match write_new_private_file(&dir, &name, &blob.bytes) {
+            Ok(p) => p,
+            Err(e) => return err(e),
+        };
+        ok(json!({
+            "cid": clean_cid,
+            "path": path.to_string_lossy(),
+            "filename": filename,
+            "sha256": blob.sha256,
+            "size": blob.bytes.len(),
+            "content_type": content_type,
+            "is_pdf": is_pdf,
+            "source": blob.origin.source_label(),
+            "from_cache": from_cache,
+        }))
+    }
+
     fn render_pdf_page(
         &mut self,
         cid: String,
@@ -5106,14 +5304,14 @@ impl LnsBrowser {
             .collect()
     }
 
-    fn fetch_cid_blob_inner(
+    /// The fetch behind `fetch_cid_blob` and `fetch_cid_to_dir`: verified bytes, or an error.
+    fn fetch_cid_blob_bytes(
         &mut self,
-        cid: String,
-        expected_sha256: String,
-        max_bytes: String,
-        program_id: String,
-        allow_pdf_ref: bool,
-    ) -> String {
+        cid: &str,
+        expected_sha256: &str,
+        max_bytes: &str,
+        program_id: &str,
+    ) -> Result<(String, VerifiedCidBlob), String> {
         let clean_cid = cid.trim().to_owned();
         let max_cap = if is_lez_chunk_cid(&clean_cid) {
             MAX_BROWSER_FILE_BYTES as usize
@@ -5139,7 +5337,7 @@ impl LnsBrowser {
         let lez_res = if is_lez_chunk_cid(&clean_cid) {
             match self.active_lez_client(&program_id) {
                 Ok(v) => Some(v),
-                Err(e) => return err(e),
+                Err(e) => return Err(e),
             }
         } else {
             None
@@ -5149,7 +5347,7 @@ impl LnsBrowser {
             program_ids: prog.as_slice(),
         });
         let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
-        match fetch_cid_blob_with_sources(
+        fetch_cid_blob_with_sources(
             &clean_cid,
             exp_opt,
             None,
@@ -5158,8 +5356,20 @@ impl LnsBrowser {
             lez_src.as_ref(),
             &mut piece_budget,
             &mut self.disk_cache,
-        ) {
-            Ok(blob) => {
+        )
+        .map(|blob| (clean_cid, blob))
+    }
+
+    fn fetch_cid_blob_inner(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        max_bytes: String,
+        program_id: String,
+        allow_pdf_ref: bool,
+    ) -> String {
+        match self.fetch_cid_blob_bytes(&cid, &expected_sha256, &max_bytes, &program_id) {
+            Ok((clean_cid, blob)) => {
                 let filename = blob
                     .lez_meta
                     .as_ref()
