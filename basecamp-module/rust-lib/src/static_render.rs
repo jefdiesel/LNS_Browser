@@ -1827,7 +1827,9 @@ fn parse_html_dom(
 
         // Strip forbidden / raw scriptable elements with content
         if !is_close && STRIP_CONTENT_TAGS.contains(&tag_name.as_str()) {
-            if !is_self_closing && tag_name != "input" {
+            // `input` and `embed` are void: they have no closing tag, so searching for one would
+            // swallow the rest of the page.
+            if !is_self_closing && tag_name != "input" && tag_name != "embed" {
                 let (_, next_i) = find_raw_close(input, i, &tag_name);
                 i = next_i;
             }
