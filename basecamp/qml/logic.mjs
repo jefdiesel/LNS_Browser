@@ -9713,7 +9713,7 @@ export const PARALLEL_SHELF_MODULE = "parallel_shelf_core";
 export const PARALLEL_SHELF_EXTENSIONS = ["txt", "md", "pdf", "epub", "mp3", "m4a", "ogg"];
 export const PARALLEL_SHELF_TITLE_MAX = 200;
 export const SHELF_SENDING_MSG = "Sending to Parallel Shelf…";
-export const SHELF_SENT_MSG = "Sent. Open Parallel Shelf to share it.";
+export const SHELF_SENT_MSG = "Sent. Open Parallel Shelf to add it to the shelf.";
 export const SHELF_NOT_INSTALLED_MSG =
   "Parallel Shelf is not installed. Install it from the Package Manager to keep this on a shelf.";
 
@@ -9763,7 +9763,7 @@ export function shelfTitleFromFilename(filename) {
 }
 
 /**
- * Picks `{ source, title }` to send to `parallel_shelf_core.queueIncoming(source, title)`.
+ * Picks `{ source, title }` to send to `lns_browser_core.shelf_inbox_add(source, title)` (Parallel Shelf takes it).
  * - `source` is `lns://<name>` when the tab was opened directly by name (and the name fits
  *   Parallel Shelf's LNS name rule and points at this file, not a multi-file subpath or embedded iframe),
  *   else the bare CID.
@@ -9823,7 +9823,7 @@ export function isParallelShelfMissingError(err) {
 }
 
 /**
- * Interprets the outcome of `callCore("parallel_shelf_core", "queueIncoming", [source, title])`.
+ * Interprets the outcome of `callCore("lns_browser_core", "shelf_inbox_add", [source, title])`.
  * Handles both direct `{queued: n}` values and double-wrapped JSON strings from `parallel_shelf_core`.
  */
 export function interpretShelfQueueReply(ok, valueOrError) {

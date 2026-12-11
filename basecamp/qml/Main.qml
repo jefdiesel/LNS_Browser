@@ -1919,7 +1919,9 @@ Item {
     function requestSaveToShelf(source, title, done) {
         var cleanSource = String(source || "").trim()
         var cleanTitle = Logic.sanitizeDisplayText(String(title || ""), Logic.PARALLEL_SHELF_TITLE_MAX)
-        callCore(Logic.PARALLEL_SHELF_MODULE, "queueIncoming", [cleanSource, cleanTitle], function(v) {
+        // The inbox lives in this browser's own core (always running here); Parallel Shelf takes items
+        // from it with lns_browser_core.shelf_inbox_take when it is open.
+        callCore("lns_browser_core", "shelf_inbox_add", [cleanSource, cleanTitle], function(v) {
             if (done) done(Logic.interpretShelfQueueReply(true, v))
         }, function(err) {
             if (done) done(Logic.interpretShelfQueueReply(false, err))

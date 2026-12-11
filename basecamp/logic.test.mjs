@@ -5453,12 +5453,12 @@ test("Save to my shelf: three result messages and button disabled while in fligh
   // 1. OK (direct object and double-wrapped core JSON string)
   const rOk1 = Logic.interpretShelfQueueReply(true, { queued: 1 });
   assert.equal(rOk1.ok, true);
-  assert.equal(rOk1.message, "Sent. Open Parallel Shelf to share it.");
+  assert.equal(rOk1.message, "Sent. Open Parallel Shelf to add it to the shelf.");
 
   const rOk2 = Logic.interpretShelfQueueReply(true, JSON.stringify({ success: true, value: { queued: 3 }, error: "" }));
   assert.equal(rOk2.ok, true);
   assert.equal(rOk2.queued, 3);
-  assert.equal(rOk2.message, "Sent. Open Parallel Shelf to share it.");
+  assert.equal(rOk2.message, "Sent. Open Parallel Shelf to add it to the shelf.");
 
   // 2. Module missing / no answer
   const missingErrors = [
@@ -5524,7 +5524,7 @@ test("Save to my shelf: three result messages and button disabled while in fligh
   assert.deepEqual(ctrl.state(), {
     busy: false,
     disabled: false,
-    statusText: "Sent. Open Parallel Shelf to share it.",
+    statusText: "Sent. Open Parallel Shelf to add it to the shelf.",
     isError: false,
   });
 
@@ -5593,7 +5593,7 @@ test("Save to my shelf: button shown only for supported Parallel Shelf file type
   assert.ok(pdfViewQml.includes("enabled: !pdfView.shelfBusy"), "PdfView button must disable while in flight");
   assert.ok(pdfViewQml.includes('objectName: "lnsb.pdf.shelfStatus"'), "PdfView must show persistent shelf status line");
   assert.ok(mainQml.includes('objectName: "lnsb.fallback.saveShelf"'), "Main.qml fallback card must expose lnsb.fallback.saveShelf");
-  assert.ok(mainQml.includes('"queueIncoming"'), "Main.qml must call parallel_shelf_core.queueIncoming");
+  assert.ok(mainQml.includes('"shelf_inbox_add"'), "Main.qml must call lns_browser_core.shelf_inbox_add");
   assert.ok(mainQml.includes("Logic.isParallelShelfSupportedFile("), "Main.qml must gate fallback shelf button on supported file types");
 
   // Do not add Parallel Shelf to browser metadata dependencies (it is optional).

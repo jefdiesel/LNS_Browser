@@ -301,6 +301,14 @@ pub trait LnsBrowserCoreModule: Send + 'static {
     /// so in plain words. Pick another profile with `config_set({"network": "<name>"})`.
     fn network_get(&mut self) -> String;
 
+    /// "Save to my shelf": puts `source` (`lns://<name>` or a CID) and a plain-text `title` in a
+    /// small inbox (at most 20 items, oldest dropped) in this core's data folder, for Parallel
+    /// Shelf to pick up with `shelf_inbox_take`. Returns `{queued}` or an error.
+    fn shelf_inbox_add(&mut self, source: String, title: String) -> String;
+
+    /// Takes the oldest "Save to my shelf" item: `{source, title, queued_at}`, or `{empty: true}`.
+    fn shelf_inbox_take(&mut self) -> String;
+
     /// Fetches a single CID through the unified byte layer: `lez-chunk` CIDs go ONLY to LEZ
     /// (self-verifying manifest -> Merkle root -> file SHA-256, plus optional parent-pinned
     /// `expected_sha256` check), never to Logos Storage; other CIDs require a pinned 64-hex
@@ -4381,6 +4389,41 @@ impl LnsBrowserCoreModule for LnsBrowser {
         ok(self.network_json())
     }
 
+    fn shelf_inbox_add(&mut self, source: String, title: String) -> String {
+        let Some(src) = shelf_inbox_source(&source) else {
+            return err("Only an LNS name (lns://name) or a CID can be sent to Parallel Shelf.");
+        };
+        let title = clean_display_text(&title, SHELF_INBOX_TITLE_MAX);
+        let mut items = self.shelf_inbox_items();
+        let queued_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        items.push(json!({ "source": src, "title": title, "queued_at": queued_at }));
+        while items.len() > SHELF_INBOX_MAX {
+            items.remove(0);
+        }
+        if self.config_dir().is_none() {
+            return err("Parallel Shelf inbox is unavailable (no data folder).");
+        }
+        match self.write_persisted_json(SHELF_INBOX_FILE, &Value::Array(items.clone())) {
+            Ok(()) => ok(json!({ "queued": items.len() })),
+            Err(e) => err(format!("Could not save to the Parallel Shelf inbox: {e}")),
+        }
+    }
+
+    fn shelf_inbox_take(&mut self) -> String {
+        let mut items = self.shelf_inbox_items();
+        if items.is_empty() {
+            return ok(json!({ "empty": true }));
+        }
+        let first = items.remove(0);
+        if let Err(e) = self.write_persisted_json(SHELF_INBOX_FILE, &Value::Array(items)) {
+            return err(format!("Could not update the Parallel Shelf inbox: {e}"));
+        }
+        ok(first)
+    }
+
     fn fetch_cid_blob(
         &mut self,
         cid: String,
@@ -4926,7 +4969,57 @@ fn open_url_windows(url: &str) -> Result<(), String> {
     }
 }
 
+pub const SHELF_INBOX_FILE: &str = "shelf-inbox.json";
+pub const SHELF_INBOX_MAX: usize = 20;
+pub const SHELF_INBOX_TITLE_MAX: usize = 200;
+
+/// A "Save to my shelf" source in canonical form: `lns://<name>` for an LNS name (with or without
+/// the scheme), or the CID itself for a lez-chunk or Logos Storage CID. Anything else is refused.
+pub fn shelf_inbox_source(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let name = t.strip_prefix("lns://").unwrap_or(t).trim_end_matches('/');
+    if is_lez_chunk_cid(t) || is_valid_cid(t) {
+        return Some(t.to_owned());
+    }
+    if is_valid_lns_name(name) {
+        return Some(format!("lns://{name}"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod shelf_inbox_tests {
+    use super::*;
+
+    #[test]
+    fn shelf_inbox_source_forms() {
+        assert_eq!(shelf_inbox_source("lns://lan-03").as_deref(), Some("lns://lan-03"));
+        assert_eq!(shelf_inbox_source(" lan-03 ").as_deref(), Some("lns://lan-03"));
+        let cid = "zz3MgqSM53Bm3SjaFHfR6XYZQoHrdVLBfaVyaWrapvCCeN8TheXNY";
+        assert_eq!(shelf_inbox_source(cid).as_deref(), Some(cid));
+        assert_eq!(shelf_inbox_source(""), None);
+        assert_eq!(shelf_inbox_source("https://evil.example/x.pdf"), None);
+        assert_eq!(shelf_inbox_source("lns://Bad Name"), None);
+        assert_eq!(shelf_inbox_source("../etc/passwd"), None);
+    }
+}
+
 impl LnsBrowser {
+    /// Valid pending "Save to my shelf" items (bad entries in the file are dropped).
+    fn shelf_inbox_items(&self) -> Vec<Value> {
+        let Some(Value::Array(list)) = self.read_persisted_json(SHELF_INBOX_FILE) else {
+            return Vec::new();
+        };
+        list.into_iter()
+            .filter(|v| {
+                v.get("source")
+                    .and_then(Value::as_str)
+                    .and_then(shelf_inbox_source)
+                    .is_some()
+            })
+            .collect()
+    }
+
     fn fetch_cid_blob_inner(
         &mut self,
         cid: String,
