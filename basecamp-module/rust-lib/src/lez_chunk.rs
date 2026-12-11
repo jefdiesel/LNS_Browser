@@ -1153,11 +1153,23 @@ pub fn encode_public_tx_borsh(sender: [u8; 32], program: [u8; 32], _nonce: u128,
 
 /// Extracts the lez-chunk `Instruction` (and the program it calls) from a `getTransaction`
 /// result: LEZ v0.4.1 answers `[<base64 Borsh LeeTransaction>, <block id>]`, or `null` for an
-/// unknown transaction.
+/// unknown transaction. The answer must be transaction `expected_hash` (a public transaction's
+/// hash is the SHA-256 of its bytes after the leading variant byte 0): the manifest's hash is
+/// the file's address and binds every piece, so a sequencer must not answer with another one.
 pub fn extract_instruction_from_rpc_result(
     result: &Value,
+    expected_hash: &[u8; 32],
     accepted_programs: &[[u8; 32]],
 ) -> Result<(Instruction, [u8; 32]), String> {
+    let raw = rpc_result_bytes(result)?;
+    if raw.first() != Some(&0) || sha256(&raw[1..]) != *expected_hash {
+        return Err("the sequencer answered with another transaction than the one asked for".into());
+    }
+    decode_public_tx_instruction(&raw, accepted_programs)
+}
+
+/// The transaction bytes in a `getTransaction` result, after its shape and size checks.
+fn rpc_result_bytes(result: &Value) -> Result<Vec<u8>, String> {
     if result.is_null() {
         return Err("transaction not found on LEZ".into());
     }
@@ -1167,8 +1179,7 @@ pub fn extract_instruction_from_rpc_result(
         return Err("transaction exceeds size limit".into());
     }
     arr[1].as_u64().ok_or("getTransaction's block id is not a number")?;
-    let raw = base64_decode(text)?;
-    decode_public_tx_instruction(&raw, accepted_programs)
+    base64_decode(text)
 }
 
 // ── LEZ JSON-RPC Client & Full Fetch-and-Verify Pipeline ────────────────────
@@ -1189,6 +1200,8 @@ pub trait LezTxFetcher: Sync {
 pub struct LezChunkClient {
     rpc_url: String,
     agent: ureq::Agent,
+    /// Always true outside tests: each answer must hash to the transaction asked for.
+    check_tx_hash: bool,
 }
 
 impl LezTxFetcher for LezChunkClient {
@@ -1387,7 +1400,15 @@ impl LezChunkClient {
         Ok(Self {
             rpc_url: trimmed.to_owned(),
             agent,
+            check_tx_hash: true,
         })
+    }
+
+    /// For tests that serve made-up transactions under made-up hashes.
+    #[cfg(test)]
+    fn without_tx_hash_check(mut self) -> Self {
+        self.check_tx_hash = false;
+        self
     }
 
     /// Fetches one transaction by 64-hex hash via `getTransaction` `[hash]` and verifies it is
@@ -1435,7 +1456,11 @@ impl LezChunkClient {
         let result = parsed
             .get("result")
             .ok_or_else(|| "LEZ RPC response missing `result` field".to_string())?;
-        extract_instruction_from_rpc_result(result, accepted_programs)
+        if !self.check_tx_hash {
+            return decode_public_tx_instruction(&rpc_result_bytes(result)?, accepted_programs);
+        }
+        let expected = hex_decode_32(&clean).map_err(|e| format!("transaction hash {clean}: {e}"))?;
+        extract_instruction_from_rpc_result(result, &expected, accepted_programs)
     }
 
     /// Probes a `lez-chunk` manifest's declared byte size without downloading any pieces.
@@ -1774,12 +1799,13 @@ mod tests {
 
         // Build a 10-piece valid file so we also exercise bounded concurrency (<= 4 in flight)
         let payload: Vec<u8> = pattern_mod251(100);
-        let (manifest, pieces) = make_manifest_and_pieces(&payload, 10, "demo.txt", "text/plain");
-        let manifest_handle = hex_encode(&sha256(b"manifest-ok"));
+        let (mut manifest, pieces) = make_manifest_and_pieces(&payload, 10, "demo.txt", "text/plain");
+        // The client checks that each answer hashes to the transaction asked for, so every
+        // transaction here is served under its real hash, and the manifest lists the pieces' real
+        // hashes.
+        let tx_id = |tx: &[u8]| sha256(&tx[1..]);
 
         let mut txs: HashMap<String, Value> = HashMap::new();
-        let m_tx = encode_public_tx_borsh(sender, prog_bytes, 1, &Instruction::Manifest(manifest.clone()));
-        txs.insert(manifest_handle.clone(), json!([base64_encode(&m_tx), 100]));
         for (i, p) in pieces.iter().enumerate() {
             let p_tx = encode_public_tx_borsh(
                 sender,
@@ -1792,11 +1818,14 @@ mod tests {
                     data: p.data.clone(),
                 },
             );
+            manifest.piece_txs[i] = tx_id(&p_tx);
             txs.insert(hex_encode(&manifest.piece_txs[i]), json!([base64_encode(&p_tx), 90 + i]));
         }
+        let m_tx = encode_public_tx_borsh(sender, prog_bytes, 1, &Instruction::Manifest(manifest.clone()));
+        let manifest_handle = hex_encode(&tx_id(&m_tx));
+        txs.insert(manifest_handle.clone(), json!([base64_encode(&m_tx), 100]));
 
         // Oversize (> 128 MiB) manifest
-        let big_handle = hex_encode(&sha256(b"manifest-big"));
         let mut big_manifest = manifest.clone();
         big_manifest.piece_size = 65_536;
         big_manifest.total_size = MAX_BROWSER_FILE_BYTES + 1;
@@ -1805,15 +1834,10 @@ mod tests {
         big_manifest.total = big_total;
         big_manifest.piece_txs = vec![[1u8; 32]; big_total as usize];
         let big_tx = encode_public_tx_borsh(sender, prog_bytes, 50, &Instruction::Manifest(big_manifest));
+        let big_handle = hex_encode(&tx_id(&big_tx));
         txs.insert(big_handle.clone(), json!([base64_encode(&big_tx), 101]));
 
         // Tampered piece manifest (piece 0 has flipped byte)
-        let bad_handle = hex_encode(&sha256(b"manifest-tampered"));
-        let mut bad_manifest = manifest.clone();
-        let bad_p0_hash = sha256(b"tampered-piece-0");
-        bad_manifest.piece_txs[0] = bad_p0_hash;
-        let bad_m_tx = encode_public_tx_borsh(sender, prog_bytes, 60, &Instruction::Manifest(bad_manifest));
-        txs.insert(bad_handle.clone(), json!([base64_encode(&bad_m_tx), 102]));
         let mut bad_p0_data = pieces[0].data.clone();
         bad_p0_data[0] ^= 0xff;
         let bad_p0_tx = encode_public_tx_borsh(
@@ -1827,7 +1851,13 @@ mod tests {
                 data: bad_p0_data,
             },
         );
+        let bad_p0_hash = tx_id(&bad_p0_tx);
         txs.insert(hex_encode(&bad_p0_hash), json!([base64_encode(&bad_p0_tx), 102]));
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.piece_txs[0] = bad_p0_hash;
+        let bad_m_tx = encode_public_tx_borsh(sender, prog_bytes, 60, &Instruction::Manifest(bad_manifest));
+        let bad_handle = hex_encode(&tx_id(&bad_m_tx));
+        txs.insert(bad_handle.clone(), json!([base64_encode(&bad_m_tx), 102]));
 
         let (rpc_url, calls, _in_flight, peak, stop, bg) = spawn_mock_rpc(txs, 12);
         let client = LezChunkClient::new(&rpc_url).unwrap();
@@ -1908,8 +1938,10 @@ mod tests {
         let program = base58_decode_32("G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE").unwrap();
         let root = hex_decode_32("1bb75c3fd7dd29c2338ffb3ff425a97cc22aad9e980c3c81ef31d7fca62a6927").unwrap();
         let piece_hash = "28522367745d78f45103af429a8f00aec0bc2bf9bfec7429f6ecd6b7bf1ca168";
+        let manifest_hash = "582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5";
+        let piece_id = hex_decode_32(piece_hash).unwrap();
 
-        let (Instruction::Manifest(m), called) = extract_instruction_from_rpc_result(&read("582c077edf5fa6cef0ae8fcb53d6784d45f26560fff9a1d2003dfb6b802509e5"), &[program]).unwrap() else {
+        let (Instruction::Manifest(m), called) = extract_instruction_from_rpc_result(&read(manifest_hash), &hex_decode_32(manifest_hash).unwrap(), &[program]).unwrap() else {
             panic!("expected the manifest")
         };
         assert_eq!(called, program);
@@ -1920,7 +1952,7 @@ mod tests {
         assert_eq!(m.piece_txs, vec![hex_decode_32(piece_hash).unwrap()]);
 
         let piece_result = read(piece_hash);
-        let (ix, _) = extract_instruction_from_rpc_result(&piece_result, &[program]).unwrap();
+        let (ix, _) = extract_instruction_from_rpc_result(&piece_result, &piece_id, &[program]).unwrap();
         let piece = PieceData::from_instruction(ix).unwrap();
         assert_eq!((piece.root, piece.index, piece.total), (root, 0, 1));
         assert_eq!(piece.data, html);
@@ -1929,18 +1961,21 @@ mod tests {
         // Another program id: refused.
         let mut other = program;
         other[0] ^= 1;
-        assert!(extract_instruction_from_rpc_result(&piece_result, &[other]).unwrap_err().contains("expected"));
+        assert!(extract_instruction_from_rpc_result(&piece_result, &piece_id, &[other]).unwrap_err().contains("expected"));
         // The live format 1 file still reads with a second (future format 2) program listed.
-        assert!(extract_instruction_from_rpc_result(&piece_result, &[other, program]).is_ok());
+        assert!(extract_instruction_from_rpc_result(&piece_result, &piece_id, &[other, program]).is_ok());
+        // A sequencer answering the manifest's hash with the piece (or anything else): refused.
+        let swapped = extract_instruction_from_rpc_result(&piece_result, &hex_decode_32(manifest_hash).unwrap(), &[program]);
+        assert!(swapped.unwrap_err().contains("another transaction"));
         // Truncated payload: refused.
         let text = piece_result[0].as_str().unwrap();
         let raw = base64_decode(text).unwrap();
         let cut = json!([base64_encode(&raw[..raw.len() / 2]), 3643]);
-        assert!(extract_instruction_from_rpc_result(&cut, &[program]).is_err());
+        assert!(extract_instruction_from_rpc_result(&cut, &piece_id, &[program]).is_err());
         // Not the real shape: refused.
-        assert!(extract_instruction_from_rpc_result(&json!({"transaction": text}), &[program]).is_err());
-        assert!(extract_instruction_from_rpc_result(&json!([text]), &[program]).is_err());
-        assert!(extract_instruction_from_rpc_result(&Value::Null, &[program]).unwrap_err().contains("not found"));
+        assert!(extract_instruction_from_rpc_result(&json!({"transaction": text}), &piece_id, &[program]).is_err());
+        assert!(extract_instruction_from_rpc_result(&json!([text]), &piece_id, &[program]).is_err());
+        assert!(extract_instruction_from_rpc_result(&Value::Null, &piece_id, &[program]).unwrap_err().contains("not found"));
         // base64 round trip.
         assert_eq!(base64_encode(&raw), text);
     }
@@ -2282,7 +2317,7 @@ mod tests {
         let tx = encode_public_tx_borsh([1; 32], prog, 0, &ix);
         let rpc = json!([base64_encode(&tx), 1]);
         assert!(rpc[0].as_str().unwrap().len() < MAX_RPC_RESPONSE_BYTES);
-        assert_eq!(extract_instruction_from_rpc_result(&rpc, &[prog]).unwrap(), (ix, prog));
+        assert_eq!(extract_instruction_from_rpc_result(&rpc, &sha256(&tx[1..]), &[prog]).unwrap(), (ix, prog));
         let over_ix = Instruction::Piece { root: [9; 32], index: 0, total: 1, data: vec![7; MAX_PIECE + 1] };
         assert!(decode_instruction_borsh(&encode_instruction_borsh(&over_ix)).is_err());
     }
@@ -2360,7 +2395,7 @@ mod tests {
         file_txs(&mut txs, &huge_handle, &huge_m, &huge_p, prog, prog);
 
         let (rpc_url, calls, _in_flight, _peak, stop, bg) = spawn_mock_rpc(txs, 0);
-        let client = LezChunkClient::new(&rpc_url).unwrap();
+        let client = LezChunkClient::new(&rpc_url).unwrap().without_tx_hash_check();
         let (dir, mut cache) = fresh_cache("rpc");
 
         let z1 = client.fetch_and_verify(&z_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache).unwrap();
@@ -2427,7 +2462,7 @@ mod tests {
         file_txs(&mut txs, &foreign, &m3, &p3, stranger, stranger);
 
         let (rpc_url, _calls, _in_flight, _peak, stop, bg) = spawn_mock_rpc(txs, 0);
-        let client = LezChunkClient::new(&rpc_url).unwrap();
+        let client = LezChunkClient::new(&rpc_url).unwrap().without_tx_hash_check();
         let (dir, mut cache) = fresh_cache("progs");
         let both = [TESTNET_LEZ_CHUNK_PROGRAM.to_owned(), new_id.clone()];
 
@@ -2550,13 +2585,15 @@ mod tests {
         }
     }
 
-    /// Serves recorded `getTransaction` results without HTTP.
+    /// Serves recorded `getTransaction` results without HTTP. Several tests serve made-up
+    /// transactions under made-up hashes, so this skips the hash check that the real client
+    /// always makes (`live_testnet_transactions_decode_and_verify` covers that check).
     struct VecFetcher(HashMap<String, Value>);
 
     impl LezTxFetcher for VecFetcher {
         fn fetch_tx_instruction(&self, tx_hash_hex: &str, accepted: &[[u8; 32]]) -> Result<(Instruction, [u8; 32]), String> {
             let result = self.0.get(tx_hash_hex).cloned().unwrap_or(Value::Null);
-            extract_instruction_from_rpc_result(&result, accepted)
+            decode_public_tx_instruction(&rpc_result_bytes(&result)?, accepted)
         }
     }
 
