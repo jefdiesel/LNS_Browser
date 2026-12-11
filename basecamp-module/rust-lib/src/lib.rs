@@ -1070,6 +1070,41 @@ fn err(msg: impl Into<String>) -> String {
     json!({ "success": false, "value": Value::Null, "error": msg.into() }).to_string()
 }
 
+/// The LNS Browser app. Basecamp gives each app its own credential, named after the app, so
+/// the core knows which app is calling. Methods that publish, upload, read or change the
+/// user's history, bookmarks, settings or saved files answer only the browser app (and the host:
+/// Basecamp itself, or `logosctl` driving the module).
+const BROWSER_APP: &str = "lns_browser";
+/// Parallel Shelf, which takes what the browser saved for it.
+const SHELF_APPS: [&str; 2] = ["parallel_shelf", "parallel_shelf_core"];
+
+#[cfg(not(test))]
+fn calling() -> logos_rust_sdk::LogosCaller {
+    logos_rust_sdk::current_caller()
+}
+
+// Tests run outside any dispatch; they act as the host unless a test says otherwise.
+#[cfg(test)]
+thread_local! {
+    static TEST_CALLER: std::cell::RefCell<logos_rust_sdk::LogosCaller> =
+        const { std::cell::RefCell::new(logos_rust_sdk::LogosCaller::HostAnchor) };
+}
+
+#[cfg(test)]
+fn calling() -> logos_rust_sdk::LogosCaller {
+    TEST_CALLER.with(|caller| caller.borrow().clone())
+}
+
+/// `Err` (an error answer to return) unless the host or one of `apps` is calling.
+fn only_from(apps: &[&str]) -> Result<(), String> {
+    let caller = calling();
+    if matches!(caller, logos_rust_sdk::LogosCaller::HostAnchor) || apps.iter().any(|a| caller.is_module(a)) {
+        Ok(())
+    } else {
+        Err(err(format!("Only the LNS Browser can do this; refused for {}.", caller.describe_for_human())))
+    }
+}
+
 fn is_allowed_storage_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("http://127.0.0.1")
@@ -4055,6 +4090,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn publish_path(&mut self, local_path: String, title: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let p = local_path.trim();
         if p.is_empty() {
             return err("provide a file or folder path to publish");
@@ -4067,6 +4105,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn publish_html(&mut self, html: String, title: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         if html.trim().is_empty() {
             return err("HTML content is empty");
         }
@@ -4273,6 +4314,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn verify_saved_file(&mut self, file_path: String, expected_sha256: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let downloads_dir = match default_downloads_dir() {
             Ok(d) => d,
             Err(e) => return err(e),
@@ -4289,6 +4333,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         chunk_size: String,
         advertise: String,
     ) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let clean_path = file_path.trim().to_owned();
         if clean_path.is_empty() {
             return err("file_path must not be empty");
@@ -4305,6 +4352,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
         chunk_size: String,
         advertise: String,
     ) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let clean_name = if filename.trim().is_empty() {
             "index.html".to_owned()
         } else {
@@ -4360,6 +4410,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn config_get(&mut self) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let downloads_dir = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join("Downloads").to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -4390,6 +4443,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn shelf_inbox_add(&mut self, source: String, title: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let Some(src) = shelf_inbox_source(&source) else {
             return err("Only an LNS name (lns://name) or a CID can be sent to Parallel Shelf.");
         };
@@ -4413,6 +4469,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn shelf_inbox_take(&mut self) -> String {
+        if let Err(refused) = only_from(&SHELF_APPS) {
+            return refused;
+        }
         let mut items = self.shelf_inbox_items();
         if items.is_empty() {
             return ok(json!({ "empty": true }));
@@ -4458,6 +4517,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn config_set(&mut self, settings_json: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(&settings_json) else {
             return err("settings_json must be valid JSON");
         };
@@ -4551,6 +4613,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn bookmarks_get(&mut self) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         // Security (Round 3 Finding 5): re-validate what is on disk before handing it to QML.
         let items = self
             .read_persisted_json("bookmarks.json")
@@ -4560,6 +4625,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn bookmarks_set(&mut self, bookmarks_json: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(&bookmarks_json) else {
             return err("bookmarks_json must be valid JSON");
         };
@@ -4576,6 +4644,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn history_get(&mut self) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let items = self
             .read_persisted_json("history.json")
             .and_then(|v| v.as_array().cloned())
@@ -4584,6 +4655,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn history_add(&mut self, entry_json: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let Ok(mut item) = serde_json::from_str::<Value>(&entry_json) else {
             return err("entry_json must be valid JSON");
         };
@@ -4619,6 +4693,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn history_remove(&mut self, url: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let raw_url = url.trim();
         if raw_url.is_empty() {
             return err("history_remove requires non-empty `url`");
@@ -4648,6 +4725,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn history_clear(&mut self) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let empty = Value::Array(Vec::new());
         if let Err(e) = self.write_persisted_json("history.json", &empty) {
             return err(e);
@@ -4659,6 +4739,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn browser_state_get(&mut self) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let mut state = self.read_persisted_json("state.json").unwrap_or_else(|| {
             json!({
                 "window": { "x": 120, "y": 80, "width": 1120, "height": 760 },
@@ -4722,6 +4805,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
     }
 
     fn browser_state_set(&mut self, state_json: String) -> String {
+        if let Err(refused) = only_from(&[BROWSER_APP]) {
+            return refused;
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(&state_json) else {
             return err("state_json must be valid JSON");
         };
@@ -6911,6 +6997,37 @@ pub extern "Rust" fn logos_module_install() {
 
 #[cfg(test)]
 mod tests {
+
+    fn as_caller(name: &str) {
+        let caller = logos_rust_sdk::LogosCaller::Module { name: name.to_owned(), instance: None };
+        TEST_CALLER.with(|current| *current.borrow_mut() = caller);
+    }
+
+    /// Another app can't read the history, change settings, publish, or take the shelf inbox;
+    /// Parallel Shelf can take its inbox; the browser app and the host can do everything.
+    #[test]
+    fn only_the_browser_app_reads_history_or_changes_settings() {
+        let mut b = LnsBrowser::default();
+        let refused = |answer: String| answer.contains("Only the LNS Browser");
+        as_caller("some_other_app");
+        assert!(refused(b.history_get()));
+        assert!(refused(b.bookmarks_get()));
+        assert!(refused(b.config_set(r#"{"private_only":false}"#.to_owned())));
+        assert!(refused(b.publish_path("/etc/hosts".to_owned(), "x".to_owned())));
+        assert!(refused(b.storage_upload_url("/etc/hosts".to_owned(), "1024".to_owned(), "true".to_owned())));
+        assert!(refused(b.verify_saved_file("x".to_owned(), String::new())));
+        assert!(refused(b.shelf_inbox_take()));
+        assert!(refused(b.shelf_inbox_add("lns://alice".to_owned(), "t".to_owned())));
+        as_caller("parallel_shelf");
+        assert!(!refused(b.shelf_inbox_take()));
+        assert!(refused(b.history_get()));
+        as_caller("lns_browser");
+        assert!(!refused(b.history_get()));
+        assert!(!refused(b.config_get()));
+        TEST_CALLER.with(|current| *current.borrow_mut() = logos_rust_sdk::LogosCaller::HostAnchor);
+        assert!(!refused(b.history_get()));
+    }
+
     use super::*;
     use crate::sanitize::resolve_safe_link;
 

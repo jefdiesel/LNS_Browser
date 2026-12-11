@@ -366,6 +366,11 @@ pub fn sanitize_and_isolate_font(
     let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     let dir_end = 12 + num_tables * 16;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables);
+    // Every table is copied out, so tables that share bytes would multiply the font: 63 tables
+    // over one 4 MiB span made a ~252 MiB copy. Honest tables don't overlap, so the copied tables
+    // never add up to more than the font itself.
+    let mut seen_tags = std::collections::HashSet::with_capacity(num_tables);
+    let mut copied: usize = 0;
     for idx in 0..num_tables {
         let rec = 12 + idx * 16;
         let tag = [bytes[rec], bytes[rec + 1], bytes[rec + 2], bytes[rec + 3]];
@@ -373,6 +378,15 @@ pub fn sanitize_and_isolate_font(
         let length = u32::from_be_bytes([bytes[rec + 12], bytes[rec + 13], bytes[rec + 14], bytes[rec + 15]]) as usize;
         if offset < dir_end || offset.saturating_add(length) > bytes.len() {
             return Err("Invalid SFNT table range".to_owned());
+        }
+        if !seen_tags.insert(tag) {
+            return Err("Duplicate SFNT table tag".to_owned());
+        }
+        if &tag != b"name" {
+            copied = copied.saturating_add(length);
+            if copied > bytes.len() {
+                return Err("SFNT tables overlap: together they are larger than the font".to_owned());
+            }
         }
         if &tag == b"name" {
             tables.push((tag, new_name_bytes.clone()));
@@ -2579,6 +2593,47 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    /// The minimal test font with extra directory records copying record `from` under new tags.
+    fn font_with_extra_records(tags: &[[u8; 4]], from: usize) -> Vec<u8> {
+        let font = build_minimal_sfnt_ttf_for_test("Plain Test");
+        let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let shift = (tags.len() * 16) as u32;
+        let mut recs: Vec<[u8; 16]> = (0..n).map(|i| font[12 + i * 16..28 + i * 16].try_into().unwrap()).collect();
+        for tag in tags {
+            let mut extra = recs[from];
+            extra[0..4].copy_from_slice(tag);
+            recs.push(extra);
+        }
+        let mut out = font[..4].to_vec();
+        out.extend_from_slice(&((n + tags.len()) as u16).to_be_bytes());
+        out.extend_from_slice(&font[6..12]);
+        for r in &mut recs {
+            let off = u32::from_be_bytes(r[8..12].try_into().unwrap()) + shift;
+            r[8..12].copy_from_slice(&off.to_be_bytes());
+            out.extend_from_slice(r);
+        }
+        out.extend_from_slice(&font[12 + n * 16..]);
+        out
+    }
+
+    #[test]
+    fn isolating_a_font_refuses_overlapping_or_repeated_tables() {
+        let sha = "ab".repeat(32);
+        let plain = build_minimal_sfnt_ttf_for_test("Plain Test");
+        let (isolated, _, _) = sanitize_and_isolate_font(&plain, &sha).expect("a plain font isolates");
+        assert!(isolated.len() < plain.len() + 512);
+
+        // 40 more tables over the `head` bytes: the copy would be far larger than the font.
+        let tags: Vec<[u8; 4]> = (0..40u8).map(|i| [b'x', b'0' + i / 10, b'0' + i % 10, b' ']).collect();
+        let err = sanitize_and_isolate_font(&font_with_extra_records(&tags, 0), &sha).unwrap_err();
+        assert!(err.contains("overlap"), "{err}");
+
+        // a second `head`
+        let err = sanitize_and_isolate_font(&font_with_extra_records(&[*b"head"], 0), &sha).unwrap_err();
+        assert!(err.contains("Duplicate"), "{err}");
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
