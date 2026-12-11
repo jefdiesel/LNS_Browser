@@ -19,6 +19,40 @@ export function bareMimeType(contentType = "application/octet-stream") {
   return bare || "application/octet-stream";
 }
 
+
+/** The response body, refused as soon as it is over `maxBytes` (by its Content-Length, or while
+ * reading) instead of after reading all of it. */
+async function readCapped(res, maxBytes, cid) {
+  const tooBig = (n) => new Error(`CID ${cid} exceeds limit of ${maxBytes} bytes (${n} bytes)`);
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooBig(declared);
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const whole = new Uint8Array(await res.arrayBuffer());
+    if (whole.length > maxBytes) throw tooBig(whole.length);
+    return whole;
+  }
+  const reader = res.body.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooBig(`over ${total}`);
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
 export class StorageClient {
   constructor(baseUrl = DEFAULT_STORAGE_API, { fetchImpl = fetch, timeoutMs = 30_000, allowStandin = false } = {}) {
     this.baseUrl = String(baseUrl || "").trim().replace(/\/+$/, "");
@@ -142,10 +176,7 @@ export class StorageClient {
           continue;
         }
         const contentType = res.headers.get("content-type") || "application/octet-stream";
-        const buf = new Uint8Array(await res.arrayBuffer());
-        if (buf.length > maxBytes) {
-          throw new Error(`CID ${cid} exceeds limit of ${maxBytes} bytes (${buf.length} bytes)`);
-        }
+        const buf = await readCapped(res, maxBytes, cid);
         const actualSha256 = sha256Hex(buf);
         if (expectedSize !== null && buf.length !== expectedSize) {
           throw new Error(

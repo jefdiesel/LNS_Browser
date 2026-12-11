@@ -2447,7 +2447,9 @@ impl VerifiedDiskCache {
     /// Security (Round 3 Finding 3): "Clear history" deletes every cached verified blob (pages,
     /// folder lists, stylesheets, images, fonts) except the files whose SHA-256 is in `keep`
     /// (the Favorites' avatars). Only cache-owned `<sha256>.<ext>` / `isolated-<sha256>.<ext>`
-    /// files are touched; in-flight `.part` staging files are left to `reap_stale_partials`.
+    /// files are touched, and the verified PDFs (`pdf-src-<sha256>.pdf`) and their rendered pages
+    /// (`pdf-<sha256>-p<n>-w<w>.png`); in-flight `.part` staging files are left to
+    /// `reap_stale_partials`.
     pub fn purge_all_except(&mut self, keep: &HashSet<String>) -> usize {
         let Some(root) = self.root.clone() else {
             return 0;
@@ -2462,8 +2464,10 @@ impl VerifiedDiskCache {
                 let bare = name
                     .strip_prefix("isolated-")
                     .or_else(|| name.strip_prefix("lezchunk-"))
+                    .or_else(|| name.strip_prefix("pdf-src-"))
+                    .or_else(|| name.strip_prefix("pdf-"))
                     .unwrap_or(&name);
-                let stem = bare.split('.').next().unwrap_or("");
+                let stem = bare.split(['.', '-']).next().unwrap_or("");
                 if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
                     continue;
                 }
@@ -2484,6 +2488,8 @@ impl VerifiedDiskCache {
         }
         self.mem_cache.retain(|sha, _| keep.contains(sha));
         self.mem_bytes = self.mem_cache.values().map(|(b, _, _)| b.len()).sum();
+        self.verified_pdf_cids.clear();
+        self.pdf_page_counts.clear();
         removed
     }
 
@@ -2593,6 +2599,27 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    /// "Clear history" also removes verified PDFs and their rendered pages.
+    #[test]
+    fn clear_history_removes_pdfs_and_their_pages() {
+        let dir = std::env::temp_dir().join(format!("lns-purge-pdf-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cache = VerifiedDiskCache::new(&dir).unwrap();
+        let sha = "cd".repeat(32);
+        let avatar = "ef".repeat(32);
+        for name in [format!("pdf-src-{sha}.pdf"), format!("pdf-{sha}-p1-w900.png"), format!("{sha}.html"), format!("{avatar}.png"), "notes.txt".to_owned()] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let keep: HashSet<String> = [avatar.clone()].into_iter().collect();
+        assert_eq!(cache.purge_all_except(&keep), 3);
+        let mut left: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec![format!("{avatar}.png"), "notes.txt".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 
     /// The minimal test font with extra directory records copying record `from` under new tags.
     fn font_with_extra_records(tags: &[[u8; 4]], from: usize) -> Vec<u8> {
