@@ -21,11 +21,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::links::{is_links_list_text, is_valid_sha256};
 use crate::static_render::sniff_font_extension;
 use crate::storage::sha256_hex;
 
-pub const DEFAULT_MAX_CACHE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
 pub const MAX_CACHED_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per file
 pub const MAX_CONCURRENT_PREFETCH: usize = 6;
 pub const MAX_IMAGE_DIM: u32 = 4096;
@@ -1512,6 +1514,8 @@ pub struct VerifiedDiskCache {
     seq: AtomicU64,
     mem_cache: HashMap<String, (Vec<u8>, String, PathBuf)>, // sha256 -> (bytes, ext, path)
     mem_bytes: usize,
+    verified_pdf_cids: HashMap<String, String>, // cid -> verified pdf sha256
+    pdf_page_counts: HashMap<String, u32>,      // pdf sha256 -> total pages
 }
 
 impl VerifiedDiskCache {
@@ -1527,6 +1531,8 @@ impl VerifiedDiskCache {
             seq: AtomicU64::new(1),
             mem_cache: HashMap::new(),
             mem_bytes: 0,
+            verified_pdf_cids: HashMap::new(),
+            pdf_page_counts: HashMap::new(),
         })
     }
 
@@ -1537,6 +1543,8 @@ impl VerifiedDiskCache {
             seq: AtomicU64::new(1),
             mem_cache: HashMap::new(),
             mem_bytes: 0,
+            verified_pdf_cids: HashMap::new(),
+            pdf_page_counts: HashMap::new(),
         }
     }
 
@@ -1549,7 +1557,35 @@ impl VerifiedDiskCache {
         self.root = Some(canon.clone());
         self.mem_cache.clear();
         self.mem_bytes = 0;
+        self.verified_pdf_cids.clear();
+        self.pdf_page_counts.clear();
         Ok(canon)
+    }
+
+    pub fn remember_verified_pdf_cid(&mut self, cid: &str, sha256: &str) {
+        if self.verified_pdf_cids.len() >= 128 {
+            self.verified_pdf_cids.clear();
+        }
+        self.verified_pdf_cids
+            .insert(cid.trim().to_owned(), sha256.trim().to_ascii_lowercase());
+    }
+
+    pub fn verified_pdf_cid_sha256(&self, cid: &str) -> Option<&str> {
+        self.verified_pdf_cids.get(cid.trim()).map(String::as_str)
+    }
+
+    pub fn remember_pdf_page_count(&mut self, sha256: &str, pages: u32) {
+        if self.pdf_page_counts.len() >= 128 {
+            self.pdf_page_counts.clear();
+        }
+        self.pdf_page_counts
+            .insert(sha256.trim().to_ascii_lowercase(), pages);
+    }
+
+    pub fn pdf_page_count(&self, sha256: &str) -> Option<u32> {
+        self.pdf_page_counts
+            .get(&sha256.trim().to_ascii_lowercase())
+            .copied()
     }
 
     pub fn root_dir(&self) -> Option<&Path> {
@@ -1659,21 +1695,25 @@ impl VerifiedDiskCache {
     }
 
     fn read_regular_capped(path: &Path) -> Result<Vec<u8>, String> {
+        Self::read_regular_capped_limit(path, MAX_CACHED_FILE_BYTES)
+    }
+
+    fn read_regular_capped_limit(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
         let meta = fs::symlink_metadata(path)
             .map_err(|e| format!("Cannot inspect cached file: {e}"))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err("Cached file is a symlink or not a regular file".to_owned());
         }
-        if meta.len() > MAX_CACHED_FILE_BYTES as u64 {
+        if meta.len() > max_bytes as u64 {
             return Err("Cached file exceeds size cap".to_owned());
         }
         let mut file =
             fs::File::open(path).map_err(|e| format!("Cannot open cached file: {e}"))?;
         let mut out = Vec::with_capacity(meta.len() as usize);
-        file.take((MAX_CACHED_FILE_BYTES + 1) as u64)
+        file.take((max_bytes + 1) as u64)
             .read_to_end(&mut out)
             .map_err(|e| format!("Cannot read cached file: {e}"))?;
-        if out.len() > MAX_CACHED_FILE_BYTES {
+        if out.len() > max_bytes {
             return Err("Cached file exceeds size cap".to_owned());
         }
         Ok(out)
@@ -2111,7 +2151,7 @@ impl VerifiedDiskCache {
     ) -> Result<PathBuf, String> {
         let root_dir = self.require_root()?.to_path_buf();
         if bytes.is_empty() || (bytes.len() as u64) > crate::lez_chunk::MAX_BROWSER_FILE_BYTES {
-            return Err("lez-chunk payload is empty or exceeds the 8 MiB cache limit".to_owned());
+            return Err("lez-chunk payload is empty or exceeds the 128 MiB cache limit".to_owned());
         }
         let root_hex = expected_root.trim().to_ascii_lowercase();
         let root_arr = crate::lez_chunk::hex_decode_32(&root_hex)?;
@@ -2120,7 +2160,10 @@ impl VerifiedDiskCache {
         let target = resolve_cache_entry_path(&root_dir, &fname)?;
         let mut already_valid = false;
         if target.exists() {
-            match Self::read_regular_capped(&target) {
+            match Self::read_regular_capped_limit(
+                &target,
+                crate::lez_chunk::MAX_BROWSER_FILE_BYTES as usize,
+            ) {
                 Ok(existing)
                     if crate::lez_chunk::verify_cached_bytes(
                         &existing,
@@ -2172,7 +2215,10 @@ impl VerifiedDiskCache {
         let Ok(resolved) = resolve_cache_entry_path(&root_dir, &fname) else {
             return None;
         };
-        let Ok(bytes) = Self::read_regular_capped(&resolved) else {
+        let Ok(bytes) = Self::read_regular_capped_limit(
+            &resolved,
+            crate::lez_chunk::MAX_BROWSER_FILE_BYTES as usize,
+        ) else {
             let _ = fs::remove_file(&resolved);
             return None;
         };
@@ -2188,6 +2234,162 @@ impl VerifiedDiskCache {
             return None;
         }
         Some(bytes)
+    }
+
+    /// Returns the validated writable cache root directory (guaranteed outside any install dir).
+    pub fn cache_root_dir(&self) -> Result<PathBuf, String> {
+        let root = self.require_root()?.to_path_buf();
+        if is_inside_install_dir(&root) {
+            return Err("Cache directory must not be inside an install directory".to_owned());
+        }
+        Ok(root)
+    }
+
+    /// Stores verified PDF bytes (up to `MAX_BROWSER_FILE_BYTES`, starting with `%PDF-`) keyed by
+    /// their 64-hex SHA-256 (`pdf-src-<sha256>.pdf`) inside the validated cache root (never inside
+    /// an install folder). Re-verifies SHA-256 before writing.
+    pub fn put_verified_pdf(
+        &mut self,
+        bytes: &[u8],
+        expected_sha256: &str,
+    ) -> Result<PathBuf, String> {
+        let root_dir = self.cache_root_dir()?;
+        if bytes.is_empty() || (bytes.len() as u64) > crate::lez_chunk::MAX_BROWSER_FILE_BYTES {
+            return Err("PDF payload is empty or exceeds the 128 MiB limit".to_owned());
+        }
+        if !bytes.starts_with(b"%PDF-") {
+            return Err("Payload is not a valid PDF document (missing %PDF- header)".to_owned());
+        }
+        let exp = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp) {
+            return Err("Refused to cache PDF without a valid 64-hex SHA-256".to_owned());
+        }
+        let actual = sha256_hex(bytes);
+        if actual != exp {
+            return Err(format!(
+                "PDF SHA-256 mismatch: expected {exp}, got {actual}"
+            ));
+        }
+        let fname = format!("pdf-src-{exp}.pdf");
+        let target = resolve_cache_entry_path(&root_dir, &fname)?;
+        if target.exists() {
+            if self.get_verified_pdf_path(&exp).is_some() {
+                return Ok(target);
+            }
+            let _ = fs::remove_file(&target);
+        }
+        self.atomic_write_inside_root(&root_dir, &target, bytes)?;
+        self.enforce_size_cap(&root_dir, &target, None);
+        Ok(target)
+    }
+
+    /// Looks up a previously verified PDF file (`pdf-src-<sha256>.pdf`) in the cache root,
+    /// streaming its bytes to confirm `%PDF-` header, size `<= 128 MiB`, and exact SHA-256.
+    /// Deletes corrupted files and returns `None`.
+    pub fn get_verified_pdf_path(&mut self, expected_sha256: &str) -> Option<PathBuf> {
+        let root_dir = self.cache_root_dir().ok()?;
+        let exp = expected_sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&exp) {
+            return None;
+        }
+        let fname = format!("pdf-src-{exp}.pdf");
+        let resolved = resolve_cache_entry_path(&root_dir, &fname).ok()?;
+        let meta = fs::symlink_metadata(&resolved).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        if meta.len() < 5 || meta.len() > crate::lez_chunk::MAX_BROWSER_FILE_BYTES {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        }
+        let mut f = fs::File::open(&resolved).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut head = [0u8; 5];
+        let mut head_filled = 0usize;
+        let mut total: u64 = 0;
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            if head_filled < 5 {
+                let take = (5 - head_filled).min(n);
+                head[head_filled..head_filled + take].copy_from_slice(&buf[..take]);
+                head_filled += take;
+            }
+            total = total.saturating_add(n as u64);
+            if total > crate::lez_chunk::MAX_BROWSER_FILE_BYTES {
+                let _ = fs::remove_file(&resolved);
+                return None;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if head_filled < 5 || &head != b"%PDF-" {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        if hex != exp {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// Reads a cached rendered PDF page PNG strictly by single filename inside the cache root,
+    /// validating regular file, size `32..=MAX_SANDBOX_IMAGE_BYTES`, PNG magic, and dimensions.
+    /// Deletes invalid/corrupted files and returns `None`.
+    pub fn get_verified_pdf_page_png(&mut self, filename: &str) -> Option<(PathBuf, Vec<u8>, u32, u32)> {
+        let root_dir = self.cache_root_dir().ok()?;
+        let resolved = resolve_cache_entry_path(&root_dir, filename).ok()?;
+        let meta = fs::symlink_metadata(&resolved).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let Ok(bytes) = Self::read_regular_capped_limit(&resolved, MAX_SANDBOX_IMAGE_BYTES) else {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        };
+        if bytes.len() < 32 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        }
+        let Ok((w, h)) = validate_image_dimensions(&bytes) else {
+            let _ = fs::remove_file(&resolved);
+            return None;
+        };
+        Some((resolved, bytes, w, h))
+    }
+
+    /// Validates a rendered PDF page PNG (PNG magic, `<= MAX_SANDBOX_IMAGE_BYTES`, safe pixel
+    /// dimensions), writes it atomically to `<cache_dir>/<filename>`, and also registers it in
+    /// the verified image cache so `SandboxImages` (`cache_get_image_data_url`) can serve it.
+    pub fn put_pdf_page_png(
+        &mut self,
+        filename: &str,
+        png_bytes: &[u8],
+    ) -> Result<(PathBuf, CachedAsset, u32, u32), String> {
+        let root_dir = self.cache_root_dir()?;
+        if png_bytes.len() < 32 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("Rendered PDF output is not a valid PNG image".to_owned());
+        }
+        if png_bytes.len() > MAX_SANDBOX_IMAGE_BYTES {
+            return Err("Rendered PDF page exceeds the 6 MiB display limit".to_owned());
+        }
+        let (w, h) = validate_image_dimensions(png_bytes)?;
+        let target = resolve_cache_entry_path(&root_dir, filename)?;
+        self.atomic_write_inside_root(&root_dir, &target, png_bytes)?;
+        let png_sha = sha256_hex(png_bytes);
+        let asset = self.put_verified(png_bytes, &png_sha, AssetKind::Image, None)?;
+        self.enforce_size_cap(&root_dir, &target, Some(&asset.path));
+        Ok((target, asset, w, h))
     }
 
     /// Security (Round 3 Finding 7): deletes orphaned `dl-stage-*.part` / `tmp-*.part` staging files

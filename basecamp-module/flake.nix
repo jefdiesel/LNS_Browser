@@ -15,5 +15,6 @@
       src = ./.;
       configFile = ./metadata.json;
       flakeInputs = inputs;
+      postInstall = builtins.readFile ./nix/stage-pdftoppm.sh;
     };
 }

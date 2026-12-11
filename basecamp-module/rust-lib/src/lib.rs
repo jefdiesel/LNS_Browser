@@ -11,6 +11,7 @@ mod lez_chunk;
 mod links;
 mod media;
 mod network;
+mod pdf;
 mod sanitize;
 mod static_render;
 mod storage;
@@ -42,6 +43,9 @@ use crate::links::{
     clean_display_text, is_bidi_or_control, is_binary_download_path, is_links_list_text,
     is_valid_lns_name, is_valid_sha256, parse_links_list, resolve_links_tree, CachedLinksList,
     EntryKind, LinksEntry, LinksList, ResolveOutcome,
+};
+use crate::pdf::{
+    is_pdf_bytes, parse_page_arg, parse_width_px_arg, render_verified_pdf_page,
 };
 use crate::sanitize::{
     base64_encode, markdown_to_safe_html, normalize_site_path, sanitize_html,
@@ -308,6 +312,21 @@ pub trait LnsBrowserCoreModule: Send + 'static {
         expected_sha256: String,
         max_bytes: String,
         program_id: String,
+    ) -> String;
+
+    /// Renders a single 1-based page of a verified PDF (`cid`, pinned/verified `expected_sha256`,
+    /// 1-based `page`, target pixel width `width_px`) to PNG using the module's bundled `pdfinfo`
+    /// and `pdftoppm` tools in `bin/` (never `PATH`). Only renders bytes already verified by
+    /// `lez-chunk` Merkle/SHA-256 or a pinned 64-hex SHA-256, caches rendered pages outside the
+    /// install folder keyed by `sha256 + page + width`, registers the PNG for Basecamp 0.4.1
+    /// `SandboxImages`, and returns `{pages, page, width, height, png_path, file_url, png_sha256,
+    /// pdf_sha256, cached}` or an error.
+    fn render_pdf_page(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        page: String,
+        width_px: String,
     ) -> String;
 
     /// Called once the module is wired to the Basecamp host.
@@ -2288,6 +2307,40 @@ impl LnsBrowser {
         if let Some(m) = manifest {
             apply_manifest_media_sizes(&mut doc.root, m);
         }
+        if doc.is_pdf_host || !doc.pdfs.is_empty() {
+            let folder_cache = &mut self.folder_cache;
+            let disk_cache = &mut self.disk_cache;
+            doc.filter_and_resolve_pdfs(|pdf_path| {
+                let (cid, sha_opt) = Self::resolve_asset_target_with_sources(
+                    storage,
+                    lez,
+                    piece_budget_remaining,
+                    None,
+                    Some(pdf_path),
+                    links_root,
+                    manifest,
+                    folder_cache,
+                    disk_cache,
+                )?;
+                let size_opt = manifest.and_then(|m| {
+                    m.files
+                        .get(&normalize_site_path(pdf_path))
+                        .and_then(|e| e.size)
+                        .map(|s| s as u64)
+                });
+                let fname = pdf_path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clean_display_text(s, 200));
+                let src_label = if is_lez_chunk_cid(&cid) {
+                    "LEZ".to_owned()
+                } else {
+                    "Logos Storage".to_owned()
+                };
+                Some((cid, sha_opt, fname, size_opt, src_label))
+            });
+        }
         image_data_map
     }
 
@@ -2735,11 +2788,16 @@ impl LnsBrowser {
             }
         };
         let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let root_cap = if is_lez_chunk_cid(clean_cid) {
+            MAX_BROWSER_FILE_BYTES as usize
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
         let root = fetch_cid_blob_with_sources(
             clean_cid,
             exp_opt,
             None,
-            MAX_DOWNLOAD_BYTES,
+            root_cap,
             storage,
             lez,
             &mut piece_budget,
@@ -3081,11 +3139,16 @@ impl LnsBrowser {
             }
         };
         let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let root_cap = if is_lez_chunk_cid(clean_cid) {
+            MAX_BROWSER_FILE_BYTES as usize
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
         let root = fetch_cid_blob_with_sources(
             clean_cid,
             exp_opt,
             None,
-            MAX_DOWNLOAD_BYTES,
+            root_cap,
             storage,
             lez,
             &mut piece_budget,
@@ -4315,13 +4378,18 @@ impl LnsBrowserCoreModule for LnsBrowser {
         program_id: String,
     ) -> String {
         let clean_cid = cid.trim().to_owned();
+        let max_cap = if is_lez_chunk_cid(&clean_cid) {
+            MAX_BROWSER_FILE_BYTES as usize
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
         let cap = max_bytes
             .trim()
             .parse::<usize>()
             .ok()
             .filter(|&n| n > 0)
-            .unwrap_or(MAX_DOWNLOAD_BYTES)
-            .min(MAX_DOWNLOAD_BYTES);
+            .unwrap_or(max_cap)
+            .min(max_cap);
         let exp_opt = {
             let e = expected_sha256.trim();
             if e.is_empty() {
@@ -4361,18 +4429,57 @@ impl LnsBrowserCoreModule for LnsBrowser {
                     .map(|m| clean_display_text(&m.filename, 256))
                     .unwrap_or_default();
                 let from_cache = blob.lez_meta.as_ref().is_some_and(|m| m.from_cache);
+                let is_pdf = is_pdf_bytes(&blob.bytes);
+                let mut pdf_cached = false;
+                if is_pdf {
+                    if self.disk_cache.put_verified_pdf(&blob.bytes, &blob.sha256).is_ok() {
+                        self.disk_cache.remember_verified_pdf_cid(&clean_cid, &blob.sha256);
+                        pdf_cached = true;
+                    }
+                }
+                let content_type = if is_pdf
+                    && (bare_mime_type(&blob.content_type).is_empty()
+                        || bare_mime_type(&blob.content_type) == "application/octet-stream")
+                {
+                    "application/pdf".to_owned()
+                } else {
+                    blob.content_type
+                };
+                // Avoid base64-encoding multi-megabyte PDFs across IPC when already cached in core.
+                let omit_b64 = is_pdf && pdf_cached;
+                let base64_payload = if omit_b64 {
+                    String::new()
+                } else {
+                    base64_encode(&blob.bytes)
+                };
                 ok(json!({
                     "cid": clean_cid,
-                    "base64": base64_encode(&blob.bytes),
+                    "base64": base64_payload,
+                    "base64_omitted": omit_b64,
+                    "is_pdf": is_pdf,
+                    "pdf_cached": pdf_cached,
                     "sha256": blob.sha256,
                     "size": blob.bytes.len(),
-                    "content_type": blob.content_type,
+                    "content_type": content_type,
                     "filename": filename,
                     "source": blob.origin.source_label(),
                     "from_cache": from_cache,
                     "lez_chunk": blob.lez_meta.as_ref().map(LezBlobMeta::to_json),
                 }))
             }
+            Err(e) => err(e),
+        }
+    }
+
+    fn render_pdf_page(
+        &mut self,
+        cid: String,
+        expected_sha256: String,
+        page: String,
+        width_px: String,
+    ) -> String {
+        match self.render_pdf_page_inner(&cid, &expected_sha256, &page, &width_px, None) {
+            Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
@@ -4891,6 +4998,143 @@ fn open_url_windows(url: &str) -> Result<(), String> {
 
 impl LnsBrowser {
     #[allow(clippy::too_many_arguments)]
+    fn render_pdf_page_inner(
+        &mut self,
+        cid: &str,
+        expected_sha256: &str,
+        page_raw: &str,
+        width_raw: &str,
+        plugin_dir_override: Option<&Path>,
+    ) -> Result<Value, String> {
+        let clean_cid = cid.trim().to_owned();
+        if !is_valid_cid(&clean_cid) {
+            return Err(format!("invalid CID `{clean_cid}`"));
+        }
+        let page_num = parse_page_arg(page_raw)?;
+        let width_px = parse_width_px_arg(width_raw)?;
+        let exp_opt = {
+            let e = expected_sha256.trim();
+            if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        };
+        let pinned_sha = validate_entry_pin(&clean_cid, exp_opt)?;
+
+        let (pdf_path, pdf_sha256) = if is_lez_chunk_cid(&clean_cid) {
+            // Fast path: reuse verified PDF on disk only if this CID was already verified to this
+            // exact SHA-256 and the on-disk file still hashes to it.
+            let remembered_sha = self
+                .disk_cache
+                .verified_pdf_cid_sha256(&clean_cid)
+                .map(ToOwned::to_owned);
+            let cached_fast = remembered_sha.and_then(|sha| {
+                if let Some(ref exp) = pinned_sha {
+                    if *exp != sha {
+                        return None;
+                    }
+                }
+                self.disk_cache
+                    .get_verified_pdf_path(&sha)
+                    .map(|p| (p, sha))
+            });
+            if let Some(pair) = cached_fast {
+                pair
+            } else {
+                let storage = self.http_storage_source();
+                let (client, prog) = self.active_lez_client("")?;
+                let lez = LezSource {
+                    fetcher: &client,
+                    program_ids: prog.as_slice(),
+                };
+                let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+                let blob = fetch_cid_blob_with_sources(
+                    &clean_cid,
+                    pinned_sha.as_deref(),
+                    None,
+                    MAX_BROWSER_FILE_BYTES as usize,
+                    &storage,
+                    Some(&lez),
+                    &mut piece_budget,
+                    &mut self.disk_cache,
+                )?;
+                if !is_pdf_bytes(&blob.bytes) {
+                    return Err("Verified file is not a valid PDF document".to_owned());
+                }
+                let path = self
+                    .disk_cache
+                    .put_verified_pdf(&blob.bytes, &blob.sha256)?;
+                self.disk_cache
+                    .remember_verified_pdf_cid(&clean_cid, &blob.sha256);
+                (path, blob.sha256)
+            }
+        } else {
+            // Non-lez-chunk CID (Logos Storage): pinned 64-hex SHA-256 is mandatory.
+            let exp_sha = pinned_sha.ok_or_else(|| {
+                "Unverified PDF skipped: valid 64-hex expected_sha256 is required".to_owned()
+            })?;
+            if let Some(p) = self.disk_cache.get_verified_pdf_path(&exp_sha) {
+                (p, exp_sha)
+            } else if let CacheReadOutcome::Hit { bytes, .. } =
+                self.disk_cache.get_verified(&exp_sha, None, AssetKind::Blob)
+            {
+                if !is_pdf_bytes(&bytes) {
+                    return Err("Verified cached file is not a valid PDF document".to_owned());
+                }
+                let p = self.disk_cache.put_verified_pdf(&bytes, &exp_sha)?;
+                (p, exp_sha)
+            } else if !self.storage_api.is_empty() {
+                if self.private_only {
+                    return Err(PRIVATE_ROUTE_UNAVAILABLE.to_owned());
+                }
+                let client = StorageClient::new(&self.storage_api);
+                let dl = client.download_capped(
+                    &clean_cid,
+                    Some(&exp_sha),
+                    None,
+                    MAX_BROWSER_FILE_BYTES as usize,
+                )?;
+                if !dl.verified || dl.sha256 != exp_sha {
+                    return Err("Unverified PDF skipped: SHA-256 verification failed".to_owned());
+                }
+                if !is_pdf_bytes(&dl.bytes) {
+                    return Err("Verified file is not a valid PDF document".to_owned());
+                }
+                let p = self.disk_cache.put_verified_pdf(&dl.bytes, &exp_sha)?;
+                (p, exp_sha)
+            } else {
+                return Err("PDF file is not yet in the verified cache".to_owned());
+            }
+        };
+
+        let cached_pages = self.disk_cache.pdf_page_count(&pdf_sha256);
+        let rendered = render_verified_pdf_page(
+            &mut self.disk_cache,
+            &pdf_path,
+            &pdf_sha256,
+            cached_pages,
+            page_num,
+            width_px,
+            plugin_dir_override,
+        )?;
+        self.disk_cache
+            .remember_pdf_page_count(&pdf_sha256, rendered.pages);
+
+        Ok(json!({
+            "pages": rendered.pages,
+            "page": rendered.page,
+            "width": rendered.width,
+            "height": rendered.height,
+            "png_path": rendered.png_path.to_string_lossy().into_owned(),
+            "file_url": rendered.file_url,
+            "png_sha256": rendered.png_sha256,
+            "pdf_sha256": rendered.pdf_sha256,
+            "cached": rendered.cached,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn download_verified_file_with_sources<S: StorageByteSource, L: LezTxFetcher>(
         &mut self,
         cid: &str,
@@ -4920,11 +5164,16 @@ impl LnsBrowser {
         let target_str = target.to_string_lossy().into_owned();
 
         let mut piece_budget = MAX_BROWSER_PIECES_PER_VIEW;
+        let dl_cap = if is_lez_chunk_cid(&clean_cid) {
+            MAX_BROWSER_FILE_BYTES as usize
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
         let blob = fetch_cid_blob_with_sources(
             &clean_cid,
             exp_opt,
             None,
-            MAX_DOWNLOAD_BYTES,
+            dl_cap,
             storage,
             lez,
             &mut piece_budget,
@@ -10098,6 +10347,95 @@ mod tests {
         assert_eq!(corrupt_reply["value"]["status"], "corrupt");
         assert!(corrupt_reply["value"]["data_url"].is_null());
         assert!(!cached_png.path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_pdf_page_validates_bounds_pinning_non_pdf_bytes_and_missing_tools() {
+        let base = std::env::temp_dir().join(format!(
+            "lns-render-pdf-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = base.join("cache");
+        let empty_mod_dir = base.join("lns_browser_core");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&empty_mod_dir).unwrap();
+
+        let mut m = LnsBrowser::default();
+        m.storage_api = String::new();
+        m.disk_cache = VerifiedDiskCache::new(&cache_dir).unwrap();
+
+        let storage_cid = "z4W2jPdfTestCid000000000000000000000000000000000";
+
+        // 1. Page 0 and out-of-bounds page rejected.
+        let r0: Value = serde_json::from_str(&m.render_pdf_page(
+            storage_cid.to_owned(),
+            "a".repeat(64),
+            "0".to_owned(),
+            "900".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r0["success"], false);
+        assert!(r0["error"].as_str().unwrap_or("").contains("out of bounds"));
+
+        let r_big: Value = serde_json::from_str(&m.render_pdf_page(
+            storage_cid.to_owned(),
+            "a".repeat(64),
+            "99999".to_owned(),
+            "900".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r_big["success"], false);
+
+        // 2. Unpinned non-lez-chunk CID refused.
+        let r_unpinned: Value = serde_json::from_str(&m.render_pdf_page(
+            storage_cid.to_owned(),
+            String::new(),
+            "1".to_owned(),
+            "900".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(r_unpinned["success"], false);
+
+        // 3. Cached non-PDF bytes produce a clear error.
+        let html = b"<!doctype html><html><body>not a pdf</body></html>";
+        let html_sha = sha256_hex(html);
+        m.disk_cache
+            .put_verified(html, &html_sha, AssetKind::Blob, None)
+            .unwrap();
+        let err_non_pdf = m
+            .render_pdf_page_inner(
+                storage_cid,
+                &html_sha,
+                "1",
+                "900",
+                Some(&empty_mod_dir),
+            )
+            .unwrap_err();
+        assert!(err_non_pdf.contains("not a valid PDF"), "{err_non_pdf}");
+
+        // 4. Valid cached PDF with missing bundled tools returns a clear error (never crashes).
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+        let pdf_sha = sha256_hex(pdf);
+        m.disk_cache.put_verified_pdf(pdf, &pdf_sha).unwrap();
+        let err_missing_tools = m
+            .render_pdf_page_inner(
+                storage_cid,
+                &pdf_sha,
+                "1",
+                "900",
+                Some(&empty_mod_dir),
+            )
+            .unwrap_err();
+        assert!(
+            err_missing_tools.contains("pdfinfo") || err_missing_tools.contains("not found"),
+            "{err_missing_tools}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -50,6 +50,8 @@ pub const MAX_PAGE_SVG_PATH_BYTES: usize = 128 * 1024;
 pub const MAX_PAGE_MEDIA: usize = 32;
 pub const MAX_MEDIA_SOURCES: usize = 8;
 pub const MAX_MEDIA_TRACKS: usize = 8;
+/// Maximum same-site `.pdf` `<iframe>` elements kept per host page (matches the LNS web gateway).
+pub const MAX_PDF_IFRAMES: usize = 4;
 const MAX_TITLE: usize = 200;
 const MAX_DATA_IMG_BYTES: usize = 256 * 1024;
 const MAX_DATA_FONT_BYTES: usize = 512 * 1024;
@@ -62,14 +64,14 @@ const ALLOWED_TAGS: [&str; 50] = [
     "caption",
 ];
 
-const EXTRA_ALLOWED_TAGS: [&str; 7] = [
-    "details", "summary", "svg", "video", "audio", "source", "track",
+const EXTRA_ALLOWED_TAGS: [&str; 8] = [
+    "details", "summary", "svg", "video", "audio", "source", "track", "iframe",
 ];
 
 const VOID_TAGS: [&str; 7] = ["br", "hr", "img", "meta", "link", "source", "track"];
 
-const STRIP_CONTENT_TAGS: [&str; 16] = [
-    "script", "iframe", "object", "embed", "textarea", "xmp", "noembed", "noframes", "noscript",
+const STRIP_CONTENT_TAGS: [&str; 15] = [
+    "script", "object", "embed", "textarea", "xmp", "noembed", "noframes", "noscript",
     "plaintext", "math", "template", "canvas", "input", "select", "button",
 ];
 
@@ -619,6 +621,14 @@ pub struct RenderNode {
     pub media_muted: bool,
     /// Human-readable reason media playback was refused (e.g., outside URL or cid://).
     pub media_refusal_reason: Option<String>,
+    /// Verified SHA-256 for `kind == "pdf"` (resolved from site links list / manifest).
+    pub pdf_sha256: Option<String>,
+    /// Verified filename for `kind == "pdf"`.
+    pub pdf_filename: Option<String>,
+    /// Verified source label (`"LEZ"` | `"Logos Storage"`) for `kind == "pdf"`.
+    pub pdf_source: Option<String>,
+    /// Sanitized `loading` hint (`"lazy"` | `"eager"`) for `kind == "pdf"`.
+    pub pdf_loading: Option<String>,
 }
 
 impl Drop for RenderNode {
@@ -675,6 +685,10 @@ impl RenderNode {
             media_loop: false,
             media_muted: false,
             media_refusal_reason: None,
+            pdf_sha256: None,
+            pdf_filename: None,
+            pdf_source: None,
+            pdf_loading: None,
         }
     }
 
@@ -795,6 +809,23 @@ impl RenderNode {
                 v["media_refusal_reason"] = Value::String(reason.clone());
             }
         }
+        if self.kind == "pdf" {
+            if let Some(ref sha) = self.pdf_sha256 {
+                v["pdf_sha256"] = Value::String(sha.clone());
+            }
+            if let Some(ref fname) = self.pdf_filename {
+                v["pdf_filename"] = Value::String(fname.clone());
+            }
+            if let Some(ref src) = self.pdf_source {
+                v["pdf_source"] = Value::String(src.clone());
+            }
+            if let Some(ref loading) = self.pdf_loading {
+                v["loading"] = Value::String(loading.clone());
+            }
+            if let Some(sz) = self.file_size {
+                v["file_size"] = Value::from(sz);
+            }
+        }
         v
     }
 
@@ -846,6 +877,8 @@ pub struct StaticDocument {
     pub fonts: Vec<FontFaceSpec>,
     pub images: Vec<SiteAssetRef>,
     pub media: Vec<String>,
+    pub pdfs: Vec<String>,
+    pub is_pdf_host: bool,
     pub downloads: Vec<DownloadLink>,
     pub skipped_unverified: usize,
     pub root: RenderNode,
@@ -922,6 +955,8 @@ impl StaticDocument {
             "fonts": fonts,
             "images": images,
             "media": self.media,
+            "pdfs": self.pdfs,
+            "is_pdf_host": self.is_pdf_host,
             "downloads": downloads,
             "skipped_unverified": self.skipped_unverified,
             "root": self.root.to_json(),
@@ -978,10 +1013,77 @@ impl StaticDocument {
             fonts: Vec::new(),
             images: Vec::new(),
             media: Vec::new(),
+            pdfs: Vec::new(),
+            is_pdf_host: false,
             downloads: Vec::new(),
             skipped_unverified: 0,
             root,
         }
+    }
+
+    /// Resolves every `kind == "pdf"` iframe node against the site's links list / manifest,
+    /// attaching verified `(cid, sha256, filename, size, source)` and dropping any PDF iframe
+    /// whose target is not in the site's tree (or past `MAX_PDF_IFRAMES`). Updates `self.pdfs`
+    /// and `self.is_pdf_host`.
+    pub fn filter_and_resolve_pdfs<F>(&mut self, mut resolver: F)
+    where
+        F: FnMut(&str) -> Option<(String, Option<String>, Option<String>, Option<u64>, String)>,
+    {
+        let mut kept_pdfs: Vec<String> = Vec::new();
+        let mut seen_pdfs: HashSet<String> = HashSet::new();
+        let mut kept_count = 0usize;
+
+        fn filter_children<F>(
+            children: &mut Vec<RenderNode>,
+            resolver: &mut F,
+            kept_pdfs: &mut Vec<String>,
+            seen_pdfs: &mut HashSet<String>,
+            kept_count: &mut usize,
+        ) where
+            F: FnMut(&str) -> Option<(String, Option<String>, Option<String>, Option<u64>, String)>,
+        {
+            let mut out = Vec::with_capacity(children.len());
+            for mut ch in children.drain(..) {
+                if ch.kind == "pdf" {
+                    if *kept_count >= MAX_PDF_IFRAMES {
+                        continue;
+                    }
+                    let Some(src_path) = ch.src_path.clone() else {
+                        continue;
+                    };
+                    let Some((cid, sha_opt, fname_opt, size_opt, source_label)) = resolver(&src_path) else {
+                        continue;
+                    };
+                    *kept_count += 1;
+                    if seen_pdfs.insert(src_path.clone()) {
+                        kept_pdfs.push(src_path);
+                    }
+                    ch.src_cid = Some(cid);
+                    ch.pdf_sha256 = sha_opt;
+                    ch.pdf_filename = fname_opt;
+                    ch.file_size = size_opt;
+                    ch.pdf_source = Some(source_label);
+                    out.push(ch);
+                } else {
+                    filter_children(&mut ch.children, resolver, kept_pdfs, seen_pdfs, kept_count);
+                    if let Some(ref mut sum) = ch.summary {
+                        filter_children(&mut sum.children, resolver, kept_pdfs, seen_pdfs, kept_count);
+                    }
+                    out.push(ch);
+                }
+            }
+            *children = out;
+        }
+
+        filter_children(
+            &mut self.root.children,
+            &mut resolver,
+            &mut kept_pdfs,
+            &mut seen_pdfs,
+            &mut kept_count,
+        );
+        self.pdfs = kept_pdfs;
+        self.is_pdf_host = kept_count > 0;
     }
 }
 
@@ -1136,6 +1238,8 @@ fn render_static_html_inner(
     let mut seen_images: HashSet<String> = HashSet::new();
     let mut media: Vec<String> = Vec::new();
     let mut seen_media: HashSet<String> = HashSet::new();
+    let mut pdfs: Vec<String> = Vec::new();
+    let mut seen_pdfs: HashSet<String> = HashSet::new();
     let mut downloads: Vec<DownloadLink> = Vec::new();
 
     let mut build_ctx = BuildCtx {
@@ -1148,6 +1252,9 @@ fn render_static_html_inner(
         seen_images: &mut seen_images,
         media: &mut media,
         seen_media: &mut seen_media,
+        pdfs: &mut pdfs,
+        seen_pdfs: &mut seen_pdfs,
+        pdf_count: 0,
         downloads: &mut downloads,
         has_svg: parsed.has_svg,
         svg_ops_used: 0,
@@ -1155,6 +1262,7 @@ fn render_static_html_inner(
     };
 
     let mut root = build_box_node(parsed.body_idx, None, false, &mut build_ctx);
+    let is_pdf_host = build_ctx.pdf_count > 0;
     apply_effective_lang(&mut root, parsed.lang.as_deref());
 
     StaticDocument {
@@ -1171,6 +1279,8 @@ fn render_static_html_inner(
         fonts,
         images,
         media,
+        pdfs,
+        is_pdf_host,
         downloads,
         skipped_unverified: 0,
         root,
@@ -1516,6 +1626,76 @@ pub(crate) fn resolve_same_site_path(raw: &str, current_path: &str) -> Option<St
     Some(resolved)
 }
 
+/// Validates `<iframe src="...">` for the single allowed iframe kind (matching the LNS web
+/// gateway): a same-site relative path ending in `.pdf` (case-insensitive), containing no scheme
+/// (`:`), no `//`, no `..`, no backslash, no query (`?`), no fragment (`#`), and no BiDi/control
+/// characters. Resolves against `current_path`.
+pub(crate) fn resolve_same_site_pdf_iframe_src(raw: &str, current_path: &str) -> Option<String> {
+    let clean = decode_entities(raw.trim());
+    if clean.is_empty()
+        || clean.len() > 1024
+        || clean.chars().any(crate::links::is_bidi_or_control)
+    {
+        return None;
+    }
+    if clean.contains(':')
+        || clean.contains("//")
+        || clean.contains("..")
+        || clean.contains('\\')
+        || clean.contains('?')
+        || clean.contains('#')
+    {
+        return None;
+    }
+    let resolved = if clean.starts_with('/') {
+        normalize_site_path(&clean)
+    } else {
+        let clean_cur = current_path.split(['?', '#']).next().unwrap_or("/");
+        let dir = clean_cur.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        normalize_site_path(&format!("{dir}/{clean}"))
+    };
+    if resolved == "/" || resolved.ends_with('/') {
+        return None;
+    }
+    let file_name = resolved.rsplit('/').next().unwrap_or("");
+    if file_name.len() <= 4 || !file_name.to_ascii_lowercase().ends_with(".pdf") {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Keeps strictly the gateway-allowed attributes on a PDF `<iframe>`:
+/// `src`, `title`, `class`, `width`, `height`, `loading`. Drops `srcdoc`, `sandbox`, `allow`,
+/// `style`, `id`, and all other attributes.
+fn apply_pdf_iframe_attrs(node: &mut DomNode, attrs: &str, resolved_src: String) {
+    node.src = Some(resolved_src);
+    if let Some(cls) = extract_attr(attrs, "class") {
+        for part in cls.split_whitespace().take(32) {
+            if !part.is_empty() && part.len() <= 128 {
+                let s = part.to_owned();
+                if !node.classes.contains(&s) {
+                    node.classes.push(s);
+                }
+            }
+        }
+    }
+    if let Some(title) = extract_attr(attrs, "title") {
+        let dec = decode_entities(&title);
+        let clean = crate::links::clean_display_text(&dec, MAX_TITLE);
+        if !clean.is_empty() {
+            node.aria_label = Some(clean);
+        }
+    }
+    node.width_attr = extract_attr(attrs, "width").and_then(|v| parse_px_u32(&v));
+    node.height_attr = extract_attr(attrs, "height").and_then(|v| parse_px_u32(&v));
+    if let Some(loading) = extract_attr(attrs, "loading") {
+        let low = decode_entities(loading.trim()).to_ascii_lowercase();
+        if low == "lazy" || low == "eager" {
+            node.raw_attrs = format!("loading=\"{low}\"");
+        }
+    }
+}
+
 fn parse_html_dom(
     input: &str,
     external_stylesheets: &HashMap<String, String>,
@@ -1561,6 +1741,7 @@ fn parse_html_dom(
     let mut css_chunks: Vec<(String, String)> = Vec::new();
     let mut has_svg = false;
     let mut truncated = false;
+    let mut pdf_iframe_count = 0usize;
 
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -1649,6 +1830,33 @@ fn parse_html_dom(
             if !is_self_closing && tag_name != "input" {
                 let (_, next_i) = find_raw_close(input, i, &tag_name);
                 i = next_i;
+            }
+            continue;
+        }
+
+        // <iframe>: drop inner fallback content always; keep ONLY same-site relative `.pdf`
+        // iframes (up to MAX_PDF_IFRAMES = 4) with strictly allowlisted attributes.
+        if tag_name == "iframe" {
+            if !is_close {
+                if !is_self_closing {
+                    let (_, next_i) = find_raw_close(input, i, "iframe");
+                    i = next_i;
+                }
+                if !in_head && pdf_iframe_count < MAX_PDF_IFRAMES {
+                    if let Some(raw_src) = extract_attr(attrs, "src") {
+                        if let Some(resolved_src) =
+                            resolve_same_site_pdf_iframe_src(&raw_src, current_path)
+                        {
+                            let parent = *stack.last().unwrap_or(&body_idx);
+                            let mut node = new_element_node(Some(parent), "iframe");
+                            apply_pdf_iframe_attrs(&mut node, attrs, resolved_src);
+                            let idx = nodes.len();
+                            nodes.push(node);
+                            nodes[parent].children.push(idx);
+                            pdf_iframe_count += 1;
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -4708,6 +4916,9 @@ struct BuildCtx<'a> {
     seen_images: &'a mut HashSet<String>,
     media: &'a mut Vec<String>,
     seen_media: &'a mut HashSet<String>,
+    pdfs: &'a mut Vec<String>,
+    seen_pdfs: &'a mut HashSet<String>,
+    pdf_count: usize,
     downloads: &'a mut Vec<DownloadLink>,
     has_svg: bool,
     svg_ops_used: usize,
@@ -5177,6 +5388,37 @@ fn resolve_media_node(node_idx: usize, ctx: &mut BuildCtx) -> Option<RenderNode>
     }
 }
 
+/// Builds a `kind: "pdf"` render node for an allowed same-site relative `.pdf` `<iframe>`.
+/// Enforces the 4-iframe per-page cap and keeps only `src`, `title`, `class`, `width`, `height`,
+/// and `loading`.
+fn resolve_pdf_iframe_node(node_idx: usize, ctx: &mut BuildCtx) -> Option<RenderNode> {
+    let node = &ctx.nodes[node_idx];
+    if node.tag != "iframe" || ctx.pdf_count >= MAX_PDF_IFRAMES {
+        return None;
+    }
+    let style = ctx.styles[node_idx].clone();
+    if is_visually_hidden_or_offscreen(&style) {
+        return None;
+    }
+    let raw_src = node.src.as_deref()?;
+    let resolved_path = resolve_same_site_pdf_iframe_src(raw_src, ctx.current_path)?;
+    ctx.pdf_count += 1;
+    if ctx.seen_pdfs.insert(resolved_path.clone()) {
+        ctx.pdfs.push(resolved_path.clone());
+    }
+    let loading = extract_attr(&node.raw_attrs, "loading")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "lazy" || v == "eager");
+    let mut rn = RenderNode::empty_box("iframe", style);
+    rn.kind = "pdf".to_owned();
+    rn.src_path = Some(resolved_path);
+    rn.aria_label = node.aria_label.clone();
+    rn.natural_width = node.width_attr;
+    rn.natural_height = node.height_attr;
+    rn.pdf_loading = loading;
+    Some(rn)
+}
+
 fn resolve_svg_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut BuildCtx) -> Option<RenderNode> {
     let node = &ctx.nodes[node_idx];
     let style = ctx.styles[node_idx].clone();
@@ -5534,6 +5776,7 @@ fn contains_block_or_media_child(node_idx: usize, ctx: &BuildCtx) -> bool {
             || n.tag == "img"
             || n.tag == "video"
             || n.tag == "audio"
+            || n.tag == "iframe"
             || n.tag == "hr"
             || n.tag == "details"
             || n.tag == "table"
@@ -5701,6 +5944,16 @@ fn build_box_node(
             continue;
         }
 
+        if ch.tag == "iframe" {
+            if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), preserve_ws, box_handles_href) {
+                out_children.push(tn);
+            }
+            if let Some(pdf_rn) = resolve_pdf_iframe_node(ch_idx, ctx) {
+                out_children.push(pdf_rn);
+            }
+            continue;
+        }
+
         if ch.tag == "source" || ch.tag == "track" {
             continue;
         }
@@ -5840,6 +6093,15 @@ fn build_details_node(node_idx: usize, inherited_href: Option<&str>, ctx: &mut B
             }
             if let Some(media_rn) = resolve_media_node(ch_idx, ctx) {
                 body_children.push(media_rn);
+            }
+            continue;
+        }
+        if ch.tag == "iframe" {
+            if let Some(tn) = build_text_node("span", text_child_style.clone(), std::mem::take(&mut pending_runs), false, None) {
+                body_children.push(tn);
+            }
+            if let Some(pdf_rn) = resolve_pdf_iframe_node(ch_idx, ctx) {
+                body_children.push(pdf_rn);
             }
             continue;
         }
@@ -7214,5 +7476,66 @@ mod tests {
         assert!(imgs[1].src_chunk.is_none());
         assert!(imgs[1].blocked);
         assert_eq!(imgs[1].alt.as_deref(), Some("Bad chunk img"));
+    }
+
+    #[test]
+    fn pdf_iframe_allows_only_same_site_relative_pdfs_and_drops_unsafe_ones() {
+        let html = r##"<!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><title>Farewell</title>
+        <style>iframe.lns-pdf{display:block;width:100%;border:0}</style>
+        </head><body>
+          <iframe class="lns-pdf" src="farewell.pdf" title="Farewell PDF" width="800" height="1040" loading="lazy" srcdoc="<script>alert(1)</script>" sandbox="allow-scripts" allow="camera">fallback hidden</iframe>
+          <iframe src="https://evil.example/a.pdf">blocked</iframe>
+          <iframe src="//evil.example/a.pdf">blocked</iframe>
+          <iframe src="../secret.pdf">blocked</iframe>
+          <iframe src="farewell.pdf?dl=1">blocked</iframe>
+          <iframe src="farewell.pdf#page=2">blocked</iframe>
+          <iframe src="page.html">blocked</iframe>
+          <iframe src="cid://z4W2jPdfCid000000000000000000000000000000000000">blocked</iframe>
+          <embed src="farewell.pdf" type="application/pdf">
+          <object data="farewell.pdf" type="application/pdf">obj hidden</object>
+          <iframe src="sub/two.PDF" title="Two"></iframe>
+          <iframe src="three.pdf"></iframe>
+          <iframe src="four.pdf"></iframe>
+          <iframe src="five.pdf"></iframe>
+        </body></html>"##;
+        let mut doc = render_static_html(html, &HashMap::new(), &opts(960.0, ColorScheme::Light));
+        assert!(doc.is_pdf_host);
+        assert_eq!(doc.pdfs, vec!["/farewell.pdf", "/sub/two.PDF", "/three.pdf", "/four.pdf"]);
+        let pdf_nodes: Vec<&RenderNode> = doc.root.children.iter().filter(|n| n.kind == "pdf").collect();
+        assert_eq!(pdf_nodes.len(), 4, "at most 4 PDF iframes kept; 5th dropped");
+        assert_eq!(pdf_nodes[0].src_path.as_deref(), Some("/farewell.pdf"));
+        assert_eq!(pdf_nodes[0].aria_label.as_deref(), Some("Farewell PDF"));
+        assert_eq!(pdf_nodes[0].natural_width, Some(800));
+        assert_eq!(pdf_nodes[0].natural_height, Some(1040));
+        assert_eq!(pdf_nodes[0].pdf_loading.as_deref(), Some("lazy"));
+        let j_str = doc.to_json().to_string();
+        assert!(!j_str.contains("evil.example"));
+        assert!(!j_str.contains("fallback hidden"));
+        assert!(!j_str.contains("obj hidden"));
+        assert!(!j_str.contains("srcdoc"));
+        assert!(!j_str.contains("allow-scripts"));
+        assert!(!j_str.contains("five.pdf"));
+
+        // filter_and_resolve_pdfs drops any PDF not in the site's links tree.
+        doc.filter_and_resolve_pdfs(|path| {
+            if path == "/farewell.pdf" {
+                Some((
+                    "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2".to_owned(),
+                    Some("a".repeat(64)),
+                    Some("farewell.pdf".to_owned()),
+                    Some(2_276_462),
+                    "LEZ".to_owned(),
+                ))
+            } else {
+                None
+            }
+        });
+        assert!(doc.is_pdf_host);
+        assert_eq!(doc.pdfs, vec!["/farewell.pdf"]);
+        let kept: Vec<&RenderNode> = doc.root.children.iter().filter(|n| n.kind == "pdf").collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pdf_source.as_deref(), Some("LEZ"));
+        assert_eq!(kept[0].file_size, Some(2_276_462));
     }
 }

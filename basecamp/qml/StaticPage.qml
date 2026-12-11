@@ -38,6 +38,7 @@ Rectangle {
     signal mediaPlayRequested(string srcPath, string mediaKind, string trackPath, real declaredSize)
     signal mediaCancelRequested(string srcPath)
     signal mediaCaptionsRequested(string trackPath, string trackLabel, string mediaLabel)
+    signal pdfSaveRequested(string cid, string sha256, string filename, string source, string path)
 
     function resolveRasterImage(fileUrl, onDone) {
         if (imageHost && imageHost.resolveRasterImage) {
@@ -64,6 +65,18 @@ Rectangle {
 
     function requestMediaCancel(srcPath) {
         mediaCancelRequested(String(srcPath || ""))
+    }
+
+    function requestPdfPageRender(cid, expectedSha256, pageNum, widthPx, onOk, onErr) {
+        if (imageHost && imageHost.requestPdfPageRender) {
+            imageHost.requestPdfPageRender(cid, expectedSha256, pageNum, widthPx, onOk, onErr)
+        } else if (onErr) {
+            onErr("PDF rendering is unavailable.")
+        }
+    }
+
+    function requestPdfSave(cid, sha256, filename, source, path) {
+        pdfSaveRequested(String(cid || ""), String(sha256 || ""), String(filename || ""), String(source || ""), String(path || ""))
     }
 
     readonly property int effectiveSkippedCount: Math.max(

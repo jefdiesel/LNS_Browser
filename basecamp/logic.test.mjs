@@ -5097,3 +5097,265 @@ test("0.5.8: QML routes all raster Images through SandboxImages with release lif
   assert.ok(readingPageQml.includes("Component.onDestruction:"));
   assert.ok(!readingPageQml.includes("source: imageBlockCol.imgUrl"));
 });
+
+test("PDF viewer: host-page iframe allow/drop rules (absolute, //, .., query, non-pdf, not in tree, 5th iframe, extra attrs, embed/object)", () => {
+  const lezCid = "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2";
+  const storageCid = "z4W2jPdfEntry000000000000000000000000000000000000";
+  const sha = "a".repeat(64);
+  const tree = {
+    "/farewell.pdf": { cid: lezCid, sha256: "", filename: "farewell.pdf", size: 2276462 },
+    "/sub/two.PDF": { cid: storageCid, sha256: sha, filename: "two.PDF", size: 512000 },
+    "/three.pdf": { cid: lezCid, sha256: "", filename: "three.pdf", size: 1000 },
+    "/four.pdf": { cid: lezCid, sha256: "", filename: "four.pdf", size: 1000 },
+    "/five.pdf": { cid: lezCid, sha256: "", filename: "five.pdf", size: 1000 },
+  };
+  const resolveEntry = (p) => tree[p] || null;
+
+  // validatePdfIframeSrc unit cases
+  assert.equal(Logic.validatePdfIframeSrc("farewell.pdf", "/index.html").ok, true);
+  assert.equal(Logic.validatePdfIframeSrc("farewell.pdf", "/index.html").path, "/farewell.pdf");
+  assert.equal(Logic.validatePdfIframeSrc("sub/two.PDF", "/index.html").path, "/sub/two.PDF");
+  assert.equal(Logic.validatePdfIframeSrc("https://evil.example/a.pdf", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("http://evil.example/a.pdf", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("cid://" + storageCid, "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("data:application/pdf;base64,JVBERi0=", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("//evil.example/a.pdf", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("sub//a.pdf", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("../secret.pdf", "/sub/index.html").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("a/../farewell.pdf", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("farewell.pdf?dl=1", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("farewell.pdf#page=2", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc("page.html", "/").ok, false);
+  assert.equal(Logic.validatePdfIframeSrc(".pdf", "/").ok, false);
+
+  // Full host page evaluation matching gateway-job.md
+  const hostHtml = `<!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>Farewell to Westphalia</title></head><body>
+      <iframe class="lns-pdf" src="farewell.pdf" title="Farewell to Westphalia (PDF)" width="800" height="1040" loading="lazy" srcdoc="<script>alert(1)</script>" sandbox="allow-scripts" allow="camera" onclick="evil()"></iframe>
+      <iframe src="https://evil.example/a.pdf"></iframe>
+      <iframe src="//evil.example/a.pdf"></iframe>
+      <iframe src="../farewell.pdf"></iframe>
+      <iframe src="farewell.pdf?y=1"></iframe>
+      <iframe src="farewell.pdf#page=3"></iframe>
+      <iframe src="about.html"></iframe>
+      <iframe src="missing-not-in-tree.pdf"></iframe>
+      <embed src="farewell.pdf" type="application/pdf">
+      <object data="farewell.pdf" type="application/pdf"></object>
+      <iframe src="sub/two.PDF" title="Two"></iframe>
+      <iframe src="three.pdf"></iframe>
+      <iframe src="four.pdf"></iframe>
+      <iframe src="five.pdf"></iframe>
+    </body></html>`;
+
+  const res = Logic.evaluateHostPagePdfIframes(hostHtml, resolveEntry, "/index.html");
+  assert.equal(res.isPdfHost, true);
+  assert.equal(res.kept.length, 4, "keeps at most 4 valid same-site PDF iframes");
+  assert.deepEqual(res.kept.map((k) => k.path), ["/farewell.pdf", "/sub/two.PDF", "/three.pdf", "/four.pdf"]);
+
+  // Extra attributes dropped; only src, title, class, width, height, loading survive
+  const first = res.kept[0];
+  assert.equal(first.cid, lezCid);
+  assert.equal(first.source, "LEZ");
+  assert.deepEqual(first.attrs, {
+    class: "lns-pdf",
+    src: "/farewell.pdf",
+    title: "Farewell to Westphalia (PDF)",
+    width: 800,
+    height: 1040,
+    loading: "lazy",
+  });
+  assert.ok(first.droppedAttrs.includes("srcdoc"));
+  assert.ok(first.droppedAttrs.includes("sandbox"));
+  assert.ok(first.droppedAttrs.includes("allow"));
+  assert.ok(first.droppedAttrs.includes("onclick"));
+
+  // Dropped reasons include every blocked case + 5th iframe + embed + object
+  assert.ok(res.dropped.some((d) => d.src === "https://evil.example/a.pdf"));
+  assert.ok(res.dropped.some((d) => d.src === "//evil.example/a.pdf"));
+  assert.ok(res.dropped.some((d) => d.src === "../farewell.pdf"));
+  assert.ok(res.dropped.some((d) => d.src === "farewell.pdf?y=1"));
+  assert.ok(res.dropped.some((d) => d.src === "farewell.pdf#page=3"));
+  assert.ok(res.dropped.some((d) => d.src === "about.html"));
+  assert.ok(res.dropped.some((d) => d.src === "missing-not-in-tree.pdf" && d.reason === "not in site tree"));
+  assert.ok(res.dropped.some((d) => d.src === "five.pdf" && d.reason === "exceeds max 4 pdf iframes"));
+  assert.ok(res.dropped.some((d) => d.tag === "embed"));
+  assert.ok(res.dropped.some((d) => d.tag === "object"));
+
+  // filterStaticDocPdfIframes filters a StaticDocument tree against the site links list
+  const fakeDoc = {
+    version: 1,
+    pdfs: ["/farewell.pdf", "/missing.pdf", "/sub/two.PDF", "/three.pdf", "/four.pdf", "/five.pdf"],
+    is_pdf_host: true,
+    root: {
+      kind: "box",
+      tag: "body",
+      children: [
+        { kind: "pdf", tag: "iframe", src_path: "/farewell.pdf", aria_label: "Farewell" },
+        { kind: "pdf", tag: "iframe", src_path: "/missing.pdf", aria_label: "Missing" },
+        { kind: "pdf", tag: "iframe", src_path: "/sub/two.PDF" },
+        { kind: "pdf", tag: "iframe", src_path: "/three.pdf" },
+        { kind: "pdf", tag: "iframe", src_path: "/four.pdf" },
+        { kind: "pdf", tag: "iframe", src_path: "/five.pdf" },
+      ],
+    },
+  };
+  const filtered = Logic.filterStaticDocPdfIframes(fakeDoc, resolveEntry, "/index.html");
+  assert.equal(filtered.is_pdf_host, true);
+  assert.deepEqual(filtered.pdfs, ["/farewell.pdf", "/sub/two.PDF", "/three.pdf", "/four.pdf"]);
+  assert.equal(filtered.root.children.length, 4);
+  assert.equal(filtered.root.children[0].src_cid, lezCid);
+  assert.equal(filtered.root.children[0].pdf_source, "LEZ");
+  assert.equal(filtered.root.children[1].src_cid, storageCid);
+  assert.equal(filtered.root.children[1].pdf_sha256, sha);
+  assert.equal(filtered.root.children[1].pdf_source, "Logos Storage");
+
+  // With no site tree (e.g. single-file or on-chain page), all PDF iframes are dropped
+  const noTree = Logic.filterStaticDocPdfIframes(fakeDoc, () => null, "/");
+  assert.equal(noTree.is_pdf_host, false);
+  assert.deepEqual(noTree.pdfs, []);
+  assert.equal(noTree.root.children.length, 0);
+});
+
+test("PDF viewer: page navigation logic, lazy +/-1 render plan, zoom sizing, and embedded block dimensions", () => {
+  // Page clamping & label formatting
+  assert.equal(Logic.clampPdfPage(0, 24), 1);
+  assert.equal(Logic.clampPdfPage(-5, 24), 1);
+  assert.equal(Logic.clampPdfPage(1, 24), 1);
+  assert.equal(Logic.clampPdfPage(24, 24), 24);
+  assert.equal(Logic.clampPdfPage(25, 24), 24);
+  assert.equal(Logic.formatPdfPageLabel(1, 0), "Loading PDF…");
+  assert.equal(Logic.formatPdfPageLabel(3, 24), "Page 3 of 24");
+
+  // Stepping always produces immediate feedback (never silent)
+  const sPrevAt1 = Logic.stepPdfPage(1, -1, 24);
+  assert.equal(sPrevAt1.page, 1);
+  assert.equal(sPrevAt1.changed, false);
+  assert.ok(sPrevAt1.feedback.includes("first page"));
+
+  const sNext = Logic.stepPdfPage(2, 1, 24);
+  assert.equal(sNext.page, 3);
+  assert.equal(sNext.changed, true);
+  assert.equal(sNext.feedback, "Rendering page 3…");
+
+  const sPrev = Logic.stepPdfPage(3, -1, 24);
+  assert.equal(sPrev.page, 2);
+  assert.equal(sPrev.changed, true);
+  assert.equal(sPrev.feedback, "Rendering page 2…");
+
+  const sNextAtEnd = Logic.stepPdfPage(24, 1, 24);
+  assert.equal(sNextAtEnd.page, 24);
+  assert.equal(sNextAtEnd.changed, false);
+  assert.ok(sNextAtEnd.feedback.includes("last page"));
+
+  // Lazy rendering plan: strictly current page +/- 1 (never renders all 24 pages eagerly)
+  assert.deepEqual(Logic.computePdfLazyRenderPlan(1, 24), [1, 2]);
+  assert.deepEqual(Logic.computePdfLazyRenderPlan(3, 24), [3, 4, 2]);
+  assert.deepEqual(Logic.computePdfLazyRenderPlan(24, 24), [24, 23]);
+  assert.deepEqual(Logic.computePdfLazyRenderPlan(1, 1), [1]);
+
+  // Zoom target width calculation
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit"), 900);
+  assert.equal(Logic.computePdfZoomWidthPx(500, "100%"), 1000);
+  assert.ok(Logic.computePdfZoomWidthPx(100, "fit") >= 200);
+  assert.ok(Logic.computePdfZoomWidthPx(5000, "fit") <= 2400);
+
+  // Embedded PDF sizing: explicit width/height vs page width * 1.3
+  assert.deepEqual(
+    Logic.computeEmbeddedPdfSize({ natural_width: 700, natural_height: 920 }, 960, 1.0),
+    { width: 700, height: 920 }
+  );
+  assert.deepEqual(
+    Logic.computeEmbeddedPdfSize({ natural_width: null, natural_height: null }, 800, 1.0),
+    { width: 800, height: Math.round(800 * 1.3) }
+  );
+
+  // Fallback card retains existing "not rendered inline" text + Save to Downloads link
+  const fbHtml = Logic.formatPdfFallbackCardHtml({
+    filename: "lan-03.pdf",
+    cid: "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2",
+    sha256: "b".repeat(64),
+    source: "LEZ",
+    size: 26600000,
+    reason: "Bundled pdftoppm not found",
+  });
+  assert.ok(fbHtml.includes("This MIME type (<code>application/pdf</code>) is not rendered inline"));
+  assert.ok(fbHtml.includes("Save to Downloads"));
+  assert.ok(fbHtml.includes("lan-03.pdf"));
+});
+
+test("PDF viewer: 128 MiB LEZ size limit, tab badge/reset state, and Basecamp 0.4.1 QML wiring", () => {
+  // Size limit raised to 128 MiB for LEZ CIDs (26.6 MB lan-03 magazine fits comfortably)
+  assert.equal(Logic.MAX_LEZ_CHUNK_FILE_BYTES, 128 * 1024 * 1024);
+  assert.equal(Logic.getDownloadMaxBytes("page", true, "", "/"), 128 * 1024 * 1024);
+  assert.equal(Logic.getDownloadMaxBytes("page", false, "", "/"), 512 * 1024);
+  assert.ok(26_600_000 < Logic.MAX_LEZ_CHUNK_FILE_BYTES);
+
+  // PDF content detection
+  assert.equal(Logic.isPdfPath("/farewell.pdf"), true);
+  assert.equal(Logic.isPdfPath("/docs/LAN-03.PDF"), true);
+  assert.equal(Logic.isPdfPath("/index.html"), false);
+  assert.equal(Logic.isPdfBytes(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37])), true);
+  assert.equal(Logic.isPdfBytes(new Uint8Array([0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e])), false);
+
+  // Verified badge works on standalone PDF tabs and clears on navigation/error/404/no-site
+  const pdfTab = Logic.createTab(1, {
+    url: "lns://lan-03",
+    kind: "lns",
+    host: "lan-03",
+    verified: true,
+    source: "LEZ",
+    pdfState: { cid: "zz3MgqSM57Y167qWgdmpmtomg2zAiBd3uhVXBfaiUNC3NKHyZLjC2", sha256: "c".repeat(64) },
+  });
+  const badge = Logic.formatBadgeState(pdfTab, true);
+  assert.equal(badge.visible, true);
+  assert.equal(badge.verified, true);
+  assert.equal(badge.label, "✓ on LEZ (lez-chunk)");
+
+  const errTab = Logic.errorTabState(pdfTab, "cid", "/", "boom");
+  assert.equal(errTab.pdfState, null);
+  assert.equal(Logic.formatBadgeState(errTab, true).verified, false);
+
+  const nfTab = Logic.notFoundTabState(pdfTab, "/missing", "lns://lan-03", false);
+  assert.equal(nfTab.pdfState, null);
+
+  // QML & packaging wiring checks
+  const mainQml = fs.readFileSync(path.join(__dirname, "qml/Main.qml"), "utf8");
+  const pdfViewQml = fs.readFileSync(path.join(__dirname, "qml/PdfView.qml"), "utf8");
+  const staticNodeQml = fs.readFileSync(path.join(__dirname, "qml/StaticNode.qml"), "utf8");
+  const staticPageQml = fs.readFileSync(path.join(__dirname, "qml/StaticPage.qml"), "utf8");
+
+  assert.ok(mainQml.includes("128 * 1024 * 1024"), "Main.qml must use 128 MiB cap for LEZ CIDs");
+  assert.ok(!mainQml.includes("(8 * 1024 * 1024)"), "Old 8 MiB LEZ CID cap must be replaced");
+  assert.ok(mainQml.includes('"render_pdf_page"'), "Main.qml must invoke core render_pdf_page");
+  assert.ok(mainQml.includes("id: standalonePdfView"), "Main.qml must mount standalone PdfView");
+  assert.ok(mainQml.includes("fallbackPdfToBinaryCard("), "Main.qml must fall back to not-rendered-inline card on PDF render failure");
+  assert.ok(mainQml.includes("Logic.filterStaticDocPdfIframes("), "Main.qml must filter host-page PDF iframes against site links list");
+
+  // PdfView.qml: every Text sets Text.PlainText, raster images route through SandboxImages + release
+  const pdfTexts = extractQmlTextBlocks(pdfViewQml);
+  assert.ok(pdfTexts.length >= 6, "PdfView.qml must contain toolbar and fallback Text items");
+  for (const blk of pdfTexts) {
+    assert.ok(blk.includes("textFormat: Text.PlainText"), "Every Text in PdfView.qml must set Text.PlainText");
+  }
+  assert.ok(pdfViewQml.includes("resolveRasterImage("));
+  assert.ok(pdfViewQml.includes("releaseRasterImage("));
+  assert.ok(pdfViewQml.includes("Component.onDestruction:"));
+  assert.ok(pdfViewQml.includes("Keys.onLeftPressed:"));
+  assert.ok(pdfViewQml.includes("Keys.onRightPressed:"));
+  assert.ok(pdfViewQml.includes("Fit width") && pdfViewQml.includes("100%"));
+  assert.ok(pdfViewQml.includes("Save to Downloads"));
+  assert.doesNotMatch(pdfViewQml, /\bBigInt\b/);
+
+  // StaticNode.qml & StaticPage.qml wire embedded PDF block
+  assert.ok(staticNodeQml.includes('nodeItem.kind === "pdf" ? "PdfView.qml" : ""'));
+  assert.ok(staticPageQml.includes("function requestPdfPageRender("));
+  assert.ok(staticPageQml.includes("function requestPdfSave("));
+
+  // Core module packaging stages poppler_utils into lib/bin (never beside plugin)
+  const coreMeta = JSON.parse(fs.readFileSync(path.join(__dirname, "../basecamp-module/metadata.json"), "utf8"));
+  assert.ok(coreMeta.nix.packages.runtime.includes("poppler_utils"));
+  const coreFlake = fs.readFileSync(path.join(__dirname, "../basecamp-module/flake.nix"), "utf8");
+  assert.ok(coreFlake.includes("stage-pdftoppm.sh"));
+  const stageScript = fs.readFileSync(path.join(__dirname, "../basecamp-module/nix/stage-pdftoppm.sh"), "utf8");
+  assert.ok(stageScript.includes("stage_poppler_bin pdftoppm") && stageScript.includes("stage_poppler_bin pdfinfo"));
+});

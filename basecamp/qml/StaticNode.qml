@@ -250,6 +250,10 @@ Item {
             w = (node && node.natural_width > 0)
                 ? Number(node.natural_width) * zoom
                 : Math.round(560 * zoom)
+        } else if (kind === "pdf") {
+            w = (node && node.natural_width > 0)
+                ? Number(node.natural_width) * zoom
+                : Math.max(240, availableWidth - mLeft - mRight)
         }
         if (st.max_width !== null && st.max_width !== undefined && Number(st.max_width) > 0) {
             w = Math.min(w, Number(st.max_width) * zoom)
@@ -311,6 +315,7 @@ Item {
         if (kind === "details") return detailsCol.implicitHeight
         if (kind === "table") return tableCol.implicitHeight
         if (kind === "media") return mediaLoader.height
+        if (kind === "pdf") return pdfLoader.height
         return 0
     }
     readonly property real naturalOuterH: mTop + mBottom + naturalVisualHeight
@@ -1922,6 +1927,40 @@ Item {
             item.zoom = Qt.binding(function() { return nodeItem.zoom })
             item.textZoom = Qt.binding(function() { return nodeItem.textZoom })
             item.isDark = Qt.binding(function() { return nodeItem.isDarkPageTheme })
+            item.focusRingColor = Qt.binding(function() { return nodeItem.focusRingColor })
+            item.focusRingHaloColor = Qt.binding(function() { return nodeItem.focusRingHaloColor })
+            item.sansFont = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next" })
+            item.monoFont = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.defaultMono : "Menlo" })
+        }
+    }
+
+    // ── 9. EMBEDDED PDF NODE (<iframe src="...pdf">) ──────────────────────
+    // Renders allowed same-site `.pdf` iframes natively via PdfView.qml (sized by width/height or width * 1.3).
+    Loader {
+        id: pdfLoader
+        visible: nodeItem.kind === "pdf"
+        active: nodeItem.kind === "pdf"
+        x: nodeItem.boxXOffset
+        y: nodeItem.mTop
+        width: nodeItem.resolvedBoxW
+        height: (visible && item) ? item.implicitHeight : 0
+        source: nodeItem.kind === "pdf" ? "PdfView.qml" : ""
+        onLoaded: {
+            if (!item) return
+            item.embedded = true
+            item.node = Qt.binding(function() { return nodeItem.node })
+            item.pageController = nodeItem.pageController
+            item.imageHost = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.imageHost : null })
+            item.resolvedBoxW = Qt.binding(function() { return nodeItem.resolvedBoxW })
+            item.zoom = Qt.binding(function() { return nodeItem.zoom })
+            item.textZoom = Qt.binding(function() { return nodeItem.textZoom })
+            item.isDark = Qt.binding(function() { return nodeItem.isDarkPageTheme })
+            item.surfaceBg = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.fallbackBg : (nodeItem.isDarkPageTheme ? "#0f172a" : "#ffffff") })
+            item.cardSurface = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.chromeCard : (nodeItem.isDarkPageTheme ? "#171f2d" : "#f8fafc") })
+            item.cardLine = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.chromeLine : (nodeItem.isDarkPageTheme ? "#2b364a" : "#cbd5e1") })
+            item.cardInk = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.fallbackFg : (nodeItem.isDarkPageTheme ? "#f1f5f9" : "#0f172a") })
+            item.cardDim = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.chromeDim : (nodeItem.isDarkPageTheme ? "#94a3b8" : "#475569") })
+            item.cardAccent = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.chromeBrass : "#e5a93b" })
             item.focusRingColor = Qt.binding(function() { return nodeItem.focusRingColor })
             item.focusRingHaloColor = Qt.binding(function() { return nodeItem.focusRingHaloColor })
             item.sansFont = Qt.binding(function() { return nodeItem.pageController ? nodeItem.pageController.defaultSans : "Avenir Next" })

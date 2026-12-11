@@ -693,7 +693,7 @@ export function isTransientBusyNotice(rawNotice) {
 export function shouldShowNoticeBanner(rawNotice, activeTab) {
   const s = String(rawNotice || "").trim();
   if (!s) return false;
-  if (isTransientBusyNotice(s) && activeTab && activeTab.staticDoc && !activeTab.loading) {
+  if (isTransientBusyNotice(s) && activeTab && (activeTab.staticDoc || activeTab.pdfState) && !activeTab.loading) {
     return false;
   }
   return true;
@@ -3539,6 +3539,7 @@ export function createTab(id, opts) {
     rawHtml: String(o.rawHtml || ""),
     stylesheetsMap: o.stylesheetsMap || null,
     staticDoc: o.staticDoc || null,
+    pdfState: o.pdfState || null,
     imageDataMap: o.imageDataMap || null,
     fontUrlMap: o.fontUrlMap || null,
     assetBudget: o.assetBudget || createPageAssetBudget(0, 0),
@@ -3571,6 +3572,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
     rootCid: "",
     rootSha256: "",
     staticDoc: null,
+    pdfState: null,
     pageData: null,
     siteInfo: null,
     lezChunkInfo: null,
@@ -3586,7 +3588,7 @@ export function beginTabNavigationState(tab, parsed, nextSeq, histState) {
 }
 
 export function stopTabLoadingState(tab) {
-  const hasDoc = Boolean(tab && tab.staticDoc);
+  const hasDoc = Boolean(tab && (tab.staticDoc || tab.pdfState));
   const isStale = Boolean(hasDoc && tab && tab.staleVersion);
   return Object.assign({}, tab, {
     loading: false,
@@ -3615,6 +3617,7 @@ export function errorTabState(tab, cid, path, message, extra) {
     staleVersion: null,
     skippedUnverifiedCount: 0,
     staticDoc: null,
+    pdfState: null,
     pageData: null,
     source: "",
     lezChunkInfo: null,
@@ -3633,6 +3636,7 @@ export function notFoundTabState(tab, requestedPath, siteBase, singlePage) {
     staleVersion: null,
     skippedUnverifiedCount: 0,
     staticDoc: null,
+    pdfState: null,
     lezChunkInfo: null,
     storageError: null,
     noSiteState: null,
@@ -3689,6 +3693,7 @@ export function noSiteTabState(tab, nameOrInfo) {
     staleVersion: null,
     skippedUnverifiedCount: 0,
     staticDoc: null,
+    pdfState: null,
     pageData: null,
     siteInfo: null,
     lezChunkInfo: null,
@@ -3857,7 +3862,7 @@ export function formatBadgeState(tab, badgeExpanded) {
   if (tab.loading) {
     return { visible: true, verified: false, label: "..." };
   }
-  const canVerify = Boolean(tab.verified && tab.staticDoc && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
+  const canVerify = Boolean(tab.verified && (tab.staticDoc || tab.pdfState) && !tab.storageError && !tab.notFoundState && !tab.noSiteState);
   if (!canVerify) {
     return { visible: true, verified: false, label: "UNVERIFIED" };
   }
@@ -9253,4 +9258,446 @@ export function releaseAllSandboxImages(registry, releaseFn) {
     }
   }
   return freed;
+}
+
+// ── PDF Viewer, Size Limit & Host-Page Iframe Rules ────────────────────────
+
+/** Browser file size limit for LEZ (`lez-chunk`) CIDs: 128 MiB (matches Rust & LNS gateway). */
+export const MAX_LEZ_CHUNK_FILE_BYTES = 128 * 1024 * 1024;
+
+/** Maximum allowed same-site `.pdf` `<iframe>` elements per host page. */
+export const MAX_PDF_IFRAMES = 4;
+
+/** Maximum 1-based page number supported by the PDF viewer. */
+export const MAX_PDF_PAGES = 10000;
+
+/** Strictly allowlisted HTML attributes on a same-site `.pdf` `<iframe>`. */
+export const ALLOWED_PDF_IFRAME_ATTRS = Object.freeze(["src", "title", "class", "width", "height", "loading"]);
+
+/**
+ * Computes the per-asset byte limit for `startBasecampDownload`.
+ * LEZ (`lez-chunk`) page blobs use the 128 MiB limit; Storage HTML pages keep 512 KiB.
+ */
+export function getDownloadMaxBytes(purpose, isLezCid, assetKind, path) {
+  if (purpose === "links_dir" || purpose === "asset_dir") {
+    return MAX_LINKS_LIST_BYTES;
+  }
+  if (purpose === "page") {
+    return isLezCid ? MAX_LEZ_CHUNK_FILE_BYTES : (512 * 1024);
+  }
+  if (assetKind === "css") {
+    return 256 * 1024;
+  }
+  if (assetKind === "image" && isSvgPath(path)) {
+    return 64 * 1024;
+  }
+  return 4 * 1024 * 1024;
+}
+
+/** Returns true when `path` ends with `.pdf` (case-insensitive) and has a non-empty stem. */
+export function isPdfPath(path) {
+  const clean = String(path || "").split("?")[0].split("#")[0].trim();
+  if (!clean || clean.endsWith("/")) return false;
+  const slash = clean.lastIndexOf("/");
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  return base.length > 4 && base.toLowerCase().endsWith(".pdf");
+}
+
+/** Returns true when `bytes` begins with the `%PDF-` header. */
+export function isPdfBytes(bytes) {
+  if (!bytes || bytes.length < 5) return false;
+  return bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
+}
+
+/** Returns true when a response or file represents a PDF document. */
+export function isPdfContent(mime, path, bytes) {
+  const bare = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (bare === "application/pdf") return true;
+  if (bytes && bytes.length >= 5) {
+    if ((!bare || bare === "application/octet-stream") && isPdfBytes(bytes)) return true;
+    return false;
+  }
+  return isPdfPath(path);
+}
+
+/**
+ * Validates `<iframe src="...">` against the exact LNS gateway & Static Profile rules:
+ * - Same-site relative path ending in `.pdf` (case-insensitive)
+ * - No scheme (`:`), no `//`, no `..`, no backslash `\`, no query (`?`), no fragment (`#`),
+ *   no control or BiDi characters
+ * - Resolves cleanly against `currentPath`
+ */
+export function validatePdfIframeSrc(rawSrc, currentPath) {
+  const s = decodeHtmlEntities(String(rawSrc || "").trim());
+  if (!s || s.length > 1024) {
+    return { ok: false, path: "", reason: "empty or overlong src" };
+  }
+  if (hasBidiOrControlChars(s)) {
+    return { ok: false, path: "", reason: "control or bidi character" };
+  }
+  if (s.indexOf(":") !== -1) {
+    return { ok: false, path: "", reason: "scheme not allowed" };
+  }
+  if (s.indexOf("//") !== -1) {
+    return { ok: false, path: "", reason: "double slash not allowed" };
+  }
+  if (s.indexOf("..") !== -1) {
+    return { ok: false, path: "", reason: "parent traversal not allowed" };
+  }
+  if (s.indexOf("\\") !== -1) {
+    return { ok: false, path: "", reason: "backslash not allowed" };
+  }
+  if (s.indexOf("?") !== -1 || s.indexOf("#") !== -1) {
+    return { ok: false, path: "", reason: "query or fragment not allowed" };
+  }
+  const curClean = String(currentPath || "/").split("?")[0].split("#")[0] || "/";
+  let normRes;
+  if (s.charAt(0) === "/") {
+    normRes = normalizePath(s);
+  } else {
+    const lastSlash = curClean.lastIndexOf("/");
+    const dir = lastSlash >= 0 ? curClean.slice(0, lastSlash) : "";
+    normRes = normalizePath((dir ? dir : "") + "/" + s);
+  }
+  const joined = normRes && normRes.ok ? String(normRes.path || "") : "";
+  if (!joined || joined === "/" || joined.endsWith("/")) {
+    return { ok: false, path: "", reason: "invalid resolved path" };
+  }
+  if (!isPdfPath(joined)) {
+    return { ok: false, path: "", reason: "not a .pdf path" };
+  }
+  return { ok: true, path: joined, reason: "" };
+}
+
+/**
+ * Keeps strictly the allowlisted attributes for a same-site PDF `<iframe>`:
+ * `src`, `title`, `class`, `width`, `height`, `loading`.
+ * Drops `srcdoc`, `sandbox`, `allow`, `style`, `id`, event handlers, and all other attributes.
+ */
+export function sanitizePdfIframeAttrs(rawAttrs) {
+  const kept = {};
+  const dropped = [];
+  if (!rawAttrs || typeof rawAttrs !== "object") {
+    return { kept: kept, dropped: dropped };
+  }
+  const keys = Object.keys(rawAttrs);
+  for (let i = 0; i < keys.length; i++) {
+    const k = String(keys[i] || "").trim().toLowerCase();
+    if (!k) continue;
+    const rawVal = rawAttrs[keys[i]];
+    if (ALLOWED_PDF_IFRAME_ATTRS.indexOf(k) === -1) {
+      dropped.push(k);
+      continue;
+    }
+    const val = decodeHtmlEntities(String(rawVal === undefined || rawVal === null ? "" : rawVal).trim());
+    if (k === "loading") {
+      const low = val.toLowerCase();
+      if (low === "lazy" || low === "eager") kept.loading = low;
+    } else if (k === "width" || k === "height") {
+      const m = /^(\d{1,5})(?:px)?$/i.exec(val);
+      if (m && Number(m[1]) > 0) kept[k] = Number(m[1]);
+    } else if (k === "title") {
+      const clean = sanitizeDisplayText(val, 200);
+      if (clean) kept.title = clean;
+    } else if (k === "class") {
+      const parts = val.split(/\s+/).filter(Boolean).slice(0, 32);
+      if (parts.length > 0) kept["class"] = parts.join(" ");
+    } else if (k === "src") {
+      kept.src = val;
+    }
+  }
+  return { kept: kept, dropped: dropped };
+}
+
+/**
+ * Parses HTML attribute pairs from a tag's attribute string (supporting double quotes,
+ * single quotes, unquoted values, and boolean attributes).
+ */
+function parseTagAttrsToMap(attrStr) {
+  const map = createSafeMap();
+  const s = String(attrStr || "");
+  const re = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const name = String(m[1] || "").toLowerCase();
+    if (!name) continue;
+    const val = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ""));
+    safeMapSet(map, name, val);
+  }
+  return map;
+}
+
+/**
+ * Evaluates all `<iframe>`, `<embed>`, and `<object>` elements in an HTML host page against
+ * the gateway / Static Profile PDF iframe rules and the site's links tree (`resolveEntryFn`).
+ *
+ * Returns `{ kept, dropped, isPdfHost }`, where:
+ * - `kept` holds up to `MAX_PDF_IFRAMES` (4) verified same-site `.pdf` iframes with only
+ *   allowlisted attributes (`src`, `title`, `class`, `width`, `height`, `loading`) and their
+ *   resolved site entry (`cid`, `sha256`, `filename`, `size`, `source`).
+ * - `dropped` records every dropped `iframe`, `embed`, and `object` with its reason.
+ */
+export function evaluateHostPagePdfIframes(html, resolveEntryFn, currentPath) {
+  const srcHtml = String(html || "");
+  const kept = [];
+  const dropped = [];
+  const len = srcHtml.length;
+  let i = 0;
+  while (i < len) {
+    const lt = srcHtml.indexOf("<", i);
+    if (lt === -1) break;
+    // Skip comments
+    if (srcHtml.slice(lt, lt + 4) === "<!--") {
+      const endC = srcHtml.indexOf("-->", lt + 4);
+      i = endC === -1 ? len : endC + 3;
+      continue;
+    }
+    // Find tag end respecting quoted attribute values (e.g. srcdoc="<script>...")
+    let j = lt + 1;
+    let quote = "";
+    while (j < len) {
+      const ch = srcHtml.charAt(j);
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === "\"" || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        break;
+      }
+      j += 1;
+    }
+    if (j >= len) break;
+    const inside = srcHtml.slice(lt + 1, j).trim();
+    i = j + 1;
+    if (!inside || inside.charAt(0) === "/" || inside.charAt(0) === "!") continue;
+    const tagMatch = /^(iframe|embed|object)(?=[\s/]|$)/i.exec(inside);
+    if (!tagMatch) continue;
+    const tag = String(tagMatch[1] || "").toLowerCase();
+    const attrStr = inside.slice(tag.length);
+    if (tag !== "iframe") {
+      dropped.push({ tag: tag, reason: tag + " is always dropped" });
+      continue;
+    }
+    const rawMap = parseTagAttrsToMap(attrStr);
+    const rawSrc = safeMapGet(rawMap, "src") || "";
+    const check = validatePdfIframeSrc(rawSrc, currentPath || "/");
+    if (!check.ok) {
+      dropped.push({ tag: "iframe", src: rawSrc, reason: check.reason });
+      continue;
+    }
+    if (kept.length >= MAX_PDF_IFRAMES) {
+      dropped.push({ tag: "iframe", src: rawSrc, path: check.path, reason: "exceeds max 4 pdf iframes" });
+      continue;
+    }
+    const entry = typeof resolveEntryFn === "function" ? resolveEntryFn(check.path) : null;
+    if (!entry || !entry.cid || !isEntryPinOk(entry.cid, entry.sha256)) {
+      dropped.push({ tag: "iframe", src: rawSrc, path: check.path, reason: "not in site tree" });
+      continue;
+    }
+    const sanitized = sanitizePdfIframeAttrs(rawMap);
+    sanitized.kept.src = check.path;
+    const isLez = Boolean(lezChunkHashFromCid(entry.cid));
+    kept.push({
+      tag: "iframe",
+      path: check.path,
+      attrs: sanitized.kept,
+      droppedAttrs: sanitized.dropped,
+      cid: String(entry.cid),
+      sha256: String(entry.sha256 || "").toLowerCase(),
+      filename: sanitizeFilenameDisplay(entry.filename || check.path.slice(check.path.lastIndexOf("/") + 1)),
+      size: Number(entry.size || 0),
+      source: entry.source || (isLez ? "LEZ" : "Logos Storage"),
+    });
+  }
+  return { kept: kept, dropped: dropped, isPdfHost: kept.length > 0 };
+}
+
+/**
+ * Iteratively filters and enriches `kind === "pdf"` nodes in a `StaticDocument` render tree
+ * against the site's verified links list / manifest (`resolveEntryFn`).
+ * Any PDF iframe that fails allow-rules, exceeds the 4-iframe cap, or does not resolve to a
+ * verified entry in the site's tree is dropped.
+ */
+export function filterStaticDocPdfIframes(doc, resolveEntryFn, currentPath) {
+  if (!doc || !doc.root) return doc;
+  const keptPdfs = [];
+  const seen = createSafeMap();
+  let keptCount = 0;
+
+  function cloneTree(rootNode) {
+    const outRoot = Object.assign({}, rootNode);
+    const stack = [{ src: rootNode, dst: outRoot }];
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      const srcKids = toArray(frame.src.children);
+      const dstKids = [];
+      for (let i = 0; i < srcKids.length; i++) {
+        const ch = srcKids[i];
+        if (!ch) continue;
+        if (ch.kind === "pdf") {
+          if (keptCount >= MAX_PDF_IFRAMES) continue;
+          const check = validatePdfIframeSrc(ch.src_path || "", currentPath || "/");
+          if (!check.ok) continue;
+          const entry = typeof resolveEntryFn === "function" ? resolveEntryFn(check.path) : null;
+          if (!entry || !entry.cid || !isEntryPinOk(entry.cid, entry.sha256)) continue;
+          keptCount += 1;
+          if (!safeMapGet(seen, check.path)) {
+            safeMapSet(seen, check.path, true);
+            keptPdfs.push(check.path);
+          }
+          const isLez = Boolean(lezChunkHashFromCid(entry.cid));
+          const enriched = Object.assign({}, ch, {
+            src_path: check.path,
+            src_cid: String(entry.cid),
+            pdf_sha256: String(entry.sha256 || "").toLowerCase(),
+            pdf_filename: sanitizeFilenameDisplay(entry.filename || check.path.slice(check.path.lastIndexOf("/") + 1)),
+            file_size: Number(entry.size || ch.file_size || 0) || null,
+            pdf_source: String(entry.source || (isLez ? "LEZ" : "Logos Storage")),
+          });
+          dstKids.push(enriched);
+        } else {
+          const copy = Object.assign({}, ch);
+          dstKids.push(copy);
+          stack.push({ src: ch, dst: copy });
+        }
+      }
+      frame.dst.children = dstKids;
+      if (frame.src.summary && typeof frame.src.summary === "object") {
+        const sumCopy = Object.assign({}, frame.src.summary);
+        frame.dst.summary = sumCopy;
+        stack.push({ src: frame.src.summary, dst: sumCopy });
+      }
+    }
+    return outRoot;
+  }
+
+  return Object.assign({}, doc, {
+    root: cloneTree(doc.root),
+    pdfs: keptPdfs,
+    is_pdf_host: keptCount > 0,
+  });
+}
+
+/** Clamps a 1-based page number to `1..=maxPages`. */
+export function clampPdfPage(page, totalPages) {
+  const maxP = Math.max(1, Math.min(MAX_PDF_PAGES, Math.floor(Number(totalPages) || 1)));
+  const p = Math.floor(Number(page) || 1);
+  if (p < 1) return 1;
+  if (p > maxP) return maxP;
+  return p;
+}
+
+/**
+ * Steps the PDF viewer page by `delta` (`-1` for Previous, `+1` for Next) and always returns
+ * immediate user feedback so no button or key press is ever silent.
+ */
+export function stepPdfPage(currentPage, delta, totalPages) {
+  const total = Math.max(1, Math.floor(Number(totalPages) || 1));
+  const cur = clampPdfPage(currentPage, total);
+  const d = Math.floor(Number(delta) || 0);
+  if (d === 0) {
+    return { page: cur, changed: false, feedback: "Page " + cur + " of " + total };
+  }
+  const next = clampPdfPage(cur + d, total);
+  if (next === cur) {
+    return {
+      page: cur,
+      changed: false,
+      feedback: d < 0 ? "Already on first page (1 of " + total + ")." : "Already on last page (" + total + " of " + total + ").",
+    };
+  }
+  return {
+    page: next,
+    changed: true,
+    feedback: "Rendering page " + next + "…",
+  };
+}
+
+/**
+ * Computes the lazy render plan for `currentPage` (current page ± 1 only, never eager all-pages):
+ * current page first, then next page (`current + 1`), then previous page (`current - 1`).
+ */
+export function computePdfLazyRenderPlan(currentPage, totalPages) {
+  const total = Math.floor(Number(totalPages) || 0);
+  if (total <= 0) {
+    return [Math.max(1, Math.floor(Number(currentPage) || 1))];
+  }
+  const cur = clampPdfPage(currentPage, total);
+  const plan = [cur];
+  if (cur + 1 <= total) plan.push(cur + 1);
+  if (cur - 1 >= 1) plan.push(cur - 1);
+  return plan;
+}
+
+/**
+ * Computes the target PNG pixel width for `render_pdf_page` given viewport width and zoom mode
+ * (`"fit"` or `"100%"`). Quantizes `"fit"` to 100 px buckets to avoid cache churn on resize.
+ */
+export function computePdfZoomWidthPx(viewportWidthPx, zoomMode) {
+  const mode = String(zoomMode || "fit").trim().toLowerCase();
+  if (mode === "100%" || mode === "actual") {
+    return 1000;
+  }
+  const raw = Math.max(240, Math.floor(Number(viewportWidthPx) || 900) - 32);
+  const bucketed = Math.round(raw / 100) * 100;
+  return Math.max(200, Math.min(2400, bucketed));
+}
+
+/**
+ * Computes the rendered box size `{ width, height }` for an embedded `<iframe src="...pdf">`
+ * block: uses explicit `width`/`height` attributes (or CSS px height) when present, otherwise
+ * falls back to `pageWidth × 1.3`.
+ */
+export function computeEmbeddedPdfSize(node, resolvedBoxW, zoom) {
+  const z = Math.max(0.5, Number(zoom) || 1.0);
+  const availW = Math.max(240, Math.round(Number(resolvedBoxW) || 640));
+  const natW = node && Number(node.natural_width) > 0 ? Math.round(Number(node.natural_width) * z) : 0;
+  const width = natW > 0 ? Math.max(240, Math.min(availW, natW)) : availW;
+  const natH = node && Number(node.natural_height) > 0 ? Math.round(Number(node.natural_height) * z) : 0;
+  const cssH = (node && node.style && Number(node.style.height_px) > 0)
+    ? Math.round(Number(node.style.height_px) * z)
+    : 0;
+  const rawH = natH > 0 ? natH : (cssH > 0 ? cssH : Math.round(width * 1.3));
+  const height = Math.max(260, Math.min(2000, rawH));
+  return { width: width, height: height };
+}
+
+/** Formats `"Page N of M"` for the PDF toolbar. */
+export function formatPdfPageLabel(currentPage, totalPages) {
+  const total = Math.floor(Number(totalPages) || 0);
+  if (total <= 0) return "Loading PDF…";
+  const cur = clampPdfPage(currentPage, total);
+  return "Page " + cur + " of " + total;
+}
+
+/**
+ * Builds the fallback "not rendered inline" card HTML (matching the existing binary card
+ * with Save to Downloads) used when PDF tools are missing or rendering fails.
+ */
+export function formatPdfFallbackCardHtml(opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const rawName = sanitizeFilenameDisplay(o.filename || "");
+  const nameCheck = rawName ? validateSaveFilename(rawName) : { ok: false };
+  const cid = String(o.cid || "");
+  const safeName = nameCheck.ok ? nameCheck.filename : ("document-" + cid.slice(0, 12) + ".pdf");
+  const escName = escapeHtml(safeName);
+  const source = escapeHtml(String(o.source || "LEZ"));
+  const sizeNum = Number(o.size || 0);
+  const sha = escapeHtml(String(o.sha256 || ""));
+  const reason = sanitizeDisplayText(String(o.reason || ""), 200);
+  const dlHref = "cid://" + cid;
+  return "<!doctype html><html><head><title>" + escName + "</title><style>"
+    + "body{margin:0;padding:32px 24px;}"
+    + ".card{max-width:640px;margin:0 auto;padding:24px;border:1px solid #8884;border-radius:10px;}"
+    + ".meta{font-family:monospace;font-size:13px;word-break:break-all;}"
+    + ".dlbtn{display:inline-block;margin-top:12px;padding:10px 16px;border-radius:6px;background:#1e66f5;color:#ffffff;text-decoration:none;font-weight:600;}"
+    + "</style></head><body><div class=\"card\">"
+    + "<h1>" + escName + "</h1>"
+    + "<p>Verified file from " + source + ". This MIME type (<code>application/pdf</code>) is not rendered inline; you can save the verified file to your Downloads folder.</p>"
+    + (reason ? ("<p class=\"meta\">" + escapeHtml(reason) + "</p>") : "")
+    + (sizeNum > 0 ? ("<p class=\"meta\">Size: " + sizeNum + " bytes</p>") : "")
+    + (cid ? ("<p class=\"meta\">CID: " + escapeHtml(cid) + "</p>") : "")
+    + (sha ? ("<p class=\"meta\">SHA-256: " + sha + "</p>") : "")
+    + "<p><a class=\"dlbtn\" href=\"" + dlHref + "\" download=\"" + escName + "\">Save to Downloads</a></p>"
+    + "</div></body></html>";
 }

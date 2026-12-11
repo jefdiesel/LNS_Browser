@@ -12,7 +12,7 @@
 //! - Version 2 manifests add `encoding` (0 = none, 1 = zstd of the whole file) and
 //!   `original_size`; pieces, leaves and the root are over the STORED bytes, `file_sha256` over
 //!   the original file. Pieces may be up to 448 KiB in version 2 (64 KiB in version 1).
-//! - Browser limits: stored and original size `<= 8 MiB`, `<= 128` pieces per page view, at
+//! - Browser limits: stored and original size `<= 128 MiB`, `<= 128` pieces per page view, at
 //!   most `4` concurrent JSON-RPC `getTransaction` calls in flight.
 //! - Verified stored bytes are cached on disk by their 64-hex Merkle `root` and re-verified
 //!   (root, then decode, length and SHA-256) on read.
@@ -66,8 +66,8 @@ pub const LEAF_DOMAIN: &[u8] = b"lez-chunk/leaf/v1";
 /// Domain separation prefix for internal Merkle node hashes (17 bytes, no NUL terminator).
 pub const NODE_DOMAIN: &[u8] = b"lez-chunk/node/v1";
 
-/// Browser file size limit (8 MiB).
-pub const MAX_BROWSER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Browser file size limit (128 MiB).
+pub const MAX_BROWSER_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum pieces fetched/verified across a single page view (root file + `lezchunk:` images).
 pub const MAX_BROWSER_PIECES_PER_VIEW: usize = 128;
@@ -1241,7 +1241,7 @@ pub fn probe_manifest_size_with_fetcher<F: LezTxFetcher, S: AsRef<str>>(
 
 /// Fetches and verifies a `lez-chunk` file (manifest version 1 or 2) through any
 /// `LezTxFetcher` (`LezChunkClient` or in-memory test fake), enforcing browser limits (stored and
-/// original size `<= min(max_bytes, 8 MiB)`, `<= piece_budget_remaining` pieces, `<= 4`
+/// original size `<= min(max_bytes, 128 MiB)`, `<= piece_budget_remaining` pieces, `<= 4`
 /// concurrent fetches) and Merkle-root disk caching.
 ///
 /// The manifest may be sent to any program in `program_ids`; every piece must be sent to the
@@ -1270,7 +1270,7 @@ pub fn fetch_and_verify_with_fetcher<F: LezTxFetcher, S: AsRef<str>>(
     let largest = manifest.total_size.max(manifest.original_size);
     if largest > MAX_BROWSER_FILE_BYTES {
         return Err(lez_check_err(format!(
-            "file size ({largest} bytes) exceeds the 8 MiB browser limit"
+            "file size ({largest} bytes) exceeds the 128 MiB browser limit"
         )));
     }
     if largest > effective_max {
@@ -1450,7 +1450,7 @@ impl LezChunkClient {
 
     /// Fetches a `lez-chunk` file by its 64-hex manifest handle, verifies every manifest and piece
     /// invariant (public tx, `to.program_account_id`, Merkle leaves & root, `total_size`, whole-file
-    /// SHA-256), enforces browser limits (`<= 8 MiB`, `<= piece_budget_remaining` pieces, `<= 4`
+    /// SHA-256), enforces browser limits (`<= 128 MiB`, `<= piece_budget_remaining` pieces, `<= 4`
     /// concurrent RPC calls), and caches verified bytes by `root`.
     pub fn fetch_and_verify<S: AsRef<str>>(
         &self,
@@ -1795,14 +1795,15 @@ mod tests {
             txs.insert(hex_encode(&manifest.piece_txs[i]), json!([base64_encode(&p_tx), 90 + i]));
         }
 
-        // Oversize (> 8 MiB) manifest
+        // Oversize (> 128 MiB) manifest
         let big_handle = hex_encode(&sha256(b"manifest-big"));
         let mut big_manifest = manifest.clone();
         big_manifest.piece_size = 65_536;
-        big_manifest.total = 129;
         big_manifest.total_size = MAX_BROWSER_FILE_BYTES + 1;
         big_manifest.original_size = MAX_BROWSER_FILE_BYTES + 1;
-        big_manifest.piece_txs = vec![[1u8; 32]; 129];
+        let big_total = big_manifest.total_size.div_ceil(u64::from(big_manifest.piece_size)) as u32;
+        big_manifest.total = big_total;
+        big_manifest.piece_txs = vec![[1u8; 32]; big_total as usize];
         let big_tx = encode_public_tx_borsh(sender, prog_bytes, 50, &Instruction::Manifest(big_manifest));
         txs.insert(big_handle.clone(), json!([base64_encode(&big_tx), 101]));
 
@@ -1864,13 +1865,13 @@ mod tests {
         assert_eq!(v3.bytes, payload);
         assert!(!v3.from_cache);
 
-        // 4. Oversize (> 8 MiB) rejected before fetching pieces
+        // 4. Oversize (> 128 MiB) rejected before fetching pieces
         let calls_before_big = calls.load(Ordering::SeqCst);
         let big_err = client
             .fetch_and_verify(&big_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap_err();
         assert!(big_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{big_err}");
-        assert!(big_err.contains("8 MiB"), "{big_err}");
+        assert!(big_err.contains("128 MiB"), "{big_err}");
         assert_eq!(calls.load(Ordering::SeqCst), calls_before_big + 1);
 
         // 5. Piece budget exhausted rejected before fetching pieces
@@ -2351,7 +2352,7 @@ mod tests {
         let c_handle = hex_encode(&sha256(b"v2-corrupt-manifest"));
         file_txs(&mut txs, &c_handle, &cm, &cp, prog, prog);
 
-        // 5. Over the 8 MiB browser limit once decoded (stored size is small).
+        // 5. Over the 128 MiB browser limit once decoded (stored size is small).
         let (mut huge_m, huge_p) = make_v2(&html, ENCODING_ZSTD, 512, "huge.html", "text/html");
         huge_m.original_size = MAX_BROWSER_FILE_BYTES + 1;
         huge_m.piece_txs = huge_m.piece_txs.iter().map(|t| sha256(&[t.as_slice(), &b"-huge"[..]].concat())).collect();
@@ -2396,7 +2397,7 @@ mod tests {
         let huge_err = client
             .fetch_and_verify(&huge_handle, &[TESTNET_LEZ_CHUNK_PROGRAM], MAX_BROWSER_PIECES_PER_VIEW, &mut cache)
             .unwrap_err();
-        assert!(huge_err.contains("8 MiB"), "{huge_err}");
+        assert!(huge_err.contains("128 MiB"), "{huge_err}");
         assert_eq!(calls.load(Ordering::SeqCst), before + 1, "refused before fetching pieces");
 
         stop.store(true, Ordering::SeqCst);
@@ -2557,6 +2558,57 @@ mod tests {
             let result = self.0.get(tx_hash_hex).cloned().unwrap_or(Value::Null);
             extract_instruction_from_rpc_result(&result, accepted)
         }
+    }
+
+    /// Verifies the raised 128 MiB browser file limit: a 26.6 MB magazine manifest passes the
+    /// size gate while 128 MiB + 1 is refused before fetching any piece transactions.
+    #[test]
+    fn browser_file_limit_is_128_mib() {
+        assert_eq!(MAX_BROWSER_FILE_BYTES, 128 * 1024 * 1024);
+        let prog = base58_decode_32(TESTNET_LEZ_CHUNK_PROGRAM).unwrap();
+        let sample = b"%PDF-1.7\nhello magazine\n".to_vec();
+        let (mut over_m, over_p) = make_v2(&sample, ENCODING_ZSTD, 4096, "oversize.pdf", "application/pdf");
+        over_m.original_size = MAX_BROWSER_FILE_BYTES + 1;
+        let over_handle = hex_encode(&sha256(b"manifest-over-128-mib"));
+
+        let (mut under_m, _under_p) = make_v2(&sample, ENCODING_ZSTD, 4096, "lan-03.pdf", "application/pdf");
+        under_m.original_size = 26_600_000;
+        let under_handle = hex_encode(&sha256(b"manifest-26mb-magazine"));
+
+        let mut txs: HashMap<String, Value> = HashMap::new();
+        file_txs(&mut txs, &over_handle, &over_m, &over_p, prog, prog);
+        // Only publish the manifest for under_m (missing piece tx proves it passed the 128 MiB gate).
+        let under_tx = encode_public_tx_borsh([0x22u8; 32], prog, 1, &Instruction::Manifest(under_m));
+        txs.insert(under_handle.clone(), json!([base64_encode(&under_tx), 10]));
+
+        let fake = VecFetcher(txs);
+        let (dir, mut cache) = fresh_cache("limit-128-mib");
+        let over_err = fetch_and_verify_with_fetcher(
+            &fake,
+            &over_handle,
+            &[TESTNET_LEZ_CHUNK_PROGRAM],
+            MAX_BROWSER_PIECES_PER_VIEW,
+            MAX_BROWSER_FILE_BYTES,
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(over_err.starts_with(LEZ_CHECK_FAIL_PREFIX), "{over_err}");
+        assert!(over_err.contains("128 MiB"), "{over_err}");
+
+        let under_err = fetch_and_verify_with_fetcher(
+            &fake,
+            &under_handle,
+            &[TESTNET_LEZ_CHUNK_PROGRAM],
+            MAX_BROWSER_PIECES_PER_VIEW,
+            MAX_BROWSER_FILE_BYTES,
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(
+            !under_err.contains("128 MiB") && !under_err.contains("8 MiB"),
+            "26.6 MB manifest must pass the 128 MiB size gate, got: {under_err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reads the same file from the real LEZ testnet RPC (network; run with `--ignored`).

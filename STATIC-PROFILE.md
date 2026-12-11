@@ -41,6 +41,7 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 | `MAX_FONT_BYTES` | 4 MiB | Per verified site font (**raw `ttf` and `otf` only**; `woff` and `woff2` are rejected by the font cache; inline `data:` font capped at 512 KiB) |
 | Download buttons | 16 | Verified download buttons per page |
 | Media size limit | 50 MB (Settings, 1–500 MB) | Per `video`/`audio` file, checked before the download when the site lists the size and again on the downloaded file; up to 32 media elements, 8 `source` and 8 `track` per element; WebVTT captions ≤ 512 KiB |
+| `MAX_PDF_IFRAMES` | 4 | Same-site relative `.pdf` `<iframe>` elements per host page (must resolve in the site's links list / manifest; LEZ files up to 128 MiB; rendered page PNGs ≤ 6 MiB / 4,096 px / 16 MP, 20 s per-page timeout) |
 | Link / URL length | 1,024 B / 2,048 B | Max link target / address length |
 
 ---
@@ -78,13 +79,14 @@ Anything outside this profile is **dropped or ignored safely**: never executed a
 | `video`, `audio` | `src`, `poster` (on `video`), `width`, `height`, `title`, `aria-label`, global | Same-site files only (`cid://`, `data:` and outside URLs are refused). Drawn as a card: the poster (same-site, checked like any image), the title (`aria-label`, then `title`, then the file name), the file size when the site lists it, and a Play button. Play downloads the whole file (up to Settings > Media size limit, 50 MB by default), checks its SHA-256, and opens the checked copy in the computer's default player. `autoplay`, `preload`, `controls`, `loop` and `muted` are ignored: nothing starts until the user presses Play. The text inside the element (for browsers that cannot play) is not drawn. |
 | `source` | `src`, `type` (inside `video`/`audio`) | The first same-site source is the one played; others are ignored |
 | `track` | `kind="captions"`, `src`, `srclang`, `label`, `default` | Same-site WebVTT (≤ 512 KiB). A Captions button shows the checked file as text in the browser; the system player is not given the track. Other kinds are ignored |
+| `iframe` | `src`, `title`, `class`, `width`, `height`, `loading` | Kept **only** when `src` is a same-site relative path ending in `.pdf` (case-insensitive) with no scheme, no `//`, no `..`, no query (`?`) or fragment (`#`), and resolves to a verified file in the site's links list or manifest (at most 4 per page; inner fallback content and all other attributes such as `srcdoc`, `sandbox`, `allow` are stripped). Shown natively as an embedded PDF viewer block (sized by `width`/`height` or page width × 1.3), rendering verified pages lazily via bundled `pdfinfo`/`pdftoppm` and `SandboxImages`, or falling back to a "not rendered inline" card with Save. Every other `iframe`, `embed`, and `object` is dropped with its content |
 | `svg` | `viewBox`, `width`, `height`, `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `opacity`, `transform="translate(x,y)"`, `aria-label`, `class`, `id`, `style` | Safe geometric subset only: `svg`, `defs`, `g`, `path`, `use href="#id"`, `rect` (with `rx`/`ry`), `circle`, `polygon`. Rejected wholesale if text contains `<script`, `<foreignObject`, `<iframe`, `<embed`, `<object`, `<image`, `<animate`, `<set`, `<!ENTITY`, `<!DOCTYPE`, `javascript:`, `http://`, `https://`, `data:`, `file:`, `url(http`, `url(data`, or inline `on*=` (case-insensitive); standard `xmlns` and `xmlns:xlink` are allowed |
 
 ### Global Allowed Attributes
 `id`, `class`, `style`, `aria-label` (plus `href` and `download` on `a`).
 
 ### Stripped / Ignored Elements
-- **Stripped with content:** `script`, `iframe`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `input`, `select`, `button`.
+- **Stripped with content:** `script`, `object`, `embed`, `textarea`, `xmp`, `noembed`, `noframes`, `noscript`, `plaintext`, `math`, `template`, `canvas`, `input`, `select`, `button`, and every `iframe` outside the single allowed same-site relative `.pdf` rule above.
 - **Ignored safely (content kept):** Any other HTML element (e.g. `form`, `label`, `u`, unknown custom tags) has its tag ignored while its inner text is drawn as ordinary text, without executing scripts or triggering network fetches.
 - **Hidden content:** Boxes hidden by CSS with `display: none` or `visibility: hidden`/`collapse` (or an `absolute`/`fixed` box at `opacity: 0`) are dropped. Content hidden with the "visually hidden" patterns (`clip`, `clip-path: inset(50%)`, 1×1 `overflow: hidden`, offscreen `absolute`/`fixed`, `sr-only`/`visually-hidden` classes) is kept for screen readers but never drawn: a hidden link (such as a skip link) is in the Tab order and shows itself while focused.
 - **Refused images:** An `img` the client will not load (outside URL, unsupported or bad `data:`) keeps its `alt` text as a placeholder, drawn like an image that failed to load; with an empty or missing `alt` it is dropped.
@@ -178,6 +180,8 @@ Any declaration containing `url(...)` outside `@font-face` (even for a site-rela
   "stylesheets": [{ "src_path": "/styles.css", "src_cid": null }],
   "fonts": [{ "family": "SiteDisplay", "src_path": "/fonts/site.ttf", "src_cid": null, "data_uri": null, "file_url": null, "weight": "400", "style": "normal" }],
   "images": [{ "src_path": "/hero.png", "src_cid": null }],
+  "pdfs": ["/farewell.pdf"],
+  "is_pdf_host": true,
   "downloads": [],
   "root": {
     "kind": "box",
@@ -198,3 +202,4 @@ Node kinds:
 - `"hr"` — Horizontal rule (`style`).
 - `"details"` — Collapsible disclosure (`open`, `summary`, `children`, `style`).
 - `"table"` — Structured table (`children` of `tr` rows containing `th`/`td` cell boxes, `style`).
+- `"pdf"` — Embedded same-site PDF viewer block from an allowed `<iframe src="...pdf">` (`src_path`, `src_cid`, `pdf_sha256`, `pdf_filename`, `pdf_source`, `file_size`, `aria_label`, `natural_width`, `natural_height`, `loading`, `style`).

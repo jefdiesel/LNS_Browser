@@ -341,6 +341,22 @@ Item {
         }, 15000)
     }
 
+    function requestPdfPageRender(cid, expectedSha256, pageNum, widthPx, onOk, onErr) {
+        if (!bridgeReady) {
+            if (onErr) onErr("PDF rendering requires lns_browser_core.")
+            return
+        }
+        var cleanCid = String(cid || "").trim()
+        var cleanSha = String(expectedSha256 || "").trim().toLowerCase()
+        var pg = String(Math.max(1, Math.floor(Number(pageNum) || 1)))
+        var wpx = String(Math.max(200, Math.min(2400, Math.floor(Number(widthPx) || 900))))
+        callCore("lns_browser_core", "render_pdf_page", [cleanCid, cleanSha, pg, wpx], function(res) {
+            if (onOk) onOk(res)
+        }, function(errMsg) {
+            if (onErr) onErr(String(errMsg || "Could not render PDF page."))
+        }, 90000)
+    }
+
     Component.onCompleted: {
         linksCache = Logic.createSafeMap()
         imageCache = Logic.createSafeMap()
@@ -1221,6 +1237,7 @@ Item {
             staleVersion: null,
             skippedUnverifiedCount: 0,
             staticDoc: null,
+            pdfState: null,
             pageData: null,
             siteInfo: null,
             lezChunkInfo: null,
@@ -1297,6 +1314,7 @@ Item {
             staleVersion: null,
             skippedUnverifiedCount: 0,
             staticDoc: null,
+            pdfState: null,
             pageData: null,
             siteInfo: null,
             lezChunkInfo: null,
@@ -1637,6 +1655,63 @@ Item {
         var effectiveImageMap = (meta && meta.imageDataMap) ? meta.imageDataMap : t.imageDataMap
         var patchedDoc = Logic.patchStaticDocAssets(docObj, effectiveImageMap, t.fontUrlMap)
         patchedDoc = Logic.enrichStaticDocMediaSizes(patchedDoc, activeManifest)
+        if (patchedDoc && (patchedDoc.is_pdf_host || Logic.toArray(patchedDoc.pdfs).length > 0)) {
+            var resolveSitePdf = function(pdfPath) {
+                if (activeRootList) {
+                    var step = Logic.resolveLinksSync(activeRootList, pdfPath, function(dirCid, dirSha) {
+                        var hit = Logic.getCachedLinksEntry(linksCache, dirCid, dirSha || "")
+                        return hit.hit ? { ok: true, list: hit.list, sha256: hit.sha256 } : { ok: false, error: "folder not cached" }
+                    }, linksCache)
+                    if (step.ok && step.foldersVerified && step.entry && Logic.isEntryPinOk(step.entry.cid, step.entry.sha256)) {
+                        return {
+                            cid: step.entry.cid,
+                            sha256: step.entry.sha256 || "",
+                            filename: step.entry.name || "",
+                            size: Number(step.entry.size || 0),
+                            source: Logic.lezChunkHashFromCid(step.entry.cid) ? "LEZ" : "Logos Storage",
+                        }
+                    }
+                    return null
+                }
+                if (activeManifest && activeManifest.files) {
+                    var normRes = Logic.normalizePath(pdfPath)
+                    var normP = normRes && normRes.ok ? normRes.path : ""
+                    var mEnt = normP ? activeManifest.files[normP] : null
+                    if (mEnt && mEnt.cid && Logic.isEntryPinOk(mEnt.cid, mEnt.sha256)) {
+                        return {
+                            cid: mEnt.cid,
+                            sha256: mEnt.sha256 || "",
+                            filename: normP.slice(normP.lastIndexOf("/") + 1),
+                            size: Number(mEnt.size || 0),
+                            source: Logic.lezChunkHashFromCid(mEnt.cid) ? "LEZ" : "Logos Storage",
+                        }
+                    }
+                    return null
+                }
+                if (meta && meta.fromHttpCore) {
+                    // HTTP core (`fetch_static_site`) already verified the PDF iframe against the
+                    // site's links list / manifest and attached `src_cid` onto the node.
+                    var filesArr = Logic.toArray(meta.files)
+                    var targetRes = Logic.normalizePath(pdfPath)
+                    var normTarget = targetRes && targetRes.ok ? targetRes.path : ""
+                    for (var fi = 0; fi < filesArr.length; fi++) {
+                        var fe = filesArr[fi]
+                        var feRes = fe ? Logic.normalizePath(fe.path || "") : null
+                        if (fe && feRes && feRes.ok && feRes.path === normTarget && fe.cid && Logic.isEntryPinOk(fe.cid, fe.sha256)) {
+                            return {
+                                cid: fe.cid,
+                                sha256: fe.sha256 || "",
+                                filename: normTarget.slice(normTarget.lastIndexOf("/") + 1),
+                                size: Number(fe.size || 0),
+                                source: Logic.lezChunkHashFromCid(fe.cid) ? "LEZ" : "Logos Storage",
+                            }
+                        }
+                    }
+                }
+                return null
+            }
+            patchedDoc = Logic.filterStaticDocPdfIframes(patchedDoc, resolveSitePdf, (meta && meta.path) || t.path || "/")
+        }
         var inlineSvgWork = Logic.countStaticTreeSvgWork(patchedDoc ? patchedDoc.root : null)
         var nextBudget = t.assetBudget || Logic.createPageAssetBudget(0, 0)
         if (nextBudget.svgOps < inlineSvgWork.ops) nextBudget.svgOps = inlineSvgWork.ops
@@ -1677,6 +1752,7 @@ Item {
             loading: false,
             loadProgress: 100,
             staticDoc: patchedDoc,
+            pdfState: null,
             pageData: pd,
             siteInfo: siteInfoObj || t.siteInfo,
             lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
@@ -1734,6 +1810,137 @@ Item {
         if (updated) {
             queueStaticAssetsForTab(tabId, navSeq, patchedDoc)
         }
+    }
+
+    function attachNativePdfPage(tabId, navSeq, pdfInfo, meta, siteInfoObj) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!Logic.canAttachPageToTab(t, navSeq, meta)) return
+        var rawCid = String((pdfInfo && pdfInfo.cid) || (meta && meta.cid) || "")
+        var rawSha = String((pdfInfo && pdfInfo.sha256) || (meta && meta.sha256) || "").trim().toLowerCase()
+        var rawName = Logic.sanitizeFilenameDisplay((pdfInfo && pdfInfo.filename) || (meta && meta.title) || "")
+        var nameCheck = rawName ? Logic.validateSaveFilename(rawName) : { ok: false }
+        var safeName = nameCheck.ok ? nameCheck.filename : ("document-" + rawCid.slice(0, 12) + ".pdf")
+        var pdSource = String((pdfInfo && pdfInfo.source) || (meta && meta.source) || (Logic.lezChunkHashFromCid(rawCid) ? "LEZ" : "Logos Storage"))
+        var pdMode = (meta && meta.mode) ? meta.mode : (t.mode || "single")
+        var pdRootCid = (meta && (meta.root_cid || meta.cid)) ? (meta.root_cid || meta.cid) : (rawCid || t.rootCid || "")
+        var pdRootSha = (meta && (meta.root_sha256 || meta.sha256)) ? (meta.root_sha256 || meta.sha256) : (rawSha || t.rootSha256 || "")
+        var pdPath = String((pdfInfo && pdfInfo.path) || (meta && meta.path) || t.path || "/")
+        var pdSize = Number((pdfInfo && pdfInfo.size) || 0)
+        var verified = !!(meta && meta.verified !== false)
+        var dlEntry = {
+            href: "cid://" + rawCid,
+            cid: rawCid,
+            sha256: rawSha,
+            path: pdPath,
+            source: pdSource,
+            filename: safeName,
+            label: safeName,
+        }
+        var pd = {
+            mode: pdMode,
+            source: pdSource,
+            cid: rawCid,
+            root_cid: pdRootCid,
+            sha256: rawSha,
+            root_sha256: pdRootSha,
+            verified: verified,
+            files: Logic.toArray(meta && meta.files),
+            downloads: [dlEntry],
+        }
+        var pdfObj = {
+            cid: rawCid,
+            sha256: rawSha,
+            filename: safeName,
+            title: safeName,
+            source: pdSource,
+            path: pdPath,
+            size: pdSize,
+            meta: Object.assign({}, meta || {}, {
+                mode: pdMode,
+                source: pdSource,
+                title: safeName,
+                cid: rawCid,
+                root_cid: pdRootCid,
+                sha256: rawSha,
+                root_sha256: pdRootSha,
+                verified: verified,
+                path: pdPath,
+                files: Logic.toArray(meta && meta.files),
+                lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
+            }),
+            siteInfo: siteInfoObj || t.siteInfo,
+        }
+        var updatedMeta = Logic.updateTabHistoryMeta(t, safeName, t.kind === "lns" ? t.host : "")
+        patchTabById(tabId, {
+            loading: false,
+            loadProgress: 100,
+            staticDoc: null,
+            pdfState: pdfObj,
+            pageData: pd,
+            siteInfo: siteInfoObj || t.siteInfo,
+            lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
+            title: safeName,
+            mode: pd.mode,
+            source: pd.source,
+            rootCid: pd.root_cid,
+            rootSha256: pd.root_sha256,
+            verified: verified,
+            onChainVerified: false,
+            staleVersion: null,
+            skippedUnverifiedCount: 0,
+            rawHtml: "",
+            historyMeta: updatedMeta,
+            notFoundState: null,
+            storageError: null,
+            noSiteState: null,
+        })
+        if (Logic.isTransientBusyNotice(notice)) {
+            notice = ""
+        }
+        if (idx === activeTabIndex && verified) {
+            flashVerifiedBadge()
+        }
+        if (t.url) {
+            recordVisitedPage({
+                url: t.url,
+                title: safeName || t.host || t.url,
+                name: t.host || "",
+                visited_at: Math.floor(Date.now() / 1000)
+            })
+        }
+    }
+
+    function fallbackPdfToBinaryCard(tabId, navSeq, pdfInfo, reason) {
+        var idx = findTabIndexById(tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (!t || t.navSeq !== navSeq) return
+        var info = pdfInfo || t.pdfState
+        if (!info) return
+        var safeName = info.filename || ("document-" + String(info.cid || "").slice(0, 12) + ".pdf")
+        var cardHtml = Logic.formatPdfFallbackCardHtml({
+            filename: safeName,
+            cid: info.cid || "",
+            sha256: info.sha256 || "",
+            source: info.source || "LEZ",
+            size: info.size || 0,
+            reason: reason || "",
+        })
+        var baseMeta = info.meta || {}
+        renderHtmlStatic(tabId, navSeq, cardHtml, Logic.createSafeMap(), Object.assign({}, baseMeta, {
+            title: safeName,
+            downloads: [{
+                href: "cid://" + String(info.cid || ""),
+                cid: String(info.cid || ""),
+                sha256: String(info.sha256 || ""),
+                path: String(info.path || "/"),
+                source: String(info.source || "LEZ"),
+                filename: safeName,
+                label: safeName,
+            }],
+        }), info.siteInfo || t.siteInfo)
     }
 
     // ── Core Persistence (Favorites, History, Avatars) ───────────────────
@@ -2619,6 +2826,7 @@ Item {
                             stylesheetsMap: data.stylesheets_map || Logic.createSafeMap(),
                             imageDataMap: imgMap,
                             lezChunkInfo: data.lez_chunk || null,
+                            fromHttpCore: true,
                         }, siteInfoObj)
                         // The HTTP Storage backend is always a direct fetch; LEZ content is not fetched via Storage.
                         if (dataSource !== "LEZ") {
@@ -2629,8 +2837,33 @@ Item {
                         var binCid = String(data.cid || cid)
                         var binSha = String(data.sha256 || "").trim().toLowerCase()
                         var binSource = String(data.source || (Logic.lezChunkHashFromCid(binCid) ? "LEZ" : "Logos Storage"))
-                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
                         if (binSource !== "LEZ") noteFetchRoute(tabId, outSeq, "direct")
+                        if (Logic.isPdfPath(binName) || Logic.isPdfPath(data.path || reqPath) || String(data.content_type || "").toLowerCase().indexOf("application/pdf") === 0) {
+                            attachNativePdfPage(tabId, outSeq, {
+                                cid: binCid,
+                                sha256: binSha,
+                                filename: binName,
+                                source: binSource,
+                                path: data.path || reqPath,
+                                size: Number(data.size || 0),
+                            }, {
+                                mode: data.mode || "links",
+                                source: binSource,
+                                title: binName,
+                                cid: binCid,
+                                root_cid: data.root_cid || cid,
+                                sha256: binSha,
+                                root_sha256: data.root_sha256 || expLower,
+                                verified: true,
+                                onChainVerified: false,
+                                siteBase: siteBase,
+                                path: data.path || reqPath,
+                                files: Logic.toArray(data.files),
+                                lezChunkInfo: data.lez_chunk || null,
+                            }, siteInfoObj)
+                            return
+                        }
+                        var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(binName) + "</code></p><p><a href=\"cid://" + binCid + "\" download=\"" + Logic.escapeHtml(binName) + "\">Download " + Logic.escapeHtml(binName) + "</a></p></body></html>"
                         renderHtmlStatic(tabId, outSeq, binHtml, Logic.createSafeMap(), {
                             mode: data.mode || "links",
                             source: binSource,
@@ -3519,6 +3752,30 @@ Item {
         var sidebarFiles = folderEntriesToSidebar(step.canonicalDir, step.folderEntries)
         if (Logic.isBinaryDownloadPath(step.resolvedPath)) {
             var binSource = Logic.lezChunkHashFromCid(step.entry.cid) ? "LEZ" : "Logos Storage"
+            if (Logic.isPdfPath(step.resolvedPath)) {
+                attachNativePdfPage(walk.tabId, walk.navSeq, {
+                    cid: step.entry.cid,
+                    sha256: step.entry.sha256 || "",
+                    filename: step.entry.name,
+                    source: binSource,
+                    path: step.resolvedPath,
+                    size: Number(step.entry.size || 0),
+                }, {
+                    mode: "links",
+                    source: binSource,
+                    title: step.entry.name,
+                    cid: step.entry.cid,
+                    root_cid: walk.rootCid,
+                    sha256: step.entry.sha256 || "",
+                    root_sha256: walk.rootSha256,
+                    verified: walk.rootVerified,
+                    onChainVerified: false,
+                    siteBase: walk.siteBase,
+                    path: step.resolvedPath,
+                    files: sidebarFiles,
+                }, walk.siteInfo)
+                return
+            }
             var binHtml = "<!doctype html><html><body><h2>Binary Asset</h2><p>File: <code>" + Logic.escapeHtml(step.entry.name) + "</code></p><p><a href=\"cid://" + step.entry.cid + "\" download=\"" + Logic.escapeHtml(step.entry.name) + "\">Download " + Logic.escapeHtml(step.entry.name) + "</a></p></body></html>"
             renderHtmlStatic(walk.tabId, walk.navSeq, binHtml, Logic.createSafeMap(), {
                 mode: "links",
@@ -3934,12 +4191,12 @@ Item {
             dispatchStorageError(tabId, navSeq, cid, extra.requestedPath || path || "/", "Unverified file skipped — missing pinned 64-hex SHA-256 hash.")
             return
         }
-        // Per-asset byte caps (Finding 16; lez-chunk pages/files use the 8 MiB browser cap)
+        // Per-asset byte caps (Finding 16; lez-chunk pages/files use the 128 MiB browser cap)
         var maxBytes = 4 * 1024 * 1024
         if (purpose === "links_dir" || purpose === "asset_dir") {
             maxBytes = Logic.MAX_LINKS_LIST_BYTES
         } else if (purpose === "page") {
-            maxBytes = isLezCid ? (8 * 1024 * 1024) : (512 * 1024)
+            maxBytes = isLezCid ? (128 * 1024 * 1024) : (512 * 1024)
         } else if (extra.assetKind === "css") {
             maxBytes = 256 * 1024
         } else if (extra.assetKind === "image" && Logic.isSvgPath(path)) {
@@ -4061,6 +4318,37 @@ Item {
                     dl.contentType = String(res.content_type || "")
                     dl.filename = String(res.filename || "")
                     dl.lezChunkInfo = res.lez_chunk || null
+                    if (purpose === "page" && !dl.bgUpdate && res.is_pdf && res.pdf_cached && Logic.isValidSha256(res.sha256)) {
+                        var pdfSha = String(res.sha256).toLowerCase()
+                        if (dl.expectedSha256 && dl.expectedSha256 !== pdfSha) {
+                            activeWalk = null
+                            dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.requestedPath || path || "/", "SHA-256 mismatch for PDF on LEZ", { isLezChunk: true })
+                            return
+                        }
+                        attachNativePdfPage(dl.tabId, dl.navSeq, {
+                            cid: dl.cid,
+                            sha256: pdfSha,
+                            filename: dl.filename || ("document-" + dl.cid.slice(0, 12) + ".pdf"),
+                            source: dl.source,
+                            path: dl.path || "/",
+                            size: Number(res.size || 0),
+                        }, {
+                            mode: dl.fromLinks ? "links" : (dl.manifestFiles ? "manifest" : "single"),
+                            source: dl.source,
+                            title: dl.folderTitle || Logic.sanitizeFilenameDisplay(dl.filename || "") || "",
+                            cid: dl.cid,
+                            root_cid: dl.rootCid || dl.cid,
+                            sha256: pdfSha,
+                            root_sha256: dl.rootSha256 || pdfSha,
+                            verified: true,
+                            onChainVerified: false,
+                            siteBase: dl.siteBase,
+                            path: dl.path || "/",
+                            files: dl.manifestFiles || [],
+                            lezChunkInfo: dl.lezChunkInfo,
+                        }, readerSiteInfo)
+                        return
+                    }
                     var bytes = Logic.base64ToBytes(res.base64)
                     finishBasecampDownloadBytes(dl, bytes, !!res.from_cache)
                 }, function(err) {
@@ -4522,6 +4810,20 @@ Item {
             || bareMime === "application/json"
             || bareMime.indexOf("text/") === 0
         if (!isTextOrMarkup || !strictDecoded.ok) {
+            if (Logic.isPdfContent(bareMime, dl.path, allBytes) && Logic.isPdfBytes(allBytes)) {
+                var rawPdfName = Logic.sanitizeFilenameDisplay(dl.filename || "")
+                var pdfNameCheck = rawPdfName ? Logic.validateSaveFilename(rawPdfName) : { ok: false }
+                var safePdfName = pdfNameCheck.ok ? pdfNameCheck.filename : ("document-" + dl.cid.slice(0, 12) + ".pdf")
+                attachNativePdfPage(dl.tabId, dl.navSeq, {
+                    cid: dl.cid,
+                    sha256: actualHash,
+                    filename: safePdfName,
+                    source: pageSource,
+                    path: dl.path || "/",
+                    size: allBytes.length,
+                }, pageMeta, readerSiteInfo)
+                return
+            }
             var rawCandidateName = Logic.sanitizeFilenameDisplay(dl.filename || "")
             var nameCheck = rawCandidateName ? Logic.validateSaveFilename(rawCandidateName) : { ok: false }
             var safeBinName = nameCheck.ok ? nameCheck.filename : ("file-" + dl.cid.slice(0, 12) + ".bin")
@@ -5959,6 +6261,20 @@ Item {
                 root.leaveAddressBar()
             }
         }
+    }
+
+    // Left / Right keyboard navigation for the standalone PDF viewer when no text field or drawer has focus.
+    Shortcut {
+        sequences: ["Left"]
+        context: Qt.WindowShortcut
+        enabled: standalonePdfView.visible && !root.hasModalDialog && !root.findOpen && !root.settingsOpen && !root.publishOpen && !(urlEdit && urlEdit.activeFocus)
+        onActivated: standalonePdfView.goPreviousPage()
+    }
+    Shortcut {
+        sequences: ["Right"]
+        context: Qt.WindowShortcut
+        enabled: standalonePdfView.visible && !root.hasModalDialog && !root.findOpen && !root.settingsOpen && !root.publishOpen && !(urlEdit && urlEdit.activeFocus)
+        onActivated: standalonePdfView.goNextPage()
     }
 
     // ── Native In-Tab Browser UI ─────────────────────────────────────────
@@ -8082,6 +8398,7 @@ Item {
                             && !root.activeTabIsHistory
                             && !root.activeTabReadingMode
                             && root.activeTab.staticDoc !== null
+                            && !root.activeTab.pdfState
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
                             && !root.activeTab.noSiteState
@@ -8109,6 +8426,17 @@ Item {
                         onMediaPlayRequested: function(srcPath, mediaKind, trackPath, declaredSize) { root.requestVerifiedMediaPlayback(srcPath, mediaKind, trackPath, declaredSize) }
                         onMediaCancelRequested: function(srcPath) { root.cancelVerifiedMediaPlayback(srcPath) }
                         onMediaCaptionsRequested: function(trackPath, trackLabel, mediaLabel) { root.requestMediaCaptions(trackPath, trackLabel, mediaLabel) }
+                        onPdfSaveRequested: function(cid, sha256, filename, source, path) {
+                            root.requestNativeDownload({
+                                href: "cid://" + cid,
+                                cid: cid,
+                                sha256: sha256,
+                                filename: filename,
+                                source: source,
+                                path: path,
+                                label: filename,
+                            })
+                        }
                         onTextCopied: function(what) { root.notice = what === "link" ? "Link address copied to clipboard." : "Copied to clipboard." }
                         onViewportResized: function(newW) {
                             if (root.activeTab && root.activeTab.rawHtml) {
@@ -8137,11 +8465,64 @@ Item {
                         onCopyAllRequested: function(plainText) { root.copyText(plainText) }
                     }
 
+                    // A3. Native Qt Quick PDF Viewer (standalone PDF name/CID/path)
+                    PdfView {
+                        id: standalonePdfView
+                        objectName: "lnsb.pdf.viewer"
+                        anchors.fill: parent
+                        embedded: false
+                        visible: root.activeTab !== null
+                            && !root.activeTabIsHistory
+                            && !root.activeTabReadingMode
+                            && root.activeTab.pdfState !== null
+                            && root.activeTab.pdfState !== undefined
+                            && !root.activeTab.notFoundState
+                            && !root.activeTab.storageError
+                            && !root.activeTab.noSiteState
+                        imageHost: root
+                        pdfCid: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.cid || "") : ""
+                        pdfSha256: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.sha256 || "") : ""
+                        pdfFilename: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.filename || "") : ""
+                        pdfSource: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.source || "LEZ") : "LEZ"
+                        pdfPath: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.path || "/") : "/"
+                        pdfSize: (visible && root.activeTab && root.activeTab.pdfState) ? Number(root.activeTab.pdfState.size || 0) : 0
+                        pdfTitle: (visible && root.activeTab && root.activeTab.pdfState) ? String(root.activeTab.pdfState.title || "") : ""
+                        isDark: Theme.isDark
+                        surfaceBg: root.slate
+                        cardSurface: root.card
+                        cardLine: root.line
+                        cardInk: root.ink
+                        cardDim: root.dim
+                        cardAccent: root.brass
+                        focusRingColor: root.focusRing
+                        focusRingHaloColor: root.focusRingHalo
+                        sansFont: root.sans
+                        monoFont: root.mono
+                        textZoom: root.pageTextScale
+                        onSaveRequested: function(cid, sha256, filename, source, path) {
+                            root.requestNativeDownload({
+                                href: "cid://" + cid,
+                                cid: cid,
+                                sha256: sha256,
+                                filename: filename,
+                                source: source,
+                                path: path,
+                                label: filename,
+                            })
+                        }
+                        onRenderFailed: function(errorMessage) {
+                            if (root.activeTab && root.activeTab.pdfState) {
+                                root.fallbackPdfToBinaryCard(root.activeTab.id, root.activeTab.navSeq, root.activeTab.pdfState, errorMessage)
+                            }
+                        }
+                    }
+
                     // B. Loading Indicator
                     Rectangle {
                         visible: root.activeTab !== null
                             && root.activeTab.loading
                             && root.activeTab.staticDoc === null
+                            && !root.activeTab.pdfState
                             && !root.activeTab.notFoundState
                             && !root.activeTab.storageError
                             && !root.activeTab.noSiteState
