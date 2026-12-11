@@ -518,7 +518,13 @@
         for (const [path, info] of Object.entries(data.manifest.files)) {
           const li = document.createElement("li");
           li.className = "file-item";
-          li.innerHTML = `<span>${path}</span><span style="color:var(--muted)">${info.cid.slice(0, 12)}…</span>`;
+          // A manifest's file names and CIDs come from the site: text only, never markup.
+          const name = document.createElement("span");
+          name.textContent = path;
+          const cid = document.createElement("span");
+          cid.style.color = "var(--muted)";
+          cid.textContent = `${String(info.cid).slice(0, 12)}…`;
+          li.append(name, cid);
           li.addEventListener("click", () => {
             const base = data.parsed.kind === "lns" ? `lns://${data.parsed.name}` : `cid://${data.parsed.cid}`;
             navigate(`${base}${path}`);

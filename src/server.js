@@ -21,6 +21,7 @@ import {
   resolveOnChainPage,
 } from "./lns.js";
 import { StorageClient } from "./storage.js";
+import { sameOriginRequest, shellCsp } from "./shell-security.js";
 import { assertRegistry, assertZone } from "./network.js";
 import {
   buildNamesProfileCommand,
@@ -213,6 +214,14 @@ export function createBrowserServer(options = {}) {
       const url = new URL(req.url || "/", `http://127.0.0.1:${boundPort || 7777}`);
       const pathname = url.pathname;
 
+      // A change (config, publish) comes only from this browser's own page: any website can
+      // send a POST to 127.0.0.1 with the right Host header, but not with this Origin.
+      if (req.method !== "GET" && req.method !== "HEAD" && !sameOriginRequest(req, boundPort)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("forbidden origin");
+        return;
+      }
+
       // ── Browser Shell UI ──────────────────────────────────────────────
       if (req.method === "GET" && pathname === "/") {
         const uiHtml = await readFile(UI_HTML_PATH);
@@ -221,6 +230,7 @@ export function createBrowserServer(options = {}) {
           "Content-Length": uiHtml.length,
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": shellCsp(uiHtml),
         });
         res.end(uiHtml);
         return;
@@ -586,3 +596,5 @@ export function createBrowserServer(options = {}) {
     },
   };
 }
+
+

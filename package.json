@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/cli.js serve",
-    "test": "node --test test/lns-browser.test.mjs test/network.test.mjs basecamp/logic.test.mjs basecamp/network.test.mjs"
+    "test": "node --test test/shell-security.test.mjs test/lns-browser.test.mjs test/network.test.mjs basecamp/logic.test.mjs basecamp/network.test.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"
