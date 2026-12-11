@@ -9788,6 +9788,12 @@ mod tests {
         let make_tx_hex = |ix: &crate::lez_chunk::Instruction| -> String {
             crate::lez_chunk::base64_encode(&crate::lez_chunk::encode_public_tx_borsh([0x11u8; 32], prog_bytes, 0, ix))
         };
+        // A public transaction's hash: SHA-256 of its bytes after the variant byte 0. Each
+        // transaction is served under its real hash, as the reader checks.
+        let real_tx_hash = |ix: &crate::lez_chunk::Instruction| -> [u8; 32] {
+            let raw = crate::lez_chunk::encode_public_tx_borsh([0x11u8; 32], prog_bytes, 0, ix);
+            crate::lez_chunk::sha256(&raw[1..])
+        };
 
         let mut tx_map: HashMap<String, String> = HashMap::new();
         let mut insert_file = |tag: &str, data: &[u8], filename: &str, mime: &str| -> (String, String, String) {
@@ -9795,13 +9801,13 @@ mod tests {
             let chunks = crate::lez_chunk::chunk_bytes(data, 64).unwrap();
             let mut piece_txs = Vec::new();
             for (i, ch) in chunks.iter().enumerate() {
-                let tx_h = crate::lez_chunk::sha256(format!("{tag}-p-{i}").as_bytes());
                 let ix = crate::lez_chunk::Instruction::Piece {
                     root: bundle.root,
                     index: i as u32,
                     total: bundle.total,
                     data: ch.to_vec(),
                 };
+                let tx_h = real_tx_hash(&ix);
                 tx_map.insert(crate::lez_chunk::hex_encode(&tx_h), make_tx_hex(&ix));
                 piece_txs.push(tx_h);
             }
@@ -9818,12 +9824,10 @@ mod tests {
                 encoding: crate::lez_chunk::ENCODING_NONE,
                 original_size: bundle.total_size,
             };
-            let m_hash = crate::lez_chunk::sha256(format!("{tag}-manifest").as_bytes());
-            let m_hex = crate::lez_chunk::hex_encode(&m_hash);
-            tx_map.insert(
-                m_hex.clone(),
-                make_tx_hex(&crate::lez_chunk::Instruction::Manifest(manifest)),
-            );
+            let _ = tag;
+            let m_ix = crate::lez_chunk::Instruction::Manifest(manifest);
+            let m_hex = crate::lez_chunk::hex_encode(&real_tx_hash(&m_ix));
+            tx_map.insert(m_hex.clone(), make_tx_hex(&m_ix));
             (
                 m_hex,
                 crate::lez_chunk::hex_encode(&bundle.root),
@@ -9857,7 +9861,14 @@ mod tests {
 
         // Tampered file (piece bytes flipped relative to manifest root)
         let (tamper_handle, _, _) = insert_file("tamper", b"good payload bytes", "bad.txt", "text/plain");
-        let tamper_p0 = crate::lez_chunk::hex_encode(&crate::lez_chunk::sha256(b"tamper-p-0"));
+        // The sequencer answers piece 0's address with other bytes.
+        let good_bundle = crate::lez_chunk::build_bundle(b"good payload bytes", 64).unwrap();
+        let tamper_p0 = crate::lez_chunk::hex_encode(&real_tx_hash(&crate::lez_chunk::Instruction::Piece {
+            root: good_bundle.root,
+            index: 0,
+            total: good_bundle.total,
+            data: b"good payload bytes".to_vec(),
+        }));
         let bad_ix = crate::lez_chunk::Instruction::Piece {
             root: crate::lez_chunk::build_bundle(b"good payload bytes", 64).unwrap().root,
             index: 0,
