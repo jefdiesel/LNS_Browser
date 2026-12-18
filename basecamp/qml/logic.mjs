@@ -9634,18 +9634,35 @@ export function computePdfLazyRenderPlan(currentPage, totalPages) {
   return plan;
 }
 
+/** Width, in screen points, of a PDF page shown at "100%". */
+export const PDF_ACTUAL_WIDTH = 1000;
+
 /**
- * Computes the target PNG pixel width for `render_pdf_page` given viewport width and zoom mode
- * (`"fit"` or `"100%"`). Quantizes `"fit"` to 100 px buckets to avoid cache churn on resize.
+ * How many image pixels to render per screen point: the screen's device pixel ratio (2 on a
+ * Retina Mac), at least 1 and at most 3. Rendering at 1 pixel per point on a Retina screen
+ * doubles every pixel when it is drawn, which is what made PDF pages look soft.
  */
-export function computePdfZoomWidthPx(viewportWidthPx, zoomMode) {
+export function pdfRenderScale(devicePixelRatio) {
+  const r = Number(devicePixelRatio);
+  if (!isFinite(r) || r <= 1) return 1;
+  return Math.min(3, r);
+}
+
+/**
+ * Computes the target PNG pixel width for `render_pdf_page` given viewport width (in screen
+ * points), zoom mode (`"fit"` or `"100%"`) and the screen's device pixel ratio, so the page is
+ * rendered at the screen's real pixel density. Quantizes `"fit"` to 100-point buckets to avoid
+ * cache churn on resize. Capped at 2400 px, the core module's limit.
+ */
+export function computePdfZoomWidthPx(viewportWidthPx, zoomMode, devicePixelRatio) {
+  const scale = pdfRenderScale(devicePixelRatio);
   const mode = String(zoomMode || "fit").trim().toLowerCase();
   if (mode === "100%" || mode === "actual") {
-    return 1000;
+    return Math.max(200, Math.min(2400, Math.round(PDF_ACTUAL_WIDTH * scale)));
   }
   const raw = Math.max(240, Math.floor(Number(viewportWidthPx) || 900) - 32);
   const bucketed = Math.round(raw / 100) * 100;
-  return Math.max(200, Math.min(2400, bucketed));
+  return Math.max(200, Math.min(2400, Math.round(bucketed * scale)));
 }
 
 /**

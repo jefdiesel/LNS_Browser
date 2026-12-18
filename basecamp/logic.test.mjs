@@ -5258,6 +5258,25 @@ test("PDF viewer: page navigation logic, lazy +/-1 render plan, zoom sizing, and
   assert.equal(Logic.computePdfZoomWidthPx(500, "100%"), 1000);
   assert.ok(Logic.computePdfZoomWidthPx(100, "fit") >= 200);
   assert.ok(Logic.computePdfZoomWidthPx(5000, "fit") <= 2400);
+  // Rendered at the screen's real pixel density (Retina = 2), capped at the core's 2400 px
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit", 1), 900);
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit", 2), 1800);
+  assert.equal(Logic.computePdfZoomWidthPx(500, "100%", 2), 2000);
+  assert.equal(Logic.computePdfZoomWidthPx(500, "100%", 1.5), 1500);
+  assert.equal(Logic.computePdfZoomWidthPx(1500, "fit", 2), 2400);
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit", 4), 2400);
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit", "junk"), 900);
+  assert.equal(Logic.computePdfZoomWidthPx(932, "fit", 0.5), 900);
+  assert.equal(Logic.computePdfZoomWidthPx(100, "fit", 2), 400);
+  assert.equal(Logic.pdfRenderScale(2), 2);
+  assert.equal(Logic.pdfRenderScale(undefined), 1);
+  assert.equal(Logic.PDF_ACTUAL_WIDTH, 1000);
+  {
+    const pdfQml = fs.readFileSync(new URL("./qml/PdfView.qml", import.meta.url), "utf8");
+    assert.ok(pdfQml.includes("Screen.devicePixelRatio"), "PdfView.qml must render at the screen's pixel ratio");
+    assert.ok(pdfQml.includes("Logic.computePdfZoomWidthPx(vw, zoomMode, screenPixelRatio())"));
+    assert.ok(pdfQml.includes('zoomMode === "100%" ? Logic.PDF_ACTUAL_WIDTH : fitWidth'), "100% shows the page at a fixed point width");
+  }
 
   // Embedded PDF sizing: explicit width/height vs page width * 1.3
   assert.deepEqual(

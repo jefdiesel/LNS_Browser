@@ -163,9 +163,16 @@ Rectangle {
         }
     }
 
+    // Screen pixels per point (2 on a Retina Mac), so pages are rendered sharp, not upscaled.
+    function screenPixelRatio() {
+        var r = 1
+        try { r = Number(Screen.devicePixelRatio) } catch (e) { r = 1 }
+        return (isFinite(r) && r > 0) ? r : 1
+    }
+
     function targetWidthPx() {
         var vw = pageFlick.width > 0 ? pageFlick.width : (embedded ? embeddedDims.width : pdfView.width)
-        return Logic.computePdfZoomWidthPx(vw, zoomMode)
+        return Logic.computePdfZoomWidthPx(vw, zoomMode, screenPixelRatio())
     }
 
     function invokeRenderPdfPage(pageNum, widthPx, onOk, onErr) {
@@ -939,12 +946,10 @@ Rectangle {
                     readonly property real aspect: (pdfView.currentPagePixelWidth > 0 && pdfView.currentPagePixelHeight > 0)
                         ? (pdfView.currentPagePixelHeight / pdfView.currentPagePixelWidth)
                         : 1.3
-                    width: pdfView.zoomMode === "100%"
-                        ? (pdfView.currentPagePixelWidth > 0 ? pdfView.currentPagePixelWidth : 1000)
-                        : fitWidth
-                    height: pdfView.zoomMode === "100%"
-                        ? (pdfView.currentPagePixelHeight > 0 ? pdfView.currentPagePixelHeight : Math.round(width * aspect))
-                        : Math.round(width * aspect)
+                    // Sizes are in screen points; the image itself has (points x screen pixel ratio)
+                    // pixels, so "100%" stays the same size on screen but is no longer blurry.
+                    width: pdfView.zoomMode === "100%" ? Logic.PDF_ACTUAL_WIDTH : fitWidth
+                    height: Math.round(width * aspect)
                     x: Math.max(16, Math.round((pageFlick.contentWidth - width) / 2))
                     y: 16
 
