@@ -766,7 +766,7 @@ Item {
             }
             Text { x: 250; y: 6; text: player.hudTime; color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
             Text { x: 8; y: 28; text: player.levelName.slice(0, 38).toUpperCase(); color: "#888888"; font.family: "Menlo"; font.pixelSize: 8 }
-            Text { x: 250; y: 17; objectName: "lnsGameCoins"; text: "COINS " + ("00" + player.coins).slice(-Math.max(2, String(player.coins).length)); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { x: 250; y: 17; objectName: "lnsGameCoins"; text: "CHIPS " + ("00" + player.coins).slice(-Math.max(2, String(player.coins).length)); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
             Text { x: 250; y: 28; objectName: "lnsGameLives"; text: "LIVES " + player.lives; color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
             Canvas {
                 id: hudCanvas

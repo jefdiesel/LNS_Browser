@@ -432,7 +432,7 @@ function drawHud() {
     text("SCORE " + ("000000" + p.score).slice(-Math.max(6, String(p.score).length)), 8, PH + 17, 8, "#ffd25a")
     text(p.hudTime, 250, PH + 6, 8, "#dddddd")
     text(p.levelName.slice(0, 38).toUpperCase(), 8, PH + 28, 8, "#888888")
-    text("COINS " + ("00" + p.coins).slice(-Math.max(2, String(p.coins).length)), 250, PH + 17, 8, "#ffd25a")
+    text("CHIPS " + ("00" + p.coins).slice(-Math.max(2, String(p.coins).length)), 250, PH + 17, 8, "#ffd25a")
     text("LIVES " + p.lives, 250, PH + 28, 8, "#7fe08a")
     if (!g || !g.pack) return
     const ps = Hpk.powerSprites(g.pack)
