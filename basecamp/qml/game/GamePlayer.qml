@@ -38,6 +38,8 @@ Item {
     property var packBytes: null
     property var artBytes: null             // split game: the art file (game.hpk)
     property var levelLoader: null          // split game: function(key, done), done(bytes) or done("why")
+    property var artLoader: null            // split v3 game: function(sha256, done) for art/<sha16>.hpk bundles
+    property int artGen: 0                  // a newer load() drops an older load's art answers
     readonly property bool splitMode: !!artBytes
     property string title: ""
     property bool autoRun: true             // false: nothing steps unless a test calls runInputs()/stepOnce()
@@ -112,7 +114,8 @@ Item {
         var names = []
         if (P) for (var i = 0; i < P.list.length; i++) names.push(P.list[i].name)
         lookNames = names
-        if (!gameId && g) gameId = g.split ? ("art:" + g.game.art.sha256.slice(0, 16)) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
+        // the saved pick's key: a v3 game's id stays the same as art is added; v2 and packs use their bytes
+        if (!gameId && g) gameId = g.split ? (g.game.art.v3 ? ("game:" + g.game.art.gameId) : ("art:" + g.game.art.sha256.slice(0, 16))) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
         lookChosen = false
         applyRememberedLook()
         selectMidRun = false
@@ -171,6 +174,7 @@ Item {
         loadingKey = ""
         notice = ""
         g = null
+        artGen++
         if (artBytes) { loadSplit(); return }
         if (!packBytes) { loadError = "no pack"; return }
         var r = Hpk.openPack(packBytes)
@@ -197,8 +201,25 @@ Item {
 
     function loadSplit() {
         if (typeof levelLoader !== "function") { loadError = "no level loader"; return }
+        if (Hpk.fileVersion(artBytes) === Hpk.HPK_VERSION_V3) { // split v3: fetch and check the art bundles first
+            if (typeof artLoader !== "function") { loadError = "no art loader"; return }
+            var gen = artGen
+            loadingKey = "the game's art"
+            World.loadGame3(artBytes, artLoader, function(r3) {
+                if (gen !== artGen) return // closed or reloaded meanwhile
+                loadingKey = ""
+                if (!r3.ok) { loadError = "Refused game: " + r3.why; console.log("lns-game refused game: " + r3.why); return }
+                startSplit(r3.art)
+            })
+            return
+        }
+        startSplit(artBytes)
+    }
+
+    /** A split game over its art: v2 art file bytes, or the art World.loadGame3 assembled (v3). */
+    function startSplit(artInput) {
         var art = Art.newArt()
-        var r = World.createGame(artBytes, levelLoader, {
+        var r = World.createGame(artInput, levelLoader, {
             onLevel: function(game, i) { return Art.addLevelArt(art, game.pack, i, { maxPixels: 4 << 20 }) },
             onChange: function(game) { if (g && g.game === game) gameChanged() }
         })
@@ -244,6 +265,7 @@ Item {
     onArtBytesChanged: load()
     onLevelLoaderChanged: if (artBytes && !g) load()
     Component.onCompleted: { if ((packBytes || artBytes) && !g) load(); forceActiveFocus() }
+    Component.onDestruction: artGen++ // an art bundle answering after close is dropped
 
     // ------------------------------------------------------------------ public controls
 

@@ -55,14 +55,49 @@ export function cloneState(s) {
 }
 
 /**
- * A split game over an art file. opts: { startKey (default: the art file's), limits (override caps, tests),
+ * Split v3: open a game file, fetch every art bundle it lists through bundleLoader(sha256, done) (done(bytes) or
+ * done("why"); the caller maps a sha256 to art/<first 16 hex>.hpk in the game's own listing), check them and
+ * assemble the art. Calls done({ ok: true, art }) or done({ ok: false, why }) once. Bundles are fetched one at a
+ * time, in the game's order, and the byte cap is checked as each arrives. Pass the art to createGame.
+ */
+export function loadGame3(gameInput, bundleLoader, done) {
+    let finished = false
+    const finish = function(r) { if (!finished) { finished = true; done(r) } }
+    const r = Hpk.openGame3(gameInput)
+    if (!r.ok) { finish({ ok: false, why: r.why }); return }
+    if (typeof bundleLoader !== "function") { finish({ ok: false, why: "no art loader" }); return }
+    const game = r.game, got = []
+    let total = game.size
+    const next = function() {
+        if (finished) return
+        if (got.length === game.bundles.length) { finish(Hpk.assembleGame3(game, got)); return }
+        const sha = game.bundles[got.length]
+        let answered = false
+        const take = function(res) {
+            if (answered || finished) return
+            answered = true
+            if (typeof res === "string") { finish({ ok: false, why: "art/" + sha.slice(0, 16) + ".hpk could not load: " + res }); return }
+            const b = Hpk.asBytes(res)
+            if (!b) { finish({ ok: false, why: "art/" + sha.slice(0, 16) + ".hpk: the loader gave no bytes" }); return }
+            total += b.length
+            if (total > Hpk.V3_CAPS.artBytes) { finish({ ok: false, why: "the game file and its art bundles hold more than " + Hpk.V3_CAPS.artBytes + " bytes" }); return }
+            got.push(b)
+            next()
+        }
+        try { bundleLoader(sha, take) } catch (e) { take("the loader failed: " + (e && e.message ? e.message : e)) }
+    }
+    next()
+}
+
+/**
+ * A split game over an art file (v2: its bytes; v3: the art loadGame3 assembled). opts: { startKey (default: the art file's), limits (override caps, tests),
  * onLevel(game, i) -> null | why (e.g. decode its art; a why refuses the level), onChange(game),
  * prefetchPerLevel, prefetchInFlight }. Returns { ok: true, game } or { ok: false, why }. Call game.start().
  */
 export function createGame(artInput, loader, opts) {
     const o = opts || {}
     if (typeof loader !== "function") return { ok: false, why: "no level loader" }
-    const r = Hpk.openArt(artInput)
+    const r = (artInput && artInput.v3 === true) ? { ok: true, art: artInput } : Hpk.openArt(artInput)
     if (!r.ok) return { ok: false, why: r.why }
     const art = r.art
     const limits = {}

@@ -1365,6 +1365,7 @@ Item {
     }
     function gameCardReason(kind) {
         if (kind === 2) return "This is one level of a game. Open the game's own address to play it."
+        if (kind === 4) return "This is part of a game's art. Open the game's own address to play it."
         if (kind === 1) return "A game. It plays in the built-in player; its levels are fetched from this site as you reach them. Esc closes the player."
         if (kind === 0) return "A game. It plays in the built-in player. Esc closes the player."
         return "A game file this browser does not know (header flags " + kind + ")."
@@ -1379,12 +1380,14 @@ Item {
         }, Object.assign({}, meta, { title: name }), siteInfoObj)
         if (kind !== 0 && kind !== 1) return
         if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        // pinned now: levels and art resolve against the listing this page came from, never a newer one
+        var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
         showGamePlayer({
             split: kind === 1,
             bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), // downloads arrive as plain arrays
             title: name + " · " + (kind === 1 ? "levels fetched by name" : "one file"),
-            // pinned now: levels resolve against the listing this page came from, never a newer one
-            loader: kind === 1 ? gameLevelLoaderFor({ tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }) : null,
+            loader: kind === 1 ? gameLevelLoaderFor(gameCtx) : null,
+            artLoader: kind === 1 ? gameArtLoaderFor(gameCtx) : null, // split v3: art/<sha16>.hpk bundles
         })
     }
     /** A game opened as a page belongs to its navigation: a new one (reload, back, Home, a newer verified
@@ -1408,33 +1411,48 @@ Item {
         return function(key, done) {
             var k = String(key)
             if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(k)) { done("not a level key"); return }
-            if (ctx.tabId !== root.activeNavTabId || ctx.navSeq !== root.activeNavSeq) { done("the page has changed"); return }
-            var rel = Logic.resolveRelativeSitePath("levels/" + k + ".hpk", ctx.path)
-            if (!rel) { done("no path for this level"); return }
-            var task = {
-                kind: "game_level", key: "game-level:" + k, srcCid: "", srcPath: rel, tabId: ctx.tabId, navSeq: ctx.navSeq,
-                onBytes: function(b) { done(b) },
-                onFail: function(why) { done(why) }
-            }
-            if (ctx.manifest && ctx.manifest.files) {
-                var e = Logic.safeMapGet(ctx.manifest.files, rel)
-                if (!e || !e.cid) { done(rel + " is not in this site's manifest"); return }
-                if (!Logic.isEntryPinOk(e.cid, e.sha256)) { done(rel + " has no pinned SHA-256 hash"); return }
-                startAssetCidDownload(task, e.cid, e.sha256 || "")
-                return
-            }
-            if (ctx.rootList) {
-                var norm = Logic.normalizePath(rel)
-                if (!norm.ok) { done("no path for this level"); return }
-                task.segments = norm.segments
-                task.trailingSlash = false
-                task.stepIndex = 0
-                task.depth = 0
-                stepAssetResolveTask(task, ctx.rootList)
-                return
-            }
-            done("this game was opened without its site listing, so its levels cannot be found")
+            fetchGameFile(ctx, "levels/" + k + ".hpk", "game_level", "game-level:" + k, done)
         }
+    }
+    /**
+     * Art loader for a split v3 game opened as a page: function(sha256, done) fetches art/<first 16 hex>.hpk
+     * next to the game file, the same way as a level (pinned listing, verified download, the listing's SHA-256);
+     * the player then checks the bundle's bytes against the full sha256 its game file lists.
+     */
+    function gameArtLoaderFor(ctx) {
+        return function(sha, done) {
+            var h = String(sha)
+            if (!/^[0-9a-f]{64}$/.test(h)) { done("not a bundle hash"); return }
+            fetchGameFile(ctx, "art/" + h.slice(0, 16) + ".hpk", "game_art", "game-art:" + h.slice(0, 16), done)
+        }
+    }
+    function fetchGameFile(ctx, relName, kind, taskKey, done) {
+        if (ctx.tabId !== root.activeNavTabId || ctx.navSeq !== root.activeNavSeq) { done("the page has changed"); return }
+        var rel = Logic.resolveRelativeSitePath(relName, ctx.path)
+        if (!rel) { done("no path for " + relName); return }
+        var task = {
+            kind: kind, key: taskKey, srcCid: "", srcPath: rel, tabId: ctx.tabId, navSeq: ctx.navSeq,
+            onBytes: function(b) { done(b) },
+            onFail: function(why) { done(why) }
+        }
+        if (ctx.manifest && ctx.manifest.files) {
+            var e = Logic.safeMapGet(ctx.manifest.files, rel)
+            if (!e || !e.cid) { done(rel + " is not in this site's manifest"); return }
+            if (!Logic.isEntryPinOk(e.cid, e.sha256)) { done(rel + " has no pinned SHA-256 hash"); return }
+            startAssetCidDownload(task, e.cid, e.sha256 || "")
+            return
+        }
+        if (ctx.rootList) {
+            var norm = Logic.normalizePath(rel)
+            if (!norm.ok) { done("no path for " + relName); return }
+            task.segments = norm.segments
+            task.trailingSlash = false
+            task.stepIndex = 0
+            task.depth = 0
+            stepAssetResolveTask(task, ctx.rootList)
+            return
+        }
+        done("this game was opened without its site listing, so its files cannot be found")
     }
 
     function navigateInActiveTab(rawUrl, recordHistory) {
@@ -4462,6 +4480,8 @@ Item {
             maxBytes = 256 * 1024
         } else if (extra.assetKind === "game_level") {
             maxBytes = 512 * 1024 // One level file of a split game (hpk.mjs LIMITS.maxLevelFileBytes)
+        } else if (extra.assetKind === "game_art") {
+            maxBytes = 2 * 1024 * 1024 // One art bundle of a split v3 game (hpk.mjs V3_CAPS.artBytes, the whole game's cap)
         } else if (extra.assetKind === "image" && Logic.isSvgPath(path)) {
             maxBytes = 64 * 1024
         }
@@ -5067,8 +5087,9 @@ Item {
 
         // The real hook. Verified bytes that start with "HPK1" are a game:
         // header flags 0 = a bundled pack (plays as one file), 1 = the art file of a split game (its levels
-        // are fetched by name from this same pinned listing as the player reaches them), 2 = one level
-        // file (a card says so). A card for the file stays under the player.
+        // are fetched by name from this same pinned listing as the player reaches them; a split v3 game file
+        // also has art/<sha16>.hpk bundles fetched the same way), 2 = one level file, 4 = one art bundle
+        // (a card says so for both). A card for the file stays under the player.
         var gameKind = gameFileKind(allBytes)
         if (gameKind >= 0) {
             openGamePage(dl, allBytes, actualHash, pageSource, pageMeta, readerSiteInfo, gameKind)
@@ -5351,7 +5372,7 @@ Item {
         if (task && task.kind === "css") {
             onCssAssetFailed(task.tabId, task.navSeq, task.key)
         }
-        if (task && task.kind === "game_level" && typeof task.onFail === "function") {
+        if (task && (task.kind === "game_level" || task.kind === "game_art") && typeof task.onFail === "function") {
             task.onFail("not in this site's listing, not fetched, or it failed its SHA-256 check")
         }
         completePrefetchTask(task)
@@ -6057,7 +6078,7 @@ Item {
         }
         if (waiters.length === 0) return
 
-        if (kind === "game_level") { // A split game's level file, checked against its pin
+        if (kind === "game_level" || kind === "game_art") { // A split game's level file or art bundle, checked against its pin
             var levelBytes = allBytes instanceof Uint8Array ? allBytes : new Uint8Array(allBytes) // downloads arrive as plain arrays
             for (var gw = 0; gw < waiters.length; gw++) {
                 if (typeof waiters[gw].onBytes === "function") waiters[gw].onBytes(levelBytes)
@@ -10051,7 +10072,7 @@ Item {
                             var gp = root.gamePage
                             if (root.gameTestRoute === "page" && gp) { // a game opened as a page
                                 item.title = gp.title
-                                if (gp.split) { item.levelLoader = gp.loader; item.artBytes = gp.bytes }
+                                if (gp.split) { item.levelLoader = gp.loader; item.artLoader = gp.artLoader; item.artBytes = gp.bytes }
                                 else item.packBytes = gp.bytes
                             }
                             item.lookMemory = root.gameLooks

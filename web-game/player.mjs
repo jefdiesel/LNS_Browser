@@ -4,7 +4,9 @@
 //
 // The page (made by the gateway) says where the art file is: <main id="lns-game" data-art="/game.hpk">.
 // Levels are levels/<key>.hpk next to it, fetched as exits lead to them (world.mjs holds a step until the
-// level arrives). The gateway checks every file against the SHA-256 pinned in the name's listing.
+// level arrives). A split v3 game (PACK_FORMAT.md "Split packs v3") also has art/<sha16>.hpk bundles, all
+// fetched before the start level and checked against the full sha256 its game file lists. The gateway checks
+// every file against the SHA-256 pinned in the name's listing.
 //
 // Fixed 60 steps/s from a requestAnimationFrame accumulator, catch-up capped at 4 steps a frame.
 // The playfield is composed in JS into one RGBA buffer (Art.drawWorld + bufferSink, "mode B"), put into a
@@ -53,6 +55,15 @@ function levelLoader(key, done) {
         .then(function(b) { done(new Uint8Array(b)) }, function(e) { done("levels/" + k + ".hpk could not load: " + (e && e.message ? e.message : e)) })
 }
 
+/** Split v3: an art bundle by the sha256 its game file lists (art/<first 16 hex>.hpk next to the game file). */
+function artLoader(sha, done) {
+    const h = String(sha)
+    if (!/^[0-9a-f]{64}$/.test(h)) { done("not a bundle hash"); return }
+    fetch(folder + "art/" + h.slice(0, 16) + ".hpk", { credentials: "omit" })
+        .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
+        .then(function(b) { done(new Uint8Array(b)) }, function(e) { done(e && e.message ? e.message : String(e)) })
+}
+
 function newG(extra) {
     const o = {
         acc: 0, steps: 0, dropped: 0, ended: false, downFor: 0,
@@ -66,8 +77,25 @@ function newG(extra) {
 }
 
 function loadBytes(bytes) {
+    if (Hpk.fileVersion(bytes) === Hpk.HPK_VERSION_V3) { // split v3: fetch and check the art bundles first
+        p.loadingKey = "the game's art"
+        say("Loading the game's art…")
+        World.loadGame3(bytes, artLoader, function(r3) {
+            p.loadingKey = ""
+            if (!r3.ok) { fail("This game was refused: " + r3.why); return }
+            say("")
+            startSplit(r3.art, null)
+        })
+        return
+    }
+    startSplit(bytes, bytes)
+}
+
+/** A split game over its art (v2 art file bytes, or v3 art from World.loadGame3); packBytes: try a bundled pack if it is not one. */
+function startSplit(artInput, packBytes) {
+    const bytes = packBytes
     const art = Art.newArt()
-    const r = World.createGame(bytes, levelLoader, {
+    const r = World.createGame(artInput, levelLoader, {
         onLevel: function(game, i) { return Art.addLevelArt(art, game.pack, i, { maxPixels: 4 << 20 }) },
         onChange: function(game) { if (g && g.game === game) gameChanged() }
     })
@@ -78,6 +106,7 @@ function loadBytes(bytes) {
         gameChanged()
         return
     }
+    if (!bytes) { fail("This game was refused: " + r.why); return }
     // one file holding the whole game (a bundled pack)
     const pr = Hpk.openPack(bytes)
     if (!pr.ok) { fail("This game was refused: " + r.why); return }
@@ -116,7 +145,7 @@ function setupLooks() {
     const names = []
     if (P) for (let i = 0; i < P.list.length; i++) names.push(P.list[i].name)
     p.lookNames = names
-    p.gameId = g.split ? ("art:" + g.game.art.sha256.slice(0, 16)) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
+    p.gameId = g.split ? (g.game.art.v3 ? ("game:" + g.game.art.gameId) : ("art:" + g.game.art.sha256.slice(0, 16))) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
     let r = -1
     try { const v = localStorage.getItem(lookStoreKey()); if (v !== null && /^\d+$/.test(v)) r = Number(v) } catch (e) {}
     p.look = P ? ((r >= 0 && r < P.list.length) ? r : P.defaultLook) : -1

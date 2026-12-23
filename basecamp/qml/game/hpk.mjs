@@ -21,6 +21,13 @@
 
 export const HPK_VERSION = 2
 export const NONE = 0xFFFF
+/** Split packs v3 (art that grows, PACK_FORMAT.md "Split packs v3"): a game file, art bundles that are only ever
+ * added, and level files that import each picture by its picture hash instead of an index into one art file. */
+export const HPK_VERSION_V3 = 3
+export const FLAG_BUNDLE = 4
+export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024 }
+/** The picture hash's tag (its canonical bytes start with it). */
+export const PICTURE_TAG = "HPKP2"
 
 export const ENT_SPAWN = 0, ENT_GOAL = 1, ENT_COIN = 2, ENT_ENEMY = 3, ENT_PLATFORM = 4, ENT_HAZARD = 5, ENT_COLLECTIBLE = 6, ENT_EXIT = 7, ENT_ENTRY = 8, ENT_LIFE = 9, ENT_GROW = 10, ENT_POWER = 11
 /** Power-up kinds (entity a): 1 superjump .. 7 shield (hpk.h HPK_POWER_KINDS is one past the last). */
@@ -61,15 +68,20 @@ export const FLAG_ART = 1, FLAG_LEVEL = 2
 export const KEY_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export function isGameKey(k) { return typeof k === "string" && KEY_RE.test(k) }
 
-const TAGS = ["STRS", "PALS", "TILS", "SPRS", "LVLS", "AUDS", "META", "LNKS", "PLYR"]
-const S_STRS = 0, S_PALS = 1, S_TILS = 2, S_SPRS = 3, S_LVLS = 4, S_AUDS = 5, S_META = 6, S_LNKS = 7, S_PLYR = 8
-const REC_SIZE = [0, 4, 24, 32, 136, 16, 24, 8, 8]
-const MAX_COUNT = [0, LIMITS.maxPalettes, LIMITS.maxTilesets, LIMITS.maxSprites, LIMITS.maxLevels, LIMITS.maxAudio, LIMITS.maxMeta, 1, 1]
-// split files: the section counts each kind must have (-1 = any)
+const TAGS = ["STRS", "PALS", "TILS", "SPRS", "LVLS", "AUDS", "META", "LNKS", "PLYR", "IMPT"]
+const S_STRS = 0, S_PALS = 1, S_TILS = 2, S_SPRS = 3, S_LVLS = 4, S_AUDS = 5, S_META = 6, S_LNKS = 7, S_PLYR = 8, S_IMPT = 9
+const REC_SIZE = [0, 4, 24, 32, 136, 16, 24, 8, 8, 4]
+const MAX_COUNT = [0, LIMITS.maxPalettes, LIMITS.maxTilesets, LIMITS.maxSprites, LIMITS.maxLevels, LIMITS.maxAudio, LIMITS.maxMeta, 1, 1, 1]
+// split files: the section counts each kind must have (-1 = any, -2 = 0 or 1, -3 = at least 1)
 const SPLIT_COUNTS = {
     art: [-1, -1, 0, -1, 0, -1, 1, 1, 1],
-    level: [-1, 1, 1, 0, 1, 0, 1, 1, 0]
+    level: [-1, 1, 1, 0, 1, 0, 1, 1, 0],
+    game3: [-1, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+    bundle: [-1, -3, 0, -3, 0, 0, 1, 0, 0, 0],
+    level3: [-1, 1, 1, 0, 1, -2, 1, 1, 0, 1]
 }
+const V3_MODES = { game3: true, bundle: true, level3: true }
+const KIND_NAMES = { pack: "pack", art: "art", level: "level", game3: "game", bundle: "art bundle", level3: "level" }
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
 
@@ -82,6 +94,13 @@ export function asBytes(input) {
     if (input && input.buffer instanceof ArrayBuffer && typeof input.byteOffset === "number" && typeof input.byteLength === "number")
         return new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
     return null
+}
+
+/** The header's version (2 or 3 for the files this player reads), or -1 when the bytes are not HPK1. */
+export function fileVersion(input) {
+    const b = asBytes(input)
+    if (!b || b.length < 16 || b[0] !== 0x48 || b[1] !== 0x50 || b[2] !== 0x4B || b[3] !== 0x31) return -1
+    return b[4] | (b[5] << 8)
 }
 
 /** True when the bytes start with the HPK1 magic (cheap sniff before a full openPack). */
@@ -148,7 +167,14 @@ export function openArt(input) { return guarded("art file", input, "art", null) 
  * fetched as). { ok: true, file: { level, palette, tileset, exits, arrivals, meta, size, cells } } or { ok: false, why }.
  * file.level has openPack's level shape with tileset 0 (its own); sprite and music fields index the art.
  */
-export function openLevelFile(input, art, opts) { return guarded("level file", input, "level", { art: art, key: opts && opts.key }) }
+export function openLevelFile(input, art, opts) { return guarded("level file", input, art && art.v3 ? "level3" : "level", { art: art, key: opts && opts.key }) }
+
+/**
+ * The game file of a split v3 game: { ok: true, game: { bytes, size, sha256, startKey, gameId (32 hex), bundles
+ * (sha256 hex, load order), imports, looksRaw (PLYR strips as IMPT indices), meta } } or { ok: false, why }.
+ * assembleGame3(game, bundles) then makes the art object a split game plays from.
+ */
+export function openGame3(input) { return guarded("game file", input, "game3", null) }
 
 function guarded(what, input, mode, ctx) {
     try {
@@ -164,18 +190,23 @@ function parseUnsafe(input, mode, ctx) {
     if (!all) return fail("not bytes")
     if (all.length < 16) return fail("too short for a header")
     if (all.length > LIMITS.maxBytes) return fail((mode === "pack" ? "pack" : "file") + " larger than " + LIMITS.maxBytes + " bytes")
-    if (mode === "level" && all.length > LIMITS.maxLevelFileBytes) return fail("level file larger than 512 KB (" + all.length + " bytes)")
+    const v3 = V3_MODES[mode] === true
+    if ((mode === "level" || mode === "level3") && all.length > LIMITS.maxLevelFileBytes) return fail("level file larger than 512 KB (" + all.length + " bytes)")
     if (mode === "level" && (!ctx.art || !ctx.art.sha256)) return fail("no art file to check the level against")
+    if (mode === "level3" && (!ctx.art || !ctx.art.v3 || !ctx.art.pictureIndex)) return fail("no game to check the level against")
     if (all[0] !== 0x48 || all[1] !== 0x50 || all[2] !== 0x4B || all[3] !== 0x31) return fail("bad magic (not HPK1)")
     const R0 = makeReader(all)
     const version = R0.u16(4)
-    if (version !== HPK_VERSION) return fail("unsupported version " + version)
+    if (version !== (v3 ? HPK_VERSION_V3 : HPK_VERSION)) return fail("unsupported version " + version)
     const sectionCount = R0.u16(6)
     const fileSize = R0.u32(8)
     const flags = R0.u32(12)
     if (mode === "pack" && flags !== 0) return fail("part of a split game (header flags " + flags + ": 1 = art file, 2 = level file), not a bundled pack")
     if (mode === "art" && flags !== FLAG_ART) return fail("not the art file of a split game (header flags " + flags + ", want 1)")
     if (mode === "level" && flags !== FLAG_LEVEL) return fail("not a level file of a split game (header flags " + flags + ", want 2)")
+    if (mode === "game3" && flags !== FLAG_ART) return fail("not the game file of a split game (header flags " + flags + ", want 1)")
+    if (mode === "bundle" && flags !== FLAG_BUNDLE) return fail("not an art bundle (header flags " + flags + ", want 4)")
+    if (mode === "level3" && flags !== FLAG_LEVEL) return fail("not a level file of a split game (header flags " + flags + ", want 2)")
     if (fileSize > all.length) return fail("file_size " + fileSize + " beyond the " + all.length + " bytes given")
     if (fileSize < 16) return fail("file_size too small")
     const b = fileSize === all.length ? all : all.subarray(0, fileSize)
@@ -185,28 +216,34 @@ function parseUnsafe(input, mode, ctx) {
     const split = mode !== "pack"
 
     if (sectionCount > LIMITS.maxSections) return fail("too many sections (" + sectionCount + ")")
-    if (split && sectionCount !== 9) return fail("a split file has 9 sections, not " + sectionCount)
+    const nsec = v3 ? 10 : 9, lastSec = v3 ? S_IMPT : S_PLYR
+    if (split && sectionCount !== nsec) return fail("a split file has " + nsec + " sections, not " + sectionCount)
     if (!inb(16, sectionCount * 16)) return fail("section table out of range")
-    const sec = [null, null, null, null, null, null, null, null, null]
+    const sec = [null, null, null, null, null, null, null, null, null, null]
     for (let i = 0; i < sectionCount; i++) {
         const at = 16 + i * 16
         const off = R.u32(at + 4), len = R.u32(at + 8), count = R.u32(at + 12)
         if (!inb(off, len) || (off & 3)) return fail("section " + i + " out of range or misaligned")
         const tag = String.fromCharCode(b[at], b[at + 1], b[at + 2], b[at + 3])
         const k = TAGS.indexOf(tag)
-        if (split && k !== i) return fail("section " + i + " is " + JSON.stringify(tag) + ", want " + TAGS[i] + " (a split file's sections are STRS PALS TILS SPRS LVLS AUDS META LNKS PLYR)")
-        if (k >= 0 && (split || k !== S_LNKS)) sec[k] = { offset: off, size: len, count: count } // later entries win, as in hpk_open
+        if (split && k !== i) return fail("section " + i + " is " + JSON.stringify(tag) + ", want " + TAGS[i] + " (a split file's sections are " + TAGS.slice(0, nsec).join(" ") + ")")
+        if (k >= 0 && (split || k !== S_LNKS) && (v3 || k !== S_IMPT)) sec[k] = { offset: off, size: len, count: count } // later entries win, as in hpk_open
     }
-    for (let k = 0; k < (split ? 9 : 7); k++) if (!sec[k]) return fail("missing section " + TAGS[k])
+    for (let k = 0; k < (split ? nsec : 7); k++) if (!sec[k]) return fail("missing section " + TAGS[k])
     if (!sec[S_PLYR]) sec[S_PLYR] = { offset: 0, size: 0, count: 0 } // optional in a bundled pack
     if (split) {
-        const want = SPLIT_COUNTS[mode]
-        for (let k = 1; k < 9; k++) if (want[k] >= 0 && sec[k].count !== want[k]) return fail("a " + mode + " file has " + want[k] + " " + TAGS[k] + ", not " + sec[k].count)
+        const want = SPLIT_COUNTS[mode], kn = KIND_NAMES[mode]
+        for (let k = 1; k < nsec; k++) {
+            const c = sec[k].count
+            if (want[k] >= 0 && c !== want[k]) return fail("a " + kn + " file has " + want[k] + " " + TAGS[k] + ", not " + c)
+            if (want[k] === -2 && c > 1) return fail("a " + kn + " file has at most 1 " + TAGS[k] + ", not " + c)
+            if (want[k] === -3 && c < 1) return fail("a " + kn + " file has at least 1 " + TAGS[k])
+        }
     }
 
     // Item offset tables: every fixed-size record wholly inside its section, 4-aligned.
-    const items = [null, [], [], [], [], [], [], [], []]
-    for (let k = S_PALS; k <= S_PLYR; k++) {
+    const items = [null, [], [], [], [], [], [], [], [], []]
+    for (let k = S_PALS; k <= lastSec; k++) {
         if (k === S_LNKS && !split) continue
         const s = sec[k]
         if (s.count * 4 > s.size) return fail(TAGS[k] + " item table larger than its section")
@@ -233,6 +270,28 @@ function parseUnsafe(input, mode, ctx) {
         }
         strMemo[key] = res
         return res
+    }
+
+    // IMPT (v3 game and level files): the pictures the file draws, each by its picture hash
+    let imports = null
+    if (mode === "game3" || mode === "level3") {
+        const is = sec[S_IMPT], io = items[S_IMPT][0]
+        if (io < is.offset + 4) return fail("IMPT item inside its offset table")
+        const n = R.u32(io)
+        const cap = mode === "game3" ? V3_CAPS.gameImports : V3_CAPS.levelImports
+        if (n > cap) return fail("the " + KIND_NAMES[mode] + " file imports " + n + " pictures, more than " + cap)
+        if (io + 4 + 36 * n > is.offset + is.size) return fail("IMPT entries run past their section")
+        imports = []
+        for (let i = 0; i < n; i++) {
+            const at = io + 4 + 36 * i
+            const nameOff = R.u32(at + 32)
+            let name = null
+            if (nameOff !== 0) {
+                name = strAt(nameOff)
+                if (name === null) return fail("IMPT " + i + " name is not a string")
+            }
+            imports.push({ hash: hexOf(b, at, 32), name: name })
+        }
     }
 
     // PALS
@@ -286,11 +345,13 @@ function parseUnsafe(input, mode, ctx) {
         for (let f = 0; f < s.frames; f++) s.durations.push(R.u16(s.durationsOff + 2 * f))
         sprites.push(s)
     }
-    // a level file's sprite and music fields index its art file
-    const nspr = mode === "level" ? ctx.art.sprites.length : sprites.length
+    // a level file's sprite and music fields index its art file (v2) or its own IMPT and AUDS (v3)
+    const nspr = mode === "level" ? ctx.art.sprites.length : mode === "level3" ? imports.length : sprites.length
 
     // AUDS count is needed by the level checks
     const naud = mode === "level" ? ctx.art.audio.length : items[S_AUDS].length
+    // player strips are always set (0xFFFF refused in v2 and v3 alike)
+    const badPlayer = function(v) { return v >= nspr }
 
     // LVLS
     const levels = []
@@ -322,8 +383,8 @@ function parseUnsafe(input, mode, ctx) {
         L.name = strAt(L.nameOff); L.biome = strAt(L.biomeOff); L.key = strAt(L.keyOff)
         if (L.name === null || L.biome === null || L.key === null) return fail("level " + i + " name, biome or key is not a string")
         if ((L.background !== NONE && L.background >= nspr) || (L.music !== NONE && L.music >= naud)) return fail("level " + i + " bad background or music" + (split ? " (index past the art file's " + nspr + " sprites / " + naud + " songs)" : ""))
-        if (L.playerIdle >= nspr || L.playerWalk >= nspr || L.playerJump >= nspr) return fail("level " + i + " bad player sprite" + (split ? " (index past the art file's " + nspr + " sprites)" : ""))
-        if (mode === "level") {
+        if (badPlayer(L.playerIdle) || badPlayer(L.playerWalk) || badPlayer(L.playerJump)) return fail("level " + i + " bad player sprite" + (split ? " (index past the " + (v3 ? "level's " + nspr + " imports" : "art file's " + nspr + " sprites") + ")" : ""))
+        if (mode === "level" || mode === "level3") {
             if (!isGameKey(L.key)) return fail("level key " + JSON.stringify(L.key) + " is not a game key (" + KEY_RE.source + ")")
             if (L.key !== ctx.key) return fail("this is level " + JSON.stringify(L.key) + ", not the " + JSON.stringify(String(ctx.key)) + " that was asked for (wrong key)")
         }
@@ -365,7 +426,7 @@ function parseUnsafe(input, mode, ctx) {
             if ((ent.sprite !== NONE && ent.sprite >= nspr) || (ent.sprite2 !== NONE && ent.sprite2 >= nspr)) return fail("level " + i + " entity " + k + " bad sprite" + (split ? " (index past the art file's " + nspr + " sprites)" : ""))
             if (ent.type === ENT_PLATFORM && (ent.a < 0 || ent.b < 0 || ent.a + ent.b > L.pointCount)) return fail("level " + i + " entity " + k + " platform path out of range")
             if (mode === "pack" && ent.type === ENT_EXIT && (ent.a < -1 || ent.a >= nlvl)) return fail("level " + i + " entity " + k + " exit to a missing level")
-            if (mode === "level" && ent.type === ENT_EXIT && (ent.a !== -1 || ent.b !== -1)) return fail("exit entity " + k + " carries a level index (a " + ent.a + ", b " + ent.b + "); a level file links exits by name only (LNKS)")
+            if ((mode === "level" || mode === "level3") && ent.type === ENT_EXIT && (ent.a !== -1 || ent.b !== -1)) return fail("exit entity " + k + " carries a level index (a " + ent.a + ", b " + ent.b + "); a level file links exits by name only (LNKS)")
             L.entities.push(ent)
         }
         L.points = []
@@ -383,6 +444,21 @@ function parseUnsafe(input, mode, ctx) {
             const tt = t.entities[e.b].type
             if (tt !== ENT_SPAWN && tt !== ENT_ENTRY) return fail("level " + i + " exit " + k + " arrives at an entity that is not a spawn or entry")
         }
+    }
+
+    // v3 level: every import must be one of the game's pictures; art fields then index the game's sprite list
+    if (mode === "level3") {
+        const map = []
+        for (let i = 0; i < imports.length; i++) {
+            const gi = ctx.art.pictureIndex[imports[i].hash]
+            if (gi === undefined) return fail("needs a picture this game doesn't have: " + shownImport(imports[i]))
+            map.push(gi)
+        }
+        const m = function(v) { return v === NONE ? NONE : map[v] }
+        const L = levels[0]
+        L.background = m(L.background); L.playerIdle = m(L.playerIdle); L.playerWalk = m(L.playerWalk); L.playerJump = m(L.playerJump)
+        for (let k = 0; k < L.entities.length; k++) { L.entities[k].sprite = m(L.entities[k].sprite); L.entities[k].sprite2 = m(L.entities[k].sprite2) }
+        L.music = NONE // its own song (AUDS); this player plays no sound
     }
 
     // PLYR (optional): the game's characters (hpk.h hpk_looks): u16 look_count, power_count, default_look, reserved,
@@ -404,7 +480,8 @@ function parseUnsafe(input, mode, ctx) {
             const rows = []
             for (let r = 0; r < powerCount; r++) {
                 const st = [R.u16(c + 4 + 6 * r), R.u16(c + 6 + 6 * r), R.u16(c + 8 + 6 * r)]
-                for (let k = 0; k < 3; k++) if (st[k] >= sprites.length) return fail("PLYR look " + i + " strip past the " + sprites.length + " sprites")
+                const nst = mode === "game3" ? imports.length : sprites.length
+                for (let k = 0; k < 3; k++) if (st[k] >= nst) return fail("PLYR look " + i + " strip past the " + nst + (mode === "game3" ? " imports" : " sprites"))
                 rows.push(st)
             }
             list.push({ name: name, rows: rows })
@@ -452,10 +529,37 @@ function parseUnsafe(input, mode, ctx) {
         }
     }
 
+    if (mode === "bundle") return { ok: true, bundle: { bytes: b, size: size, palettes: palettes, sprites: sprites, meta: meta } }
+
     // LNKS (split files): one record, its tables inside the section
     const ls = sec[S_LNKS], lo = items[S_LNKS][0]
     const inLnks = function(off, len) { return off >= ls.offset && len >= 0 && off + len <= ls.offset + ls.size && (off & 3) === 0 }
     const kind = R.u32(lo)
+    if (mode === "game3") {
+        if (kind !== 1) return fail("LNKS record kind " + kind + ", a game file has kind 1")
+        if (!inLnks(lo, 32)) return fail("LNKS game record out of range")
+        const startKey = strAt(R.u32(lo + 4))
+        if (startKey === null) return fail("LNKS start key is not a string")
+        if (!isGameKey(startKey)) return fail("start key " + JSON.stringify(startKey) + " is not a game key (" + KEY_RE.source + ")")
+        const nb = R.u32(lo + 24), bo = R.u32(lo + 28)
+        if (nb > V3_CAPS.bundles) return fail("the game lists " + nb + " art bundles, more than " + V3_CAPS.bundles)
+        if (!inLnks(bo, 32 * nb)) return fail("LNKS bundle list out of range (" + nb + " bundles)")
+        const bundles = [], seenB = {}
+        for (let k = 0; k < nb; k++) {
+            const h = hexOf(b, bo + 32 * k, 32)
+            if (seenB[h]) return fail("art bundle " + h.slice(0, 16) + " is listed twice")
+            seenB[h] = true
+            bundles.push(h)
+        }
+        if (!looks) return fail("a game file has the characters (PLYR)")
+        return {
+            ok: true,
+            game: {
+                bytes: b, size: size, version: version, flags: flags, sha256: sha256Hex(b), startKey: startKey,
+                gameId: hexOf(b, lo + 8, 16), bundles: bundles, imports: imports, looksRaw: looks, meta: meta
+            }
+        }
+    }
     if (mode === "art") {
         if (kind !== 1) return fail("LNKS record kind " + kind + ", an art file has kind 1")
         const startKey = strAt(R.u32(lo + 4))
@@ -471,12 +575,17 @@ function parseUnsafe(input, mode, ctx) {
         }
     }
     if (kind !== 2) return fail("LNKS record kind " + kind + ", a level file has kind 2")
-    if (!inLnks(lo, 52)) return fail("LNKS level record out of range")
-    let artSha = ""
-    for (let k = 0; k < 32; k++) artSha += (b[lo + 4 + k] < 16 ? "0" : "") + b[lo + 4 + k].toString(16)
-    if (artSha !== ctx.art.sha256) return fail("made for another art file (its art sha256 " + artSha.slice(0, 16) + "…, this game's " + ctx.art.sha256.slice(0, 16) + "…)")
+    let tbl = 36 // v2: kind, art sha256 (pin), then the tables; v3: kind, then the tables (no art pin)
+    if (mode === "level3") {
+        if (!inLnks(lo, 20)) return fail("LNKS level record out of range")
+        tbl = 4
+    } else {
+        if (!inLnks(lo, 52)) return fail("LNKS level record out of range")
+        const artSha = hexOf(b, lo + 4, 32)
+        if (artSha !== ctx.art.sha256) return fail("made for another art file (its art sha256 " + artSha.slice(0, 16) + "…, this game's " + ctx.art.sha256.slice(0, 16) + "…)")
+    }
     const L0 = levels[0], nent = L0.entities.length
-    const exitCount = R.u32(lo + 36), exitsOff = R.u32(lo + 40), arrivalCount = R.u32(lo + 44), arrivalsOff = R.u32(lo + 48)
+    const exitCount = R.u32(lo + tbl), exitsOff = R.u32(lo + tbl + 4), arrivalCount = R.u32(lo + tbl + 8), arrivalsOff = R.u32(lo + tbl + 12)
     if (exitCount > nent || !inLnks(exitsOff, 12 * exitCount)) return fail("LNKS exit table out of range (" + exitCount + " exits)")
     if (arrivalCount > nent || !inLnks(arrivalsOff, 8 * arrivalCount)) return fail("LNKS arrival table out of range (" + arrivalCount + " arrivals)")
     const exits = [], exitSeen = {}
@@ -503,6 +612,132 @@ function parseUnsafe(input, mode, ctx) {
         file: {
             bytes: b, size: size, level: L0, palette: palettes[0], tileset: tilesets[0],
             exits: exits, arrivals: arrivals, meta: meta, cells: cellsTotal, entities: nent
+        }
+    }
+}
+
+function hexOf(b, off, n) {
+    let h = ""
+    for (let k = 0; k < n; k++) h += (b[off + k] < 16 ? "0" : "") + b[off + k].toString(16)
+    return h
+}
+
+/** An import's name for a message: at most 80 characters, no control or direction characters (it comes from the file). */
+function shownImport(imp) {
+    if (imp.name === null) return "picture " + imp.hash.slice(0, 16) + "…"
+    let out = ""
+    for (let i = 0; i < imp.name.length && out.length < 80; i++) {
+        const c = imp.name.charCodeAt(i)
+        if (c < 32 || (c >= 0x7F && c < 0xA0) || c === 0x200E || c === 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) continue
+        out += imp.name.charAt(i)
+    }
+    return out || ("picture " + imp.hash.slice(0, 16) + "…")
+}
+
+// ---------------------------------------------------------------- split v3: picture hash, assembling the art
+
+/**
+ * The canonical bytes of one sprite set (PACK_FORMAT.md "Picture hash"): what decides what is drawn, nothing that
+ * depends on the file it sits in (no name, offsets or palette index). Little-endian, no padding:
+ *   tag, frame_w u16, frame_h u16, frame_count u16, bpp u8, flags u8, box_x i16, box_y i16, box_w u16, box_h u16,
+ *   durations u16[frame_count], palette_count u16 (clamped to 1 << bpp), palette RGB565 u16[1 << bpp] (entry 0 and
+ *   entries past the count are 0: those indices draw transparent), pixels.
+ */
+export function pictureBytes(s, palettes) {
+    const p = palettes[s.palette], pb = p.bytes
+    const nent = 1 << s.bpp, pix = s.frames * s.frameBytes
+    const out = new Uint8Array(PICTURE_TAG.length + 16 + 2 * s.frames + 2 + 2 * nent + pix)
+    let o = 0
+    const u8 = function(v) { out[o++] = v & 255 }
+    const u16 = function(v) { out[o++] = v & 255; out[o++] = (v >> 8) & 255 }
+    for (let i = 0; i < PICTURE_TAG.length; i++) u8(PICTURE_TAG.charCodeAt(i))
+    u16(s.frameW); u16(s.frameH); u16(s.frames); u8(s.bpp); u8(s.flags)
+    u16(s.boxX); u16(s.boxY); u16(s.boxW); u16(s.boxH)
+    for (let f = 0; f < s.frames; f++) u16(s.durations[f])
+    u16(Math.min(p.count, nent))
+    for (let i = 0; i < nent; i++) u16(i > 0 && i < p.count ? (pb[p.off + 4 + 2 * i] | (pb[p.off + 5 + 2 * i] << 8)) : 0)
+    out.set(s.bytes.subarray(s.pixelsOff, s.pixelsOff + pix), o)
+    return out
+}
+export function pictureHash(s, palettes) { return sha256Hex(pictureBytes(s, palettes)) }
+
+function sameBytes(a, c) {
+    if (a.length !== c.length) return false
+    for (let i = 0; i < a.length; i++) if (a[i] !== c[i]) return false
+    return true
+}
+
+/**
+ * Split v3: the game file (openGame3(...).game) and its bundles' bytes, in the game record's order, as the art
+ * object world.mjs and art.mjs play from: sprites = every distinct picture (a hash seen twice must be the same
+ * picture; the first wins), palettes = the bundles' palettes, looks = the characters resolved to sprite indices,
+ * pictureIndex: picture hash -> sprite index (level files resolve their imports through it).
+ * Refuses: a bundle that does not match its sha256, more than V3_CAPS.artBytes in the game file and bundles
+ * (checked as each bundle is added, before hashing it), a picture the characters need that no bundle holds.
+ * { ok: true, art } or { ok: false, why }.
+ */
+export function assembleGame3(game, bundleBytes) {
+    try {
+        return assembleUnsafe(game, bundleBytes)
+    } catch (e) {
+        return fail("the game's art could not be read: " + (e && e.message ? e.message : String(e)))
+    }
+}
+
+function assembleUnsafe(game, list) {
+    if (!game || !game.bundles || !list || list.length !== game.bundles.length) return fail("the game's art bundles are not all here")
+    let total = game.size
+    const palettes = [], sprites = [], index = Object.create(null)
+    for (let i = 0; i < list.length; i++) {
+        const sha = game.bundles[i], file = "art/" + sha.slice(0, 16) + ".hpk"
+        const bytes = asBytes(list[i])
+        if (!bytes) return fail(file + " is not bytes")
+        total += bytes.length
+        if (total > V3_CAPS.artBytes) return fail("the game file and its art bundles hold more than " + V3_CAPS.artBytes + " bytes")
+        if (sha256Hex(bytes) !== sha) return fail(file + " does not match its sha256 in game.hpk")
+        const r = guarded(file, bytes, "bundle", null)
+        if (!r.ok) return fail(file + ": " + r.why)
+        const B = r.bundle, base = palettes.length
+        if (base + B.palettes.length > LIMITS.maxPalettes) return fail("the game's art has more than " + LIMITS.maxPalettes + " palettes")
+        for (let k = 0; k < B.palettes.length; k++) palettes.push(B.palettes[k])
+        for (let k = 0; k < B.sprites.length; k++) {
+            const s = B.sprites[k]
+            const canon = pictureBytes(s, B.palettes)
+            const h = sha256Hex(canon)
+            if (index[h] !== undefined) {
+                if (!sameBytes(pictureBytes(sprites[index[h]], palettes), canon)) return fail("picture " + h.slice(0, 16) + "… is two different pictures")
+                continue // the first wins
+            }
+            if (sprites.length >= LIMITS.maxSprites) return fail("the game's art has more than " + LIMITS.maxSprites + " pictures")
+            const c = Object.assign({}, s)
+            c.palette = s.palette + base
+            index[h] = sprites.length
+            sprites.push(c)
+        }
+    }
+    const chars = []
+    for (let i = 0; i < game.imports.length; i++) {
+        const gi = index[game.imports[i].hash]
+        if (gi === undefined) return fail("game.hpk needs a picture its art bundles don't have: " + shownImport(game.imports[i]))
+        chars.push(gi)
+    }
+    const L = game.looksRaw, list2 = []
+    for (let i = 0; i < L.list.length; i++) {
+        const rows = []
+        for (let r = 0; r < L.list[i].rows.length; r++) {
+            const st = L.list[i].rows[r]
+            rows.push([chars[st[0]], chars[st[1]], chars[st[2]]])
+        }
+        list2.push({ name: L.list[i].name, rows: rows })
+    }
+    return {
+        ok: true,
+        art: {
+            v3: true, bytes: game.bytes, size: total, version: game.version, flags: game.flags, sha256: game.sha256,
+            gameId: game.gameId, startKey: game.startKey, bundles: game.bundles.slice(),
+            palettes: palettes, tilesets: [], sprites: sprites, levels: [], audio: [], meta: game.meta,
+            looks: { defaultLook: L.defaultLook, powerCount: L.powerCount, list: list2 },
+            pictureIndex: index, _pal: []
         }
     }
 }
