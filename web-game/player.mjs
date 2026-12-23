@@ -225,6 +225,8 @@ const SFX_GAIN = { sfx_jump: 0.35 }
 // only these are ever rendered (a pack may list others), each cut to SFX_MAX_SECONDS
 const SFX_NAMES = ["sfx_coin", "sfx_jump", "sfx_player_death", "sfx_guy_death", "sfx_bird_death", "sfx_target_teleport", "sfx_victory"]
 const SFX_MAX_SECONDS = 8
+// the original game starts its death sound at the second step (players of it know five notes, not six)
+const SFX_SKIP_STEPS = { sfx_player_death: 1 }
 try { music.on = localStorage.getItem("lns-game-music") !== "0" } catch (e) {}
 /** On a key or tap (a user gesture): make the audio context once, then play what should be playing. */
 function musicUnlock() {
@@ -261,12 +263,13 @@ function sfxPrepare() {
         if (ps.ok && ps.score.steps * 15 / ps.score.bpm > SFX_MAX_SECONDS) continue // 16th notes: 60 / bpm / 4 s each
         const r = ps.ok ? Score.renderScore(ps.score, rate) : null
         if (!r || !r.ok) continue
+        const start = Math.min(r.samples.length, Math.round((SFX_SKIP_STEPS[name] || 0) * 15 * rate / ps.score.bpm))
         let end = r.samples.length
-        while (end > 0 && Math.abs(r.samples[end - 1]) < 1e-4) end--
-        if (end === 0) continue
+        while (end > start && Math.abs(r.samples[end - 1]) < 1e-4) end--
+        if (end === start) continue
         end = Math.min(r.samples.length, end + Math.round(rate * 0.01))
-        const buf = music.ctx.createBuffer(1, end, rate)
-        buf.copyToChannel(r.samples.subarray(0, end), 0)
+        const buf = music.ctx.createBuffer(1, end - start, rate)
+        buf.copyToChannel(r.samples.subarray(start, end), 0)
         music.sfx[name] = buf
     }
 }
