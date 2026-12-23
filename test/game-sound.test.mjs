@@ -111,6 +111,22 @@ test("a v3 game file carries sound effects by name; a song or too many are refus
   assert.equal(big.ok, false); assert.match(big.why, /larger than 4096/)
 })
 
+test("the game's own fixtures: effects opens with the seven, game-song is refused, names follow the rule", () => {
+  const files = T3.fixtureFiles("effects"), r = load3(files)
+  assert.ok(r.ok, r.why)
+  assert.deepEqual(Object.keys(Hpk.effectScores(r.art)).sort(),
+    ["sfx_bird_death", "sfx_coin", "sfx_guy_death", "sfx_jump", "sfx_player_death", "sfx_target_teleport", "sfx_victory"])
+  for (const [n, b] of Object.entries(Hpk.effectScores(r.art))) assert.ok(Score.parseScore(b).ok, n + " parses")
+  const ok = T3.fixtureFiles("ok")
+  for (const f of Object.keys(ok)) if (f !== "game.hpk") assert.equal(sha(files[f]), sha(ok[f]), f + " is the same file as in ok")
+  const song = load3(T3.fixtureFiles("game-song"))
+  assert.equal(song.ok, false); assert.match(song.why, /kind 0/)
+  for (const bad of ["sfx_coin", "audio/effects/", "audio/effects/Coin", "audio/effects/a b", "audio/effects/" + "x".repeat(65), "audio/songs/x"]) {
+    const g = load3(ok, withSounds(ok["game.hpk"], [fx(bad, COIN)]))
+    assert.equal(g.ok, false, bad); assert.match(g.why, /named/)
+  }
+})
+
 test("each level's song: v3 levels carry their own, v2 levels index the art file", () => {
   const files = T3.fixtureFiles("ok"), r = load3(files)
   let checked = 0, withSong = 0

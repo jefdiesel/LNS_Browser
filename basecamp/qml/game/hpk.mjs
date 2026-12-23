@@ -28,6 +28,7 @@ export const FLAG_BUNDLE = 4
 export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024, gameEffects: 32, effectBytes: 4096 }
 /** AUDS kinds: 0 a song score, 1 a sound effect score (named audio/effects/<name>). */
 export const AUD_SONG = 0, AUD_EFFECT = 1
+const EFFECT_NAME_RE = /^audio\/effects\/[a-z0-9_.-]{1,64}$/
 /** The picture hash's tag (its canonical bytes start with it). */
 export const PICTURE_TAG = "HPKP2"
 
@@ -506,6 +507,7 @@ function parseUnsafe(input, mode, ctx) {
         for (let i = 0; i < audio.length; i++) {
             if (audio[i].kind !== AUD_EFFECT) return fail("a game file's sound " + i + " is kind " + audio[i].kind + "; a game file holds sound effects (kind 1) only")
             if (audio[i].size > V3_CAPS.effectBytes) return fail("sound effect " + i + " is larger than " + V3_CAPS.effectBytes + " bytes")
+            if (!EFFECT_NAME_RE.test(audio[i].name)) return fail("sound effect " + i + " is named " + JSON.stringify(audio[i].name).slice(0, 80) + ", not audio/effects/<a-z 0-9 _ . ->")
         }
     }
     if (mode === "level3") { // a v3 level carries its own song

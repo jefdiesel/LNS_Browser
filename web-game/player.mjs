@@ -279,7 +279,7 @@ function sfxNote(ws, level, alive0) {
     if (ev & Sim.EV_DIE) music.pending.sfx_player_death = true
     if (ev & Sim.EV_WIN) music.pending.sfx_victory = true
     if (ev & Sim.EV_EXIT) music.pending.sfx_target_teleport = true
-    if (ev & Sim.EV_JUMP) music.pending.sfx_jump = true
+    if ((ev & Sim.EV_JUMP) && !(ev & Sim.EV_STOMP)) music.pending.sfx_jump = true // a stomp's bounce gets only the squish
     if (ev & Sim.EV_STOMP) {
         let bird = false
         const L = g.pack.levels[level]

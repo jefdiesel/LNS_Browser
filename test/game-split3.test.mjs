@@ -74,7 +74,7 @@ function coinArt(g, key) {
 
 test("testsplit3.mjs: every embedded fixture file matches its SPLIT.txt (sha256 and size)", () => {
   const names = Object.keys(T3.FIXTURES)
-  assert.deepEqual(names, ["bad-bundle-sha", "bundle-listed-twice", "level-no-player", "level-over-imports", "missing-picture", "ok", "over-cap-bundles", "over-cap-bytes", "two-bundles"])
+  assert.deepEqual(names, ["bad-bundle-sha", "bundle-listed-twice", "effects", "game-song", "level-no-player", "level-over-imports", "missing-picture", "ok", "over-cap-bundles", "over-cap-bytes", "two-bundles"])
   for (const n of names) {
     const files = T3.fixtureFiles(n)
     for (const f of T3.FIXTURES[n].files) {
@@ -167,8 +167,9 @@ test("v3 characters: every look (all power rows) draws as in v2; the power-up HU
 
 // ---------------------------------------------------------------- 3: refusals
 
-test("v3 refusals at open: bad bundle sha, 65 bundles, over 2 MiB, a bundle listed twice", () => {
+test("v3 refusals at open: bad bundle sha, 65 bundles, over 2 MiB, a bundle listed twice, a song in the game file", () => {
   const cases = {
+    "game-song": /kind 0; a game file holds sound effects \(kind 1\) only/,
     "bad-bundle-sha": /art\/5949f7c5c5b45e1d\.hpk does not match its sha256 in game\.hpk/,
     "over-cap-bundles": /65 art bundles, more than 64/,
     "over-cap-bytes": /more than 2097152 bytes/,

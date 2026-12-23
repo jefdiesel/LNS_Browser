@@ -4,11 +4,12 @@
 //   pattern: one character per 16th note; 0-9a-z = semitones above baseMidi, "_" holds, "." rests
 //   wave: 1 saw, 2 triangle, 3 sine, 4 pulse 25 %, anything else square
 //   drums: one hex digit per step, bits 1 kick, 2 snare, 4 hat
-//   mix: optional channel levels (master, lead, bass, kick, snare, hat), 0..4
+//   mix: optional levels 0..4: master; kick, snare, hat; a voice's own level is bass for a saw, danger for a pulse,
+//        lead for voice 0, else voice<N> (voice1, voice2, ...)
 // Pure functions, plain ES2016 (Qt's V4 can load it too). Same score and rate -> the same samples on every machine.
 
 export const SCORE_LIMITS = { textBytes: 4096, minBpm: 30, maxBpm: 2000, maxBars: 32, maxVoices: 8, maxSamples: 4 * 1024 * 1024 }
-const MIX_KEYS = ["master", "lead", "bass", "kick", "snare", "hat"]
+const MIX_KEYS = ["master", "lead", "bass", "danger", "kick", "snare", "hat", "voice1", "voice2", "voice3", "voice4", "voice5", "voice6", "voice7"]
 
 function digit(c) {
     const k = c.charCodeAt(0)
@@ -63,7 +64,8 @@ export function parseScore(input) {
         drums = j.drums.toLowerCase().slice(0, steps)
         while (drums.length < steps) drums += "0"
     }
-    const mix = { master: 1, lead: 1, bass: 1, kick: 1, snare: 1, hat: 1 }
+    const mix = {}
+    for (let k = 0; k < MIX_KEYS.length; k++) mix[MIX_KEYS[k]] = 1
     if (j.mix !== undefined) {
         if (!j.mix || typeof j.mix !== "object" || Array.isArray(j.mix)) return { ok: false, why: "mix is not an object" }
         for (let k = 0; k < MIX_KEYS.length; k++) {
@@ -113,7 +115,7 @@ export function renderScore(score, rate) {
     const attack = Math.round(r * 0.004), release = Math.round(r * 0.03)
     for (let v = 0; v < score.voices.length; v++) {
         const voice = score.voices[v]
-        const level = voice.gain * (v === 1 ? mix.bass : mix.lead)
+        const level = voice.gain * (voice.wave === 1 ? mix.bass : voice.wave === 4 ? mix.danger : v === 0 ? mix.lead : mix["voice" + v])
         if (level <= 0) continue
         const notes = voiceNotes(voice, score.steps)
         for (let n = 0; n < notes.length; n++) {
