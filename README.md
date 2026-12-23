@@ -96,11 +96,12 @@ names set-text <name> chunk.program <program_id>
 - Supported types: HTML (rendered through the same zero-JS LNS Static Profile v1 sanitizer, with `<img src="lezchunk:<handle>">` images), PNG/JPEG/GIF/WebP, SVG, `text/plain`, and a verified **Save to Downloads** card for any other MIME type.
 - Browser limits: stored and original size `<= 8 MiB`, at most `128` pieces per page view, and at most `4` concurrent RPC calls. On any check failure, the browser displays **"This file failed its check on LEZ"** and renders zero file bytes.
 
-## Games (`lns_browser` 0.6.0)
+## Games (`lns_browser` 0.6.1)
 
 A name's site can hold a side-scroller game. LNS Browser plays it in its built-in player; nothing from the site runs.
 
 - A game is data: one art file (`game.hpk`, tiles, sprites, characters) and one small file per level (`levels/<key>.hpk`). A level's exit names the next level, and the browser fetches that file from the same site listing when the player gets close, checked against the listing's SHA-256 like any other file. Packs of the HPK1 format are read by `basecamp/qml/game/hpk.mjs`, which refuses anything outside its limits.
+- Art that grows (0.6.1, split v3): a game file (`game.hpk`) can list art bundles (`art/<first 16 hex of the sha256>.hpk`) that are only ever added, and each level imports its pictures by a hash of the picture itself. A new coin, character or trait ships as one new bundle; old level files keep working unchanged, and the remembered character pick stays with the game. Every bundle is checked against the full sha256 the game file lists, at most 64 bundles and 2 MiB of art in all. Games made for 0.6.0 play as before.
 - The engine (`sim.mjs`, `world.mjs`) and the drawing (`art.mjs`) are part of the browser: fixed 60 steps a second, integer maths, the same result on every machine (the tests replay recorded runs and compare a hash every few hundred steps).
 - Opening a name whose folder index is a game file opens the player. Keys: ←/→ or A/D move, Space/↑/W jump, P pause, C characters, R start over after a run, Esc close.
 - Example: `lns://manings` (three levels, ten characters, The Manings art, CC0). The same game plays in any web browser at `https://manings.lnsweb.online/`: the gateway serves `web-game/player.mjs` over the same engine files.
