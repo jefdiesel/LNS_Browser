@@ -11,11 +11,16 @@
 // Fixed 60 steps/s from a requestAnimationFrame accumulator, catch-up capped at 4 steps a frame.
 // The playfield is composed in JS into one RGBA buffer (Art.drawWorld + bufferSink, "mode B"), put into a
 // 320x192 canvas, then drawn scaled by a whole number with no smoothing. HUD text is drawn at full size.
-// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · C characters · R start over (after a run).
+// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · C characters · M music · R start over (after a run).
+// Sound: each level's song (its score, rendered by score.mjs into one loop) and the pack's sound effects
+// (audio/effects/sfx_*: coin, stomp, death, win, exit, jump) on the sim's per-step events, from the first key
+// or tap on (browsers allow sound only after one); M turns all sound off and on, remembered in this browser.
+// A pack without effects or songs is silent.
 import * as Hpk from "./hpk.mjs"
 import * as Sim from "./sim.mjs"
 import * as Art from "./art.mjs"
 import * as World from "./world.mjs"
+import * as Score from "./score.mjs"
 
 const W = Art.SCREEN_W, H = Art.SCREEN_H, PH = Art.PLAY_H, HH = Art.HUD_H
 const STEP_MS = 1000 / 60, MAX_CATCH_UP = 4, RETRY_FRAMES = Sim.RETRY_FRAMES
@@ -210,7 +215,135 @@ function continueGame(mode) {
     syncState()
     dirty = true
 }
-function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = true }
+function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = true; musicUpdate() }
+
+// ------------------------------------------------------------------ music
+
+const music = { ctx: null, gain: null, src: null, key: "", buffers: {}, on: true, sfxPack: null, sfx: {}, pending: {} }
+// which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
+const SFX_GAIN = { sfx_jump: 0.35 }
+// only these are ever rendered (a pack may list others), each cut to SFX_MAX_SECONDS
+const SFX_NAMES = ["sfx_coin", "sfx_jump", "sfx_player_death", "sfx_guy_death", "sfx_bird_death", "sfx_target_teleport", "sfx_victory"]
+const SFX_MAX_SECONDS = 8
+try { music.on = localStorage.getItem("lns-game-music") !== "0" } catch (e) {}
+/** On a key or tap (a user gesture): make the audio context once, then play what should be playing. */
+function musicUnlock() {
+    if (!music.ctx && music.on) {
+        const AC = window.AudioContext || window.webkitAudioContext
+        if (!AC) return
+        try {
+            music.ctx = new AC()
+            music.gain = music.ctx.createGain()
+            music.gain.gain.value = 0.5
+            music.gain.connect(music.ctx.destination)
+        } catch (e) { music.ctx = null; return }
+    }
+    if (music.ctx && music.ctx.state === "suspended") music.ctx.resume()
+    musicUpdate()
+}
+function currentSong() {
+    if (!g || !g.world.s || !p.loaded) return null
+    const lv = g.pack.levels[g.world.level]
+    const b = Hpk.levelSong(g.pack, lv)
+    return b ? { key: g.world.level + ":" + b.length, bytes: b } : null
+}
+/** The pack's effects as audio buffers (rendered once per pack; trailing silence trimmed). */
+function sfxPrepare() {
+    if (!music.ctx || !g || music.sfxPack === g.pack) return
+    music.sfxPack = g.pack
+    music.sfx = {}
+    const scores = Hpk.effectScores(g.pack)
+    const rate = Math.min(48000, music.ctx.sampleRate)
+    for (let n = 0; n < SFX_NAMES.length; n++) {
+        const name = SFX_NAMES[n]
+        if (!Object.prototype.hasOwnProperty.call(scores, name)) continue
+        const ps = Score.parseScore(scores[name])
+        if (ps.ok && ps.score.steps * 15 / ps.score.bpm > SFX_MAX_SECONDS) continue // 16th notes: 60 / bpm / 4 s each
+        const r = ps.ok ? Score.renderScore(ps.score, rate) : null
+        if (!r || !r.ok) continue
+        let end = r.samples.length
+        while (end > 0 && Math.abs(r.samples[end - 1]) < 1e-4) end--
+        if (end === 0) continue
+        end = Math.min(r.samples.length, end + Math.round(rate * 0.01))
+        const buf = music.ctx.createBuffer(1, end, rate)
+        buf.copyToChannel(r.samples.subarray(0, end), 0)
+        music.sfx[name] = buf
+    }
+}
+/** After a step: the events it raised, as effects to play this frame. alive0: the movers' alive flags before the step. */
+function sfxNote(ws, level, alive0) {
+    if (!music.ctx || !music.on || !ws) return
+    const ev = ws.events
+    if (!ev) return
+    if (ev & (Sim.EV_COIN | Sim.EV_ITEM)) music.pending.sfx_coin = true
+    if (ev & Sim.EV_DIE) music.pending.sfx_player_death = true
+    if (ev & Sim.EV_WIN) music.pending.sfx_victory = true
+    if (ev & Sim.EV_EXIT) music.pending.sfx_target_teleport = true
+    if (ev & Sim.EV_JUMP) music.pending.sfx_jump = true
+    if (ev & Sim.EV_STOMP) {
+        let bird = false
+        const L = g.pack.levels[level]
+        if (alive0 && L) for (let i = 0; i < ws.movers.length && i < alive0.length; i++) {
+            if (alive0[i] && !ws.movers[i].alive && L.entities[i] && L.entities[i].type === Hpk.ENT_ENEMY) {
+                const spr = g.pack.sprites[L.entities[i].sprite]
+                const n = spr && typeof spr.name === "string" ? spr.name.toLowerCase() : ""
+                if (n.indexOf("bird") >= 0 || n.indexOf("birb") >= 0) bird = true
+            }
+        }
+        music.pending[bird ? "sfx_bird_death" : "sfx_guy_death"] = true
+    }
+}
+function sfxFlush() {
+    const names = Object.keys(music.pending)
+    if (!names.length) return
+    music.pending = {}
+    if (!music.ctx || !music.on) return
+    sfxPrepare()
+    for (let i = 0; i < names.length; i++) {
+        const buf = music.sfx[names[i]]
+        if (!buf) continue
+        const src = music.ctx.createBufferSource(), gn = music.ctx.createGain()
+        gn.gain.value = SFX_GAIN[names[i]] || 0.8
+        src.buffer = buf
+        src.connect(gn); gn.connect(music.gain)
+        src.start()
+    }
+}
+/** The song for now (none while paused, hidden, off, or after a win or game over); switches only when it changes. */
+function musicUpdate() {
+    if (!music.ctx) return
+    const playing = music.on && p.loaded && !p.paused && document.visibilityState === "visible" && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
+    const song = playing ? currentSong() : null
+    const key = song ? song.key : ""
+    if (key === music.key) return
+    if (music.src) { try { music.src.stop() } catch (e) {} music.src.disconnect(); music.src = null }
+    music.key = key
+    if (!song) return
+    let buf = music.buffers[key]
+    if (buf === undefined) {
+        buf = null
+        const ps = Score.parseScore(song.bytes)
+        const r = ps.ok ? Score.renderScore(ps.score, Math.min(48000, music.ctx.sampleRate)) : null
+        if (r && r.ok) { buf = music.ctx.createBuffer(1, r.samples.length, r.rate); buf.copyToChannel(r.samples, 0) }
+        music.buffers[key] = buf
+    }
+    if (!buf) return
+    const src = music.ctx.createBufferSource()
+    src.buffer = buf
+    src.loop = true
+    src.connect(music.gain)
+    src.start()
+    music.src = src
+}
+function toggleMusic() {
+    music.on = !music.on
+    try { localStorage.setItem("lns-game-music", music.on ? "1" : "0") } catch (e) {}
+    if (music.on) musicUnlock(); else musicUpdate()
+    p.notice = music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+    p.noticeUntil = performance.now() + 2500
+    dirty = true
+}
+document.addEventListener("visibilitychange", musicUpdate)
 
 // ------------------------------------------------------------------ input
 
@@ -223,7 +356,7 @@ function keyBit(code) {
 function isGameKey(e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return false
     const c = e.code
-    return keyBit(c) !== 0 || c === "KeyR" || c === "KeyP" || c === "KeyC" || c === "Escape" || c === "Enter" || c === "NumpadEnter"
+    return keyBit(c) !== 0 || c === "KeyR" || c === "KeyP" || c === "KeyC" || c === "KeyM" || c === "Escape" || c === "Enter" || c === "NumpadEnter"
 }
 function keyMask() {
     let b = 0, k
@@ -233,6 +366,7 @@ function keyMask() {
     return b
 }
 function press(code, repeat) {
+    if (code === "KeyM") { if (!repeat) toggleMusic(); return }
     if (p.selecting) {
         if (code === "ArrowLeft" || code === "KeyA") moveSelect(-1)
         else if (code === "ArrowRight" || code === "KeyD") moveSelect(1)
@@ -256,6 +390,7 @@ function release(code) { delete keysDown[code] }
 window.addEventListener("keydown", function(e) {
     if (!isGameKey(e)) return
     e.preventDefault()
+    if (e.code !== "KeyM") musicUnlock()
     press(e.code, e.repeat)
 })
 window.addEventListener("keyup", function(e) {
@@ -268,8 +403,8 @@ window.addEventListener("blur", function() { keysDown = {} })
 // Touch buttons (shown on touch screens): hold to move, tap to jump; on the character select ◀ ▶ choose, jump picks.
 for (const btn of document.querySelectorAll("[data-key]")) {
     const code = btn.dataset.key
-    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); press(code, false) }
-    const up = function(e) { e.preventDefault(); btn.classList.remove("down"); release(code) }
+    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); musicUnlock(); press(code, false) }
+    const up = function(e) { e.preventDefault(); btn.classList.remove("down"); musicUnlock(); release(code) } // a touch counts as a gesture on release
     btn.addEventListener("pointerdown", down)
     btn.addEventListener("pointerup", up)
     btn.addEventListener("pointercancel", up)
@@ -289,9 +424,15 @@ function stepWith(input) {
         if (g.downFor >= RETRY_FRAMES) retryLevel()
     }
     input = input & 255
-    if (g.split) { if (g.game.step(input)) g.steps++; return }
-    Sim.worldStep(g.levels, g.world, input)
-    g.steps++
+    // the engine steps the state object in place, then may swap in a new one (crossing an exit) or put back a copy
+    // (a step held for a loading level): the events of this step are always on the object it started with
+    const w0 = g.split ? g.game.w : g.world, s0 = w0.s, level0 = w0.level
+    // only a step taken while playing raises events (a finished state keeps its last ones)
+    const live0 = !!(s0 && s0.status === Sim.ST_PLAYING && music.ctx && music.on)
+    const alive0 = live0 ? s0.movers.map(function(m) { return m.alive }) : null
+    if (g.split) { if (g.game.step(input)) g.steps++ }
+    else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
+    if (live0) sfxNote(s0, level0, alive0)
 }
 function stepOnce() {
     if (!g || holdingNow()) return
@@ -342,6 +483,8 @@ function running() {
 
 function frame(t) {
     requestAnimationFrame(frame)
+    musicUpdate()
+    sfxFlush()
     const ms = lastT ? Math.max(0, t - lastT) : 0
     lastT = t
     if (g && running()) {

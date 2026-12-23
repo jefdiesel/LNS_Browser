@@ -1,6 +1,6 @@
 // Plays a side-scroller game (HPK1 data files) inside LNS Browser.
 //
-// The pack is DATA only: tiles, sprites, levels (audio is ignored; Basecamp has no QtMultimedia).
+// The pack is DATA only: tiles, sprites, levels (its songs and effects are read, not played: Basecamp has no QtMultimedia).
 // Two inputs: packBytes (a bundled pack, one file) or artBytes + levelLoader (a split game: the art file,
 // and loader(key, done) that fetches levels/<key>.hpk and calls done(bytes) or done("why")). A split
 // game plays through world.mjs: levels arrive as exits lead to them; "Loading <key>…" shows while a

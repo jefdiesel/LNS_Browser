@@ -25,7 +25,9 @@ export const NONE = 0xFFFF
  * added, and level files that import each picture by its picture hash instead of an index into one art file. */
 export const HPK_VERSION_V3 = 3
 export const FLAG_BUNDLE = 4
-export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024 }
+export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024, gameEffects: 32, effectBytes: 4096 }
+/** AUDS kinds: 0 a song score, 1 a sound effect score (named audio/effects/<name>). */
+export const AUD_SONG = 0, AUD_EFFECT = 1
 /** The picture hash's tag (its canonical bytes start with it). */
 export const PICTURE_TAG = "HPKP2"
 
@@ -76,7 +78,7 @@ const MAX_COUNT = [0, LIMITS.maxPalettes, LIMITS.maxTilesets, LIMITS.maxSprites,
 const SPLIT_COUNTS = {
     art: [-1, -1, 0, -1, 0, -1, 1, 1, 1],
     level: [-1, 1, 1, 0, 1, 0, 1, 1, 0],
-    game3: [-1, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+    game3: [-1, 0, 0, 0, 0, -1, 1, 1, 1, 1], // AUDS: its sound effects (checked below: at most 32, all kind 1)
     bundle: [-1, -3, 0, -3, 0, 0, 1, 0, 0, 0],
     level3: [-1, 1, 1, 0, 1, -2, 1, 1, 0, 1]
 }
@@ -458,7 +460,7 @@ function parseUnsafe(input, mode, ctx) {
         const L = levels[0]
         L.background = m(L.background); L.playerIdle = m(L.playerIdle); L.playerWalk = m(L.playerWalk); L.playerJump = m(L.playerJump)
         for (let k = 0; k < L.entities.length; k++) { L.entities[k].sprite = m(L.entities[k].sprite); L.entities[k].sprite2 = m(L.entities[k].sprite2) }
-        L.music = NONE // its own song (AUDS); this player plays no sound
+        // L.music stays an index into the level's own AUDS; it becomes L.song once AUDS is read (below)
     }
 
     // PLYR (optional): the game's characters (hpk.h hpk_looks): u16 look_count, power_count, default_look, reserved,
@@ -489,14 +491,27 @@ function parseUnsafe(input, mode, ctx) {
         looks = { defaultLook: defaultLook, powerCount: powerCount, list: list }
     }
 
-    // AUDS (kept as data only; this player does not play sound)
+    // AUDS: song and effect scores (score.mjs reads them; nothing here runs them)
     const audio = []
     for (let i = 0; i < items[S_AUDS].length; i++) {
         const o = items[S_AUDS][i]
         const a = { nameOff: R.u32(o), dataOff: R.u32(o + 4), size: R.u32(o + 8), kind: R.u16(o + 12) }
         a.name = strAt(a.nameOff)
         if (a.name === null || !inb(a.dataOff, a.size)) return fail("audio " + i + " out of range")
+        a.data = b.subarray(a.dataOff, a.dataOff + a.size)
         audio.push(a)
+    }
+    if (mode === "game3") { // a v3 game file's AUDS holds its sound effects only
+        if (audio.length > V3_CAPS.gameEffects) return fail("a game file has " + audio.length + " sounds, more than " + V3_CAPS.gameEffects)
+        for (let i = 0; i < audio.length; i++) {
+            if (audio[i].kind !== AUD_EFFECT) return fail("a game file's sound " + i + " is kind " + audio[i].kind + "; a game file holds sound effects (kind 1) only")
+            if (audio[i].size > V3_CAPS.effectBytes) return fail("sound effect " + i + " is larger than " + V3_CAPS.effectBytes + " bytes")
+        }
+    }
+    if (mode === "level3") { // a v3 level carries its own song
+        const Ls = levels[0]
+        Ls.song = Ls.music !== NONE ? audio[Ls.music] : null
+        Ls.music = NONE
     }
 
     // META (item 0, if any)
@@ -556,7 +571,7 @@ function parseUnsafe(input, mode, ctx) {
             ok: true,
             game: {
                 bytes: b, size: size, version: version, flags: flags, sha256: sha256Hex(b), startKey: startKey,
-                gameId: hexOf(b, lo + 8, 16), bundles: bundles, imports: imports, looksRaw: looks, meta: meta
+                gameId: hexOf(b, lo + 8, 16), bundles: bundles, imports: imports, looksRaw: looks, meta: meta, audio: audio
             }
         }
     }
@@ -614,6 +629,26 @@ function parseUnsafe(input, mode, ctx) {
             exits: exits, arrivals: arrivals, meta: meta, cells: cellsTotal, entities: nent
         }
     }
+}
+
+/** The pack's sound effects by short name (audio/effects/sfx_coin -> "sfx_coin"): { name: score bytes }. First wins. */
+export function effectScores(pack) {
+    const out = {}
+    const list = pack && pack.audio ? pack.audio : []
+    for (let i = 0; i < list.length; i++) {
+        const a = list[i]
+        if (a.kind !== AUD_EFFECT || !a.data || typeof a.name !== "string") continue
+        const short = a.name.slice(a.name.lastIndexOf("/") + 1)
+        if (short && !Object.prototype.hasOwnProperty.call(out, short)) out[short] = a.data
+    }
+    return out
+}
+
+/** A level's song score bytes (AUDS kind 0), or null: a v3 level carries its own; others index the pack's audio. */
+export function levelSong(pack, L) {
+    if (!L) return null
+    const a = L.song ? L.song : (L.music !== NONE && pack && pack.audio ? pack.audio[L.music] : null)
+    return a && a.kind === 0 && a.data ? a.data : null
 }
 
 function hexOf(b, off, n) {
@@ -735,7 +770,7 @@ function assembleUnsafe(game, list) {
         art: {
             v3: true, bytes: game.bytes, size: total, version: game.version, flags: game.flags, sha256: game.sha256,
             gameId: game.gameId, startKey: game.startKey, bundles: game.bundles.slice(),
-            palettes: palettes, tilesets: [], sprites: sprites, levels: [], audio: [], meta: game.meta,
+            palettes: palettes, tilesets: [], sprites: sprites, levels: [], audio: game.audio || [], meta: game.meta,
             looks: { defaultLook: L.defaultLook, powerCount: L.powerCount, list: list2 },
             pictureIndex: index, _pal: []
         }
