@@ -1,0 +1,14 @@
+/* LNS game player page (gateway): black stage, crisp scaled pixels, touch buttons on touch screens only. */
+html, body { margin: 0; height: 100%; background: #000; color: #ddd; }
+body { font: 14px/1.4 Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+main { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+#lns-game-screen { display: block; image-rendering: pixelated; image-rendering: crisp-edges; touch-action: none; }
+#lns-game-status:empty { display: none; }
+#lns-game-status { margin: 0; color: #ff9a9a; }
+.lns-game-keys { margin: 0; color: #888; font-size: 12px; text-align: center; padding: 0 12px; }
+.lns-game-keys a { color: #bbb; }
+.lns-game-touch { display: none; width: 100%; max-width: 640px; justify-content: space-between; padding: 0 12px 12px; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+.lns-game-touch div { display: flex; gap: 12px; }
+.lns-game-touch button { width: 72px; height: 72px; border-radius: 36px; border: 2px solid #555; background: #1b1b1b; color: #eee; font: bold 18px Menlo, monospace; touch-action: none; }
+.lns-game-touch button.down { background: #3a3a3a; border-color: #999; }
+@media (pointer: coarse) { .lns-game-touch { display: flex; } .lns-game-keys .kb { display: none; } }

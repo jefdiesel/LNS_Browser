@@ -152,9 +152,11 @@ test("Main.qml: every names.* lookup passes the network gate; publish reads the 
 
 test("Basecamp 0.4: no package_manager / package_downloader calls; uses and provides are objects", () => {
   const qmlDir = path.join(here, "qml");
-  for (const f of fs.readdirSync(qmlDir)) {
-    const text = fs.readFileSync(path.join(qmlDir, f), "utf8");
-    assert.doesNotMatch(text, /package_manager|package_downloader/, f);
+  // every file, subfolders included (qml/game/ holds the game player)
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)]));
+  for (const f of walk(qmlDir)) {
+    const text = fs.readFileSync(f, "utf8");
+    assert.doesNotMatch(text, /package_manager|package_downloader/, path.relative(qmlDir, f));
   }
   for (const key of ["uses", "provides"]) {
     assert.ok(Array.isArray(metadata[key]) && metadata[key].length > 0, key);

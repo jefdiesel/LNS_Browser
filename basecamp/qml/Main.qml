@@ -26,6 +26,10 @@ Item {
     property string problem: ""
     property string notice: ""
     property var downloadBanner: null
+    property bool gameTestOpen: false // the built-in game player is showing (a game opened as a page)
+    property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
+    property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
+    property var gamePage: null // { split, bytes, loader, title } of a game opened as a page
 
     // Docked panels, drawers & popovers inside the Basecamp tab
     property bool findOpen: false
@@ -995,6 +999,7 @@ Item {
     }
 
     function focusActiveViewport() {
+        if (gameTestOpen && gameTestLoader.item) { gameTestLoader.item.forceActiveFocus(); return }
         if (readingPageView && readingPageView.visible) {
             readingPageView.focusViewport()
         } else if (staticPageView && staticPageView.visible) {
@@ -1040,7 +1045,7 @@ Item {
     onPendingExternalUrlChanged: if (pendingExternalUrl === "") Qt.callLater(rescueFocus)
     onDownloadBannerChanged: if (downloadBanner === null) Qt.callLater(rescueFocus)
     onHistoryClearConfirmChanged: if (!historyClearConfirm) Qt.callLater(rescueFocus)
-    onActiveTabIndexChanged: Qt.callLater(rescueFocus)
+    onActiveTabIndexChanged: { gameTestOpen = false; Qt.callLater(rescueFocus) }
     onActiveTabReadingModeChanged: Qt.callLater(rescueFocus)
 
     // A keyboard action that destroys the focused control (closing a tab, removing a History
@@ -1206,6 +1211,7 @@ Item {
     }
 
     function showHomeInActiveTab(recordHistory) {
+        gameTestOpen = false
         closeAllPopups()
         historyClearConfirm = false
         if (!activeTab) {
@@ -1272,12 +1278,14 @@ Item {
             resolveRetryTimer.stop()
             pendingResolve = null
             resetActiveNavigationState()
+            closePageGame()
             activeNavSeq = nextSeq
         }
         return nextSeq
     }
 
     function showHistoryPageInActiveTab(recordHistory) {
+        gameTestOpen = false
         closeAllPopups()
         historyClearConfirm = false
         settingsOpen = false
@@ -1342,7 +1350,95 @@ Item {
         showHistoryPageInActiveTab(true)
     }
 
+    // A game file opened as a page plays in the built-in game player over the page area; this closes it.
+    function closeGameTest() {
+        gameTestOpen = false
+        urlInput = (activeTab && activeTab.kind !== "internal") ? activeTab.url : ""
+        Qt.callLater(focusActiveViewport)
+    }
+
+    // Games opened as pages (the hook in the verified-bytes handler).
+    /** -1 when bytes are not an HPK1 game file, else its header flags (0 pack, 1 art file, 2 level file). */
+    function gameFileKind(bytes) {
+        if (!bytes || bytes.length < 16 || bytes[0] !== 0x48 || bytes[1] !== 0x50 || bytes[2] !== 0x4B || bytes[3] !== 0x31) return -1
+        return (bytes[12] | (bytes[13] << 8) | (bytes[14] << 16) | (bytes[15] << 24)) >>> 0
+    }
+    function gameCardReason(kind) {
+        if (kind === 2) return "This is one level of a game. Open the game's own address to play it."
+        if (kind === 1) return "A game. It plays in the built-in player; its levels are fetched from this site as you reach them. Esc closes the player."
+        if (kind === 0) return "A game. It plays in the built-in player. Esc closes the player."
+        return "A game file this browser does not know (header flags " + kind + ")."
+    }
+    function openGamePage(dl, bytes, sha, source, meta, siteInfoObj, kind) {
+        var rawName = Logic.sanitizeFilenameDisplay(dl.filename || "")
+        var nameCheck = rawName ? Logic.validateSaveFilename(rawName) : { ok: false }
+        var name = nameCheck.ok ? nameCheck.filename : ("game-" + dl.cid.slice(0, 12) + ".hpk")
+        attachFallbackCardPage(dl.tabId, dl.navSeq, {
+            cid: dl.cid, sha256: sha, filename: name, mime: "application/octet-stream",
+            source: source, path: dl.path || "/", size: bytes.length, reason: gameCardReason(kind),
+        }, Object.assign({}, meta, { title: name }), siteInfoObj)
+        if (kind !== 0 && kind !== 1) return
+        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        showGamePlayer({
+            split: kind === 1,
+            bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), // downloads arrive as plain arrays
+            title: name + " · " + (kind === 1 ? "levels fetched by name" : "one file"),
+            // pinned now: levels resolve against the listing this page came from, never a newer one
+            loader: kind === 1 ? gameLevelLoaderFor({ tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }) : null,
+        })
+    }
+    /** A game opened as a page belongs to its navigation: a new one (reload, back, Home, a newer verified
+     *  version) closes it, so a step never waits for a level whose fetch that navigation dropped. */
+    function closePageGame() {
+        if (gameTestOpen && gameTestRoute === "page") gameTestOpen = false
+    }
+    function showGamePlayer(spec) {
+        closeAllPopups()
+        gamePage = spec
+        gameTestRoute = "page"
+        gameTestOpen = false // a new game replaces an open one
+        gameTestOpen = true
+    }
+    /**
+     * Level loader for a split game opened as a page: levels/<key>.hpk next to the art file, resolved in
+     * the listing pinned when the game opened, fetched like a page's images (same verified download,
+     * same private/direct route rules), checked against the listing's SHA-256. done(bytes) or done("why").
+     */
+    function gameLevelLoaderFor(ctx) {
+        return function(key, done) {
+            var k = String(key)
+            if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(k)) { done("not a level key"); return }
+            if (ctx.tabId !== root.activeNavTabId || ctx.navSeq !== root.activeNavSeq) { done("the page has changed"); return }
+            var rel = Logic.resolveRelativeSitePath("levels/" + k + ".hpk", ctx.path)
+            if (!rel) { done("no path for this level"); return }
+            var task = {
+                kind: "game_level", key: "game-level:" + k, srcCid: "", srcPath: rel, tabId: ctx.tabId, navSeq: ctx.navSeq,
+                onBytes: function(b) { done(b) },
+                onFail: function(why) { done(why) }
+            }
+            if (ctx.manifest && ctx.manifest.files) {
+                var e = Logic.safeMapGet(ctx.manifest.files, rel)
+                if (!e || !e.cid) { done(rel + " is not in this site's manifest"); return }
+                if (!Logic.isEntryPinOk(e.cid, e.sha256)) { done(rel + " has no pinned SHA-256 hash"); return }
+                startAssetCidDownload(task, e.cid, e.sha256 || "")
+                return
+            }
+            if (ctx.rootList) {
+                var norm = Logic.normalizePath(rel)
+                if (!norm.ok) { done("no path for this level"); return }
+                task.segments = norm.segments
+                task.trailingSlash = false
+                task.stepIndex = 0
+                task.depth = 0
+                stepAssetResolveTask(task, ctx.rootList)
+                return
+            }
+            done("this game was opened without its site listing, so its levels cannot be found")
+        }
+    }
+
     function navigateInActiveTab(rawUrl, recordHistory) {
+        gameTestOpen = false // Any other navigation closes the game
         closeAllPopups()
         historyClearConfirm = false
         if (activeTab === null) {
@@ -2139,6 +2235,7 @@ Item {
             if (st && st.reading_view && typeof st.reading_view === "object") {
                 readingSettings = Logic.normalizeReadingSettings(st.reading_view)
             }
+            if (st && Array.isArray(st.game_looks)) gameLooks = st.game_looks
             stateLoaded = true
             maybeSeedDefaultFavorites()
         }, function() {}, 5000)
@@ -2799,6 +2896,7 @@ Item {
         resolveRetryTimer.stop()
         pendingResolve = null
         resetActiveNavigationState()
+        closePageGame()
         activeNavTabId = tabId
         activeNavSeq = navSeq
         readerSiteBase = parsed.siteBase
@@ -3663,6 +3761,7 @@ Item {
         replaceTabAt(idx, updated)
         if (activeNavTabId === tabId) {
             resetActiveNavigationState()
+            closePageGame()
             activeNavSeq = updated.navSeq
         }
         return updated.navSeq
@@ -4361,6 +4460,8 @@ Item {
             maxBytes = isLezCid ? (128 * 1024 * 1024) : (512 * 1024)
         } else if (extra.assetKind === "css") {
             maxBytes = 256 * 1024
+        } else if (extra.assetKind === "game_level") {
+            maxBytes = 512 * 1024 // One level file of a split game (hpk.mjs LIMITS.maxLevelFileBytes)
         } else if (extra.assetKind === "image" && Logic.isSvgPath(path)) {
             maxBytes = 64 * 1024
         }
@@ -4964,6 +5065,16 @@ Item {
             return
         }
 
+        // The real hook. Verified bytes that start with "HPK1" are a game:
+        // header flags 0 = a bundled pack (plays as one file), 1 = the art file of a split game (its levels
+        // are fetched by name from this same pinned listing as the player reaches them), 2 = one level
+        // file (a card says so). A card for the file stays under the player.
+        var gameKind = gameFileKind(allBytes)
+        if (gameKind >= 0) {
+            openGamePage(dl, allBytes, actualHash, pageSource, pageMeta, readerSiteInfo, gameKind)
+            return
+        }
+
         var isTextOrMarkup = !bareMime
             || bareMime === "text/html"
             || bareMime === "application/xhtml+xml"
@@ -5239,6 +5350,9 @@ Item {
     function failPrefetchTask(task) {
         if (task && task.kind === "css") {
             onCssAssetFailed(task.tabId, task.navSeq, task.key)
+        }
+        if (task && task.kind === "game_level" && typeof task.onFail === "function") {
+            task.onFail("not in this site's listing, not fetched, or it failed its SHA-256 check")
         }
         completePrefetchTask(task)
     }
@@ -5942,6 +6056,15 @@ Item {
             }
         }
         if (waiters.length === 0) return
+
+        if (kind === "game_level") { // A split game's level file, checked against its pin
+            var levelBytes = allBytes instanceof Uint8Array ? allBytes : new Uint8Array(allBytes) // downloads arrive as plain arrays
+            for (var gw = 0; gw < waiters.length; gw++) {
+                if (typeof waiters[gw].onBytes === "function") waiters[gw].onBytes(levelBytes)
+                completePrefetchTask(waiters[gw])
+            }
+            return
+        }
 
         if (kind === "css") {
             var dec = Logic.bytesToUtf8Strict(allBytes)
@@ -9914,6 +10037,39 @@ Item {
                         border.color: root.focusRing
                         z: 50
                         Accessible.ignored: true
+                    }
+
+                    // A game opened as a page, in the built-in game player over the page area (loaded only while open).
+                    Loader {
+                        id: gameTestLoader
+                        objectName: "lnsGameTestLoader"
+                        anchors.fill: parent
+                        z: 60
+                        active: root.gameTestOpen
+                        source: "game/GamePlayer.qml"
+                        onLoaded: {
+                            var gp = root.gamePage
+                            if (root.gameTestRoute === "page" && gp) { // a game opened as a page
+                                item.title = gp.title
+                                if (gp.split) { item.levelLoader = gp.loader; item.artBytes = gp.bytes }
+                                else item.packBytes = gp.bytes
+                            }
+                            item.lookMemory = root.gameLooks
+                            item.forceActiveFocus()
+                        }
+                    }
+                    Connections {
+                        target: gameTestLoader.item
+                        ignoreUnknownSignals: true
+                        function onCloseRequested() { root.closeGameTest() }
+                        // remember the character picked in this game (cosmetic; core browser_state game_look)
+                        function onLookPicked(key, look) {
+                            var list = []
+                            for (var i = 0; i < root.gameLooks.length; i++) if (root.gameLooks[i].key !== key) list.push(root.gameLooks[i])
+                            list.push({ key: key, look: look })
+                            root.gameLooks = list.slice(-32)
+                            callCore("lns_browser_core", "browser_state_set", [JSON.stringify({ game_look: { key: key, look: look } })], function() {}, function() {}, 5000)
+                        }
                     }
                 }
 

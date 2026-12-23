@@ -5015,6 +5015,9 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 .map(sanitize_reading_view_settings)
                 .unwrap_or_else(|| sanitize_reading_view_settings(&Value::Null));
             obj.insert("reading_view".to_owned(), reading_view);
+            // The character picked per game (look index), see game_look below
+            let looks = obj.get("game_looks").map(sanitize_game_looks).unwrap_or_else(|| Value::Array(Vec::new()));
+            obj.insert("game_looks".to_owned(), looks);
         }
         ok(state)
     }
@@ -5100,6 +5103,25 @@ impl LnsBrowserCoreModule for LnsBrowser {
                 }
             }
         }
+        // Remember the character picked in a game: {"game_look": {"key", "look"}}.
+        // key = the game's id (lowercase letters, digits, ":._-", at most 80), look = 0..255. Stored as a list,
+        // most recent last, at most MAX_GAME_LOOKS games (the oldest dropped). Cosmetic only: nothing else reads it.
+        if let Some(gl) = parsed.get("game_look").and_then(Value::as_object) {
+            let key = gl.get("key").and_then(Value::as_str).unwrap_or("");
+            let look = gl.get("look").and_then(Value::as_u64).filter(|n| *n < 256);
+            if let (true, Some(n)) = (is_valid_game_key(key), look) {
+                let mut list: Vec<Value> = current
+                    .get("game_looks")
+                    .map(sanitize_game_looks)
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                list.retain(|e| e["key"].as_str() != Some(key));
+                list.push(json!({ "key": key, "look": n }));
+                let extra = list.len().saturating_sub(MAX_GAME_LOOKS);
+                list.drain(..extra);
+                current["game_looks"] = Value::Array(list);
+            }
+        }
         if let Some(clear_site) = parsed
             .get("clear_verified_site_name")
             .and_then(Value::as_str)
@@ -5119,6 +5141,37 @@ impl LnsBrowserCoreModule for LnsBrowser {
         }
         ok(current)
     }
+}
+
+/// Games whose picked character is remembered.
+const MAX_GAME_LOOKS: usize = 32;
+
+/// A game id for `game_looks`: 1-80 chars of lowercase letters, digits and `:._-`.
+fn is_valid_game_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 80
+        && k
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'.' | b'-' | b'_'))
+}
+
+/// `game_looks` as stored: a list of {key, look}, most recent last; only valid keys with a look index
+/// 0..255, each key once (its last entry), the last MAX_GAME_LOOKS kept.
+fn sanitize_game_looks(raw: &Value) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(list) = raw.as_array() {
+        for e in list {
+            let key = e.get("key").and_then(Value::as_str).unwrap_or("");
+            let look = e.get("look").and_then(Value::as_u64).filter(|n| *n < 256);
+            if let (true, Some(n)) = (is_valid_game_key(key), look) {
+                out.retain(|o| o["key"].as_str() != Some(key));
+                out.push(json!({ "key": key, "look": n }));
+            }
+        }
+    }
+    let extra = out.len().saturating_sub(MAX_GAME_LOOKS);
+    out.drain(..extra);
+    Value::Array(out)
 }
 
 fn sanitize_reading_view_settings(raw: &Value) -> Value {
@@ -9197,6 +9250,38 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(none["value"]["inline_image_pixels"], 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn game_look_persists_per_game_and_refuses_bad_input() {
+        let (mut m, base) = round3_test_browser("game-look");
+        let st0: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st0["value"]["game_looks"], json!([]));
+        fn set(m: &mut LnsBrowser, v: Value) -> Value {
+            serde_json::from_str(&m.browser_state_set(v.to_string())).unwrap()
+        }
+        assert_eq!(set(&mut m, json!({"game_look": {"key": "split-test", "look": 4}}))["success"], true);
+        set(&mut m, json!({"game_look": {"key": "art:e7195980", "look": 9}}));
+        set(&mut m, json!({"game_look": {"key": "split-test", "look": 2}}));
+        // refused: bad keys, out-of-range or non-integer looks
+        set(&mut m, json!({"game_look": {"key": "Bad Key", "look": 1}}));
+        set(&mut m, json!({"game_look": {"key": "../x", "look": 1}}));
+        set(&mut m, json!({"game_look": {"key": "x".repeat(81), "look": 1}}));
+        set(&mut m, json!({"game_look": {"key": "big", "look": 256}}));
+        set(&mut m, json!({"game_look": {"key": "neg", "look": -1}}));
+        set(&mut m, json!({"game_look": {"key": "str", "look": "3"}}));
+        let st: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        assert_eq!(st["value"]["game_looks"], json!([{"key": "art:e7195980", "look": 9}, {"key": "split-test", "look": 2}]));
+        // at most MAX_GAME_LOOKS games, the oldest dropped
+        for i in 0..40 {
+            set(&mut m, json!({"game_look": {"key": format!("g{i}"), "look": 1}}));
+        }
+        let st: Value = serde_json::from_str(&m.browser_state_get()).unwrap();
+        let looks = st["value"]["game_looks"].as_array().unwrap();
+        assert_eq!(looks.len(), MAX_GAME_LOOKS);
+        assert_eq!(looks.last().unwrap()["key"], "g39");
+        assert!(!looks.iter().any(|e| e["key"] == "split-test"), "the oldest games are dropped");
         let _ = fs::remove_dir_all(&base);
     }
 

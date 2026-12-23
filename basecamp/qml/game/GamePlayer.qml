@@ -1,0 +1,937 @@
+// Plays a side-scroller game (HPK1 data files) inside LNS Browser.
+//
+// The pack is DATA only: tiles, sprites, levels (audio is ignored; Basecamp has no QtMultimedia).
+// Two inputs: packBytes (a bundled pack, one file) or artBytes + levelLoader (a split game: the art file,
+// and loader(key, done) that fetches levels/<key>.hpk and calls done(bytes) or done("why")). A split
+// game plays through world.mjs: levels arrive as exits lead to them; "Loading <key>…" shows while a
+// step waits for one, and a notice says why an exit cannot be followed.
+// The engine (sim.mjs) and the drawing (art.mjs) are part of the browser; nothing from the pack runs.
+// Native 320x240 device screen (playfield 320x192 + HUD 48), scaled by a whole number, crisp pixels.
+// Fixed 60 steps/s from a FrameAnimation accumulator; catch-up is capped so a stall cannot spiral.
+//
+// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · M render mode · Esc close. No R while playing
+// (Jef 2026-12-23): 3 lives, 100 coins or a life pickup add one. Dying (or running out of time) shows it for
+// retryFrames sim frames, then spends a life: a new life in the CURRENT level (Sim.worldRetry: arrival point,
+// score, coins and collected items kept). The last life ends in GAME OVER; jump or R starts again from level 1
+// (Sim.worldContinue 'start'). After a win, R starts over.
+// Render modes (M): "A" = Context2D.drawImage per tile and sprite from atlases built once;
+//                   "B" = the whole playfield composed in JS into one RGBA buffer, then one putImageData.
+// Characters (PLYR): a game with more than one opens on the character select (←/→ choose, jump plays); C opens it
+// mid-run (the run waits), C or Esc closes it. The pick is cosmetic (no effect on the sim or replays) and is
+// remembered per game (lookPicked -> core browser_state game_looks).
+// Recording (tests, video): film({ dir, every, scale, pre, inputs, tail }) steps in-process and saves each shot as a PNG.
+// Scripting (QML inspector): objectName "lnsGamePlayer", setHeld(mask), setMode("A"|"B"), restart(), retryLevel(),
+// setPaused(bool), and the `stats` object; a "lns-game-stats {json}" line is logged every 5 s.
+import QtQuick
+import "hpk.mjs" as Hpk
+import "sim.mjs" as Sim
+import "art.mjs" as Art
+import "world.mjs" as World
+
+Item {
+    id: player
+    objectName: "lnsGamePlayer"
+    focus: true
+    activeFocusOnTab: true
+
+    // ---- inputs
+    property var packBytes: null
+    property var artBytes: null             // split game: the art file (game.hpk)
+    property var levelLoader: null          // split game: function(key, done), done(bytes) or done("why")
+    readonly property bool splitMode: !!artBytes
+    property string title: ""
+    property bool autoRun: true             // false: nothing steps unless a test calls runInputs()/stepOnce()
+    property bool showStats: false          // the measuring overlay (fps, frame times): tests and debugging only
+    property bool autoRetry: true           // a death or time-up starts the current level again after retryFrames
+    property int retryFrames: 60            // Sim.RETRY_FRAMES
+    property int retries: 0
+    property alias canvasRenderStrategy: canvas.renderStrategy
+    readonly property alias canvasItem: canvas
+
+    // ---- readable state
+    property string renderMode: "A"
+    property bool paused: false
+    property bool loaded: false
+    property string loadError: ""
+    property int levelIndex: 0
+    property int levelCount: 0
+    property string levelName: ""
+    property string levelKey: ""
+    property string loadingKey: ""          // split game: the level a step is waiting for ("" = none)
+    property string notice: ""              // split game: why the last exit cannot be followed, or a level failed
+    property int score: 0
+    property int coins: 0
+    property int lives: 3
+    property int best: 0
+    property bool newBest: false
+    property int status: 0
+    property string statusText: "PLAYING"
+    property int steps: 0                   // published once a second (see stats); stepCount() is live
+    property int stepsDropped: 0
+    property real fps: 0
+    property real avgFrameMs: 0
+    property real worstFrameMs: 0
+    property real avgWorkMs: 0
+    property real worstWorkMs: 0
+    property int paintCount: 0
+    property var stats: ({ fps: 0, avgMs: 0, worstMs: 0, dropped: 0, mode: "A", level: 0, score: 0, status: 0, steps: 0, workMs: 0, worstWorkMs: 0, paintMs: 0, worstPaintMs: 0 })
+    readonly property int pixelScale: Math.max(1, Math.floor(Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H)))
+
+    // HUD strings (the device's bottom 48 px)
+    property string hudObjective: ""
+    property string hudTime: ""
+
+    signal closeRequested()
+    // Character select (cosmetic only: no effect on the sim, hashes or replays). lookMemory = [{key, look}] from the
+    // browser (core browser_state game_looks); lookPicked asks it to remember a pick for this game.
+    property var lookMemory: []
+    property string gameId: ""
+    signal lookPicked(string key, int look)
+    /** The look remembered for this game, or -1. */
+    function rememberedLook(key) {
+        var m = lookMemory || []
+        for (var i = m.length - 1; i >= 0; i--) if (m[i] && m[i].key === key && typeof m[i].look === "number") return m[i].look
+        return -1
+    }
+    property int look: -1                   // the picked character (PLYR index); -1 = the pack's default
+    property bool selectOnStart: true       // open the select when a game with characters loads (tests set false)
+    property bool selecting: false          // the select is showing: nothing steps
+    property bool selectMidRun: false       // opened with C during a run (Esc / C go back to the run)
+    property int selectIndex: 0
+    property int selectTick: 0
+    property bool lookChosen: false         // picked in this session (a late lookMemory must not override it)
+    property var lookNames: []
+    property var boostList: []              // HUD: running power-ups [{ kind, x, secs, red }]
+    property bool filming: false
+    property int filmShots: 0
+    property string filmError: ""
+
+    /** After a load: the game's characters, its id, and the remembered pick (or the pack's default). */
+    function setupLooks() {
+        var P = g && g.pack ? g.pack.looks : null
+        var names = []
+        if (P) for (var i = 0; i < P.list.length; i++) names.push(P.list[i].name)
+        lookNames = names
+        if (!gameId && g) gameId = g.split ? ("art:" + g.game.art.sha256.slice(0, 16)) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
+        lookChosen = false
+        applyRememberedLook()
+        selectMidRun = false
+        selecting = !!(P && P.list.length > 1 && selectOnStart)
+    }
+    function applyRememberedLook() {
+        if (lookChosen || !g || !g.pack) return
+        var P = g.pack.looks
+        if (!P) { look = -1; return }
+        var r = rememberedLook(gameId)
+        look = (r >= 0 && r < P.list.length) ? r : P.defaultLook
+        selectIndex = look
+    }
+    onLookMemoryChanged: applyRememberedLook()
+    function openSelect() {
+        if (lookNames.length < 2 || selecting) return
+        selectIndex = Math.max(0, look)
+        selectMidRun = loaded && status === Sim.ST_PLAYING
+        selecting = true
+        selectCanvas.requestPaint()
+    }
+    function closeSelect() { if (selecting && selectMidRun) { selecting = false; if (g) g.fresh = true } }
+    function moveSelect(d) {
+        var n = lookNames.length
+        if (!n) return
+        selectIndex = (selectIndex + (d | 0) + n * 4) % n
+        selectCanvas.requestPaint()
+    }
+    function pickLook(i) {
+        var n = lookNames.length
+        if (!n) return
+        look = Math.max(0, Math.min(n - 1, i | 0))
+        lookChosen = true
+        selecting = false
+        selectMidRun = false
+        if (gameId) lookPicked(gameId, look)
+        if (g) g.fresh = true
+        keysDown = ({}); keysTapped = ({})
+        canvas.requestPaint()
+    }
+
+    readonly property real stepMs: 1000 / 60
+    readonly property int maxCatchUp: 4
+
+    // Engine, art and counters live in one plain JS object (no property notifications per step).
+    property var g: null
+    property int heldMask: 0
+    property var keysDown: ({})
+    property var keysTapped: ({})
+
+    // ------------------------------------------------------------------ loading
+
+    function load() {
+        loaded = false
+        loadError = ""
+        loadingKey = ""
+        notice = ""
+        g = null
+        if (artBytes) { loadSplit(); return }
+        if (!packBytes) { loadError = "no pack"; return }
+        var r = Hpk.openPack(packBytes)
+        if (!r.ok) { loadError = "Refused pack: " + r.why; console.log("lns-game refused pack: " + r.why); return }
+        if (!r.pack.levels.length) { loadError = "The pack has no levels."; return }
+        var art = Art.prepareArt(r.pack, { maxPixels: 4 << 20 })
+        if (!art.ok) { loadError = "Refused pack: " + art.why; return }
+        var levels = Sim.worldFromPack(r.pack)
+        g = {
+            pack: r.pack, art: art, levels: levels, world: Sim.worldInit(levels, 0),
+            acc: 0, steps: 0, dropped: 0, ended: false,
+            atlas: null, fb: new Uint32Array(Art.SCREEN_W * Art.PLAY_H), prev: new Uint32Array(Art.SCREEN_W * Art.PLAY_H),
+            img: null, sinkB: null, fresh: true, lastChanged: 0,
+            w1: newWindow(), w5: newWindow()
+        }
+        g.sinkB = Art.bufferSink(g.fb, art)
+        g.prev.fill(1)
+        levelCount = levels.length
+        loaded = true
+        setupLooks()
+        syncState()
+        canvas.requestPaint()
+    }
+
+    function loadSplit() {
+        if (typeof levelLoader !== "function") { loadError = "no level loader"; return }
+        var art = Art.newArt()
+        var r = World.createGame(artBytes, levelLoader, {
+            onLevel: function(game, i) { return Art.addLevelArt(art, game.pack, i, { maxPixels: 4 << 20 }) },
+            onChange: function(game) { if (g && g.game === game) gameChanged() }
+        })
+        if (!r.ok) { loadError = "Refused game: " + r.why; console.log("lns-game refused game: " + r.why); return }
+        g = {
+            split: true, game: r.game, pack: r.game.pack, art: art, levels: r.game.sims, world: r.game.w,
+            acc: 0, steps: 0, dropped: 0, ended: false,
+            atlas: null, fb: new Uint32Array(Art.SCREEN_W * Art.PLAY_H), prev: new Uint32Array(Art.SCREEN_W * Art.PLAY_H),
+            img: null, sinkB: null, fresh: true, lastChanged: 0,
+            w1: newWindow(), w5: newWindow()
+        }
+        g.sinkB = Art.bufferSink(g.fb, art)
+        g.prev.fill(1)
+        setupLooks()
+        r.game.start()
+        gameChanged()
+    }
+
+    /** Split game: a level arrived or failed, a step started or stopped waiting, the player crossed. */
+    function gameChanged() {
+        var gm = g.game
+        g.world = gm.w
+        if (loadingKey !== gm.loadingKey()) loadingKey = gm.loadingKey()
+        var n = gm.notices.length ? gm.notices[gm.notices.length - 1] : ""
+        if (n !== notice) { notice = n; if (n) noticeTimer.restart() }
+        levelCount = gm.keys.length
+        if (!gm.w.s) {
+            if (gm.error) loadError = gm.error
+            return
+        }
+        if (!loaded) loaded = true
+        syncState()
+        canvas.requestPaint()
+        if (selecting) selectCanvas.requestPaint() // the characters' art arrives with the first level
+    }
+    function holdingNow() { return !!(g && g.split && (g.game.holding || !g.game.w.s)) }
+
+    function newWindow() {
+        return { t: 0, ticks: 0, sum: 0, worst: 0, work: 0, worstWork: 0, paint: 0, worstPaint: 0, paints: 0, dropped: 0, steps: 0, compose: 0, copy: 0 }
+    }
+
+    onPackBytesChanged: load()
+    onArtBytesChanged: load()
+    onLevelLoaderChanged: if (artBytes && !g) load()
+    Component.onCompleted: { if ((packBytes || artBytes) && !g) load(); forceActiveFocus() }
+
+    // ------------------------------------------------------------------ public controls
+
+    /** Script input: IN_LEFT 1 | IN_RIGHT 2 | IN_JUMP 4 held until changed (0 = release). Real keys override. */
+    function setHeld(mask) { heldMask = (Number(mask) | 0) & 7 }
+    function setMode(m) {
+        var v = String(m).toUpperCase() === "B" ? "B" : "A"
+        if (v === renderMode) return
+        renderMode = v
+        if (g) { g.prev.fill(1); resetWindows() }
+        canvas.requestPaint()
+    }
+    function toggleMode() { setMode(renderMode === "A" ? "B" : "A") }
+    function setPaused(p) { paused = !!p; if (g) g.acc = 0 }
+    function restart() {
+        if (!g) return
+        if (g.split) { g.game.restart(); g.world = g.game.w } else g.world = Sim.worldInit(g.levels, 0)
+        g.ended = false; g.acc = 0; g.downFor = 0; retries = 0
+        newBest = false
+        keysTapped = ({})
+        syncState()
+        canvas.requestPaint()
+    }
+    /** Spend a life: a new life in the current level (arrival point; score, coins, collected items kept), or GAME OVER on the last one. */
+    function retryLevel() {
+        if (!g || holdingNow()) return
+        if (g.split) { if (!g.game.retry()) return; g.world = g.game.w } else Sim.worldRetry(g.levels, g.world)
+        g.ended = false; g.acc = 0; g.downFor = 0
+        retries = g.world.retries
+        keysTapped = ({})
+        syncState()
+        canvas.requestPaint()
+    }
+    /** Game over only: start again from level 1 (Sim.worldContinue 'start', the game's choice) or, for replays, in this level. */
+    function continueGame(mode) {
+        if (!g || holdingNow() || !g.world.s || g.world.s.status !== Sim.ST_GAMEOVER) return
+        if (g.split) { if (!g.game.continueGame(mode)) return; g.world = g.game.w } else Sim.worldContinue(g.levels, g.world, mode)
+        g.ended = false; g.acc = 0; g.downFor = 0
+        retries = g.world.retries
+        if (mode === "start") newBest = false
+        keysTapped = ({})
+        syncState()
+        canvas.requestPaint()
+    }
+    function stepCount() { return g ? g.steps : 0 }
+    /** "<level index> <worldHash>" (bundled pack) or "<level key> <simHash>" (split game). */
+    function worldHashText() {
+        if (!g || !g.world.s) return ""
+        return g.split ? (g.world.key + " " + Sim.hex8(Sim.simHash(g.world.s))) : (g.world.level + " " + Sim.hex8(Sim.worldHash(g.world)))
+    }
+    /** Tests: run these inputs now, one engine step each (no rendering, no keys). Returns how many were taken (a split game stops at a hold). */
+    function runInputs(list) {
+        if (!g) return 0
+        var n = 0
+        for (var i = 0; i < list.length; i++) {
+            if (holdingNow()) break
+            stepWith(list[i] | 0)
+            n++
+        }
+        syncState()
+        return n
+    }
+    function renderNow() { canvas.requestPaint() }
+
+    // ------------------------------------------------------------------ input
+
+    function keyBit(k) {
+        if (k === Qt.Key_Left || k === Qt.Key_A) return Sim.IN_LEFT
+        if (k === Qt.Key_Right || k === Qt.Key_D) return Sim.IN_RIGHT
+        if (k === Qt.Key_Space || k === Qt.Key_Up || k === Qt.Key_W || k === Qt.Key_Z || k === Qt.Key_X) return Sim.IN_JUMP
+        return 0
+    }
+    function isGameKey(event) {
+        if (event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) return false
+        var k = event.key
+        return keyBit(k) !== 0 || k === Qt.Key_R || k === Qt.Key_P || k === Qt.Key_M || k === Qt.Key_Escape || k === Qt.Key_C || k === Qt.Key_Return || k === Qt.Key_Enter
+    }
+    function keyMask() {
+        var b = 0, k
+        for (k in keysDown) if (keysDown[k]) b |= keysDown[k]
+        for (k in keysTapped) b |= keysTapped[k]
+        keysTapped = ({})
+        return b
+    }
+
+    // the browser's own window shortcuts (Escape, Left/Right for PDFs) must not take the game keys
+    Keys.onShortcutOverride: function(event) { if (isGameKey(event)) event.accepted = true }
+    Keys.onPressed: function(event) {
+        if (!isGameKey(event)) return
+        event.accepted = true
+        var k = event.key
+        if (selecting) {
+            if (k === Qt.Key_Left || k === Qt.Key_A) moveSelect(-1)
+            else if (k === Qt.Key_Right || k === Qt.Key_D) moveSelect(1)
+            else if (event.isAutoRepeat) return
+            else if ((keyBit(k) & Sim.IN_JUMP) || k === Qt.Key_Return || k === Qt.Key_Enter) pickLook(selectIndex)
+            else if (k === Qt.Key_C) closeSelect()
+            else if (k === Qt.Key_Escape) { if (selectMidRun) closeSelect(); else closeRequested() }
+            return
+        }
+        if (event.isAutoRepeat) return
+        if (k === Qt.Key_C) { openSelect(); return }
+        var bit = keyBit(k)
+        if (bit && status === Sim.ST_GAMEOVER && (bit & Sim.IN_JUMP)) { continueGame("start"); return }
+        if (bit) { keysDown[k] = bit; keysTapped[k] = bit; return }
+        if (k === Qt.Key_R) {
+            // no R while playing (Jef): only once a run is over
+            if (status === Sim.ST_GAMEOVER) continueGame("start")
+            else if (status === Sim.ST_WON || status === Sim.ST_EXIT) restart()
+        }
+        else if (k === Qt.Key_P) setPaused(!paused)
+        else if (k === Qt.Key_M) toggleMode()
+        else if (k === Qt.Key_Escape) closeRequested()
+    }
+    Keys.onReleased: function(event) {
+        if (!isGameKey(event)) return
+        event.accepted = true
+        if (event.isAutoRepeat) return
+        delete keysDown[event.key]
+    }
+    onActiveFocusChanged: if (!activeFocus) keysDown = ({}) // never pause: scripts drive setHeld() without focus
+
+    // ------------------------------------------------------------------ stepping
+
+    function stepWith(input) {
+        // retry before the next input, after retryFrames frames of showing DEAD / TIME UP (playtest.ts)
+        // replay markers first (sim.ts): 512 / 1024 continue at game over, then 256 or DEAD / TIME UP spends a life
+        if ((input & Sim.IN_CONTINUE) && !holdingNow()) continueGame("level")
+        if ((input & Sim.IN_START_OVER) && !holdingNow()) continueGame("start")
+        var ws = g.world.s
+        if ((input & Sim.IN_RETRY) && !holdingNow()) retryLevel()
+        else if (autoRetry && ws && (ws.status === Sim.ST_DEAD || ws.status === Sim.ST_TIMEOUT) && !holdingNow()) {
+            g.downFor = (g.downFor || 0) + 1
+            if (g.downFor >= retryFrames) retryLevel()
+        }
+        input = input & 255
+        if (g.split) { if (g.game.step(input)) g.steps++; return }
+        Sim.worldStep(g.levels, g.world, input)
+        g.steps++
+    }
+    function stepOnce() {
+        if (!g || holdingNow()) return
+        var k = keyMask()
+        stepWith(k !== 0 ? k : heldMask)
+    }
+
+    function statusName(st) {
+        return st === Sim.ST_PLAYING ? "PLAYING" : st === Sim.ST_WON ? "WON" : st === Sim.ST_DEAD ? "DEAD" : st === Sim.ST_TIMEOUT ? "TIMEOUT" : st === Sim.ST_EXIT ? "EXIT NOT CONNECTED" : st === Sim.ST_GAMEOVER ? "GAME OVER" : "?"
+    }
+
+    function syncState() {
+        if (!g || !g.world.s) return
+        var w = g.world, s = w.s, lv = g.pack.levels[w.level]
+        if (levelIndex !== w.level) levelIndex = w.level
+        if (levelName !== lv.name) levelName = lv.name
+        if (levelKey !== lv.key) levelKey = lv.key
+        if (score !== s.score) score = s.score
+        if (coins !== s.coins) coins = s.coins
+        if (lives !== s.lives) lives = s.lives
+        if (status !== s.status) { status = s.status; statusText = statusName(s.status) }
+        if (s.status !== Sim.ST_PLAYING && !g.ended) {
+            g.ended = true
+            if (s.status === Sim.ST_WON && s.score > best) { best = s.score; newBest = true }
+        }
+        var obj = ""
+        if (lv.objective === 0) {
+            var hasGoal = false
+            for (var i = 0; i < lv.entities.length; i++) if (lv.entities[i].type === Hpk.ENT_GOAL) { hasGoal = true; break }
+            obj = hasGoal ? "REACH GOAL" : "FIND THE EXIT"
+        } else if (lv.objective === 1) {
+            var items = 0
+            for (var j = 0; j < lv.entities.length; j++) if (lv.entities[j].type === Hpk.ENT_COIN || lv.entities[j].type === Hpk.ENT_COLLECTIBLE) items++
+            obj = "ITEMS " + (items - s.itemsLeft) + "/" + items
+        } else if (lv.objective === 3) obj = "TARGET " + lv.scoreTarget
+        else {
+            var en = 0
+            for (var e = 0; e < lv.entities.length; e++) if (lv.entities[e].type === Hpk.ENT_ENEMY) en++
+            obj = "ENEMIES " + (en - s.enemiesLeft) + "/" + en
+        }
+        if (hudObjective !== obj) hudObjective = obj
+        var tt = lv.timeLimit ? ("TIME " + Math.max(0, lv.timeLimit - Math.floor(s.frame / 60))) : ""
+        if (hudTime !== tt) hudTime = tt
+        // running power-ups, in kind order from x 104, 18 px apart (the editor's HUD); the number blinks red in the last 2 s
+        var bl = [], sig = ""
+        if (s.boost) for (var k = 1; k < Sim.BOOST_SLOTS; k++) {
+            if (!(s.boost[k] > 0)) continue
+            var secs = k === Sim.BOOST_SHIELD ? "" : String(Math.ceil(s.boost[k] / 60))
+            var red = k !== Sim.BOOST_SHIELD && s.boost[k] <= 120 && ((s.frame >> 3) & 1) === 1
+            bl.push({ kind: k, x: 104 + 18 * bl.length, secs: secs, red: red })
+            sig += k + ":" + secs + (red ? "r" : "") + ";"
+        }
+        if (sig !== g.boostSig) { g.boostSig = sig; boostList = bl; hudCanvas.requestPaint() }
+    }
+
+    function tick(dtSec) {
+        if (!g) return
+        var t0 = Date.now()
+        var ms = dtSec * 1000
+        if (!(ms > 0)) ms = 0
+        if (g.fresh) { g.fresh = false; ms = Math.min(ms, stepMs) } // first tick after a (re)start
+        g.acc += ms
+        var n = 0
+        if (holdingNow()) g.acc = 0 // waiting for a level: nothing steps, the frame stays
+        while (g.acc >= stepMs && n < maxCatchUp) { stepOnce(); g.acc -= stepMs; n++; if (holdingNow()) { g.acc = 0; break } }
+        if (g.acc >= stepMs) {
+            var drop = Math.floor(g.acc / stepMs)
+            g.dropped += drop
+            g.w1.dropped += drop; g.w5.dropped += drop
+            g.acc -= drop * stepMs
+        }
+        if (n > 0) { syncState(); canvas.requestPaint() }
+        var work = Date.now() - t0
+        var wins = [g.w1, g.w5]
+        for (var i = 0; i < 2; i++) {
+            var W = wins[i]
+            W.t += ms; W.ticks++; W.sum += ms; if (ms > W.worst) W.worst = ms
+            W.work += work; if (work > W.worstWork) W.worstWork = work
+            W.steps += n
+        }
+        if (g.w1.t >= 1000) publish()
+        if (g.w5.t >= 5000) {
+            console.log("lns-game-stats " + JSON.stringify(windowStats(g.w5)))
+            g.w5 = newWindow()
+        }
+    }
+
+    function resetWindows() { if (g) { g.w1 = newWindow(); g.w5 = newWindow(); g.fresh = true } }
+
+    function round2(v) { return Math.round(v * 100) / 100 }
+    function windowStats(W) {
+        return {
+            fps: W.t > 0 ? round2(W.paints * 1000 / W.t) : 0,
+            avgMs: W.ticks ? round2(W.sum / W.ticks) : 0,
+            worstMs: round2(W.worst),
+            dropped: g.dropped,
+            droppedInWindow: W.dropped,
+            mode: renderMode,
+            level: g.world.level,
+            levelName: g.world.s ? g.pack.levels[g.world.level].name : "",
+            loading: loadingKey,
+            score: g.world.s ? g.world.s.score : 0,
+            status: g.world.s ? g.world.s.status : 0,
+            steps: g.steps,
+            stepsPerSec: W.t > 0 ? round2(W.steps * 1000 / W.t) : 0,
+            workMs: W.ticks ? round2(W.work / W.ticks) : 0,
+            worstWorkMs: W.worstWork,
+            paintMs: W.paints ? round2(W.paint / W.paints) : 0,
+            worstPaintMs: W.worstPaint,
+            composeMs: (renderMode === "B" && W.paints) ? round2(W.compose / W.paints) : 0,
+            copyMs: (renderMode === "B" && W.paints) ? round2(W.copy / W.paints) : 0,
+            changedPx: renderMode === "B" ? g.lastChanged : 0,
+            windowMs: Math.round(W.t),
+            scale: pixelScale,
+            dpr: (player.Window.window ? player.Window.window.devicePixelRatio : 1),
+            paused: paused,
+            strategy: canvas.renderStrategy === Canvas.Immediate ? "Immediate" : canvas.renderStrategy === Canvas.Threaded ? "Threaded" : "Cooperative"
+        }
+    }
+
+    function publish() {
+        var st = windowStats(g.w1)
+        stats = st
+        fps = st.fps; avgFrameMs = st.avgMs; worstFrameMs = st.worstMs
+        avgWorkMs = st.workMs; worstWorkMs = st.worstWorkMs
+        stepsDropped = g.dropped
+        steps = g.steps
+        g.w1 = newWindow()
+    }
+
+    Timer { id: noticeTimer; interval: 8000; onTriggered: player.notice = "" }
+
+    FrameAnimation {
+        id: loop
+        running: player.autoRun && player.loaded && player.visible && !player.paused && !player.selecting && !player.filming
+        onRunningChanged: player.resetWindows()
+        onTriggered: player.tick(frameTime)
+    }
+
+    // ------------------------------------------------------------------ drawing
+
+    /** Mode A atlases for every sprite set and tileset the art holds (a split game's art grows per level). */
+    function syncAtlases(ctx) {
+        var atlas = g.atlas || { sprites: {}, tiles: {}, version: -1 }
+        var art = g.art, i, si, s, L, img, flipImg
+        for (i = 0; i < art.spriteList.length; i++) {
+            si = art.spriteList[i]
+            s = art.sprites[si]
+            if (atlas.sprites[si] && atlas.sprites[si].version === s.version) continue
+            L = Art.atlasLayout(s.frames, s.w, s.h)
+            img = ctx.createImageData(L.width, L.height)
+            Art.fillAtlas(img.data, L, s.px, s.w, s.h)
+            flipImg = null
+            if (s.flip) {
+                flipImg = ctx.createImageData(L.width, L.height)
+                Art.fillAtlas(flipImg.data, L, s.flip, s.w, s.h)
+            }
+            atlas.sprites[si] = { img: img, flip: flipImg, layout: L, w: s.w, h: s.h, version: s.version }
+        }
+        for (i = 0; i < art.tilesetList.length; i++) {
+            var ti = art.tilesetList[i], t = art.tilesets[ti]
+            if (atlas.tiles[ti]) continue
+            L = Art.atlasLayout(t.count, t.w, t.h)
+            img = ctx.createImageData(L.width, L.height)
+            Art.fillAtlas(img.data, L, t.px, t.w, t.h)
+            atlas.tiles[ti] = { img: img, layout: L, w: t.w, h: t.h, count: t.count }
+        }
+        atlas.version = art.version
+        return atlas
+    }
+
+    function sinkA(ctx) {
+        var atl = g.atlas
+        return {
+            clear: function() { ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, Art.SCREEN_W, Art.PLAY_H) },
+            tile: function(ti, k, x, y) {
+                var a = atl.tiles[ti]
+                if (!a || k >= a.count) return
+                var L = a.layout
+                ctx.drawImage(a.img, (k % L.cols) * a.w, Math.floor(k / L.cols) * a.h, a.w, a.h, x, y, a.w, a.h)
+            },
+            sprite: function(si, f, x, y, flip) {
+                var a = atl.sprites[si]
+                if (!a) return
+                var L = a.layout
+                ctx.drawImage(flip && a.flip ? a.flip : a.img, (f % L.cols) * a.w, Math.floor(f / L.cols) * a.h, a.w, a.h, x, y, a.w, a.h)
+            },
+            rect: function(x, y, w, h, r, gg, b, a256) {
+                ctx.fillStyle = Qt.rgba(r / 255, gg / 255, b / 255, Math.min(1, a256 / 256))
+                ctx.fillRect(x, y, w, h)
+            }
+        }
+    }
+
+    /** An ImageData holding sprite si's frame f, scaled k times (nearest) or fitted into a box (fit > 0), cached per canvas. */
+    function spriteImage(ctx, cache, si, f, k, fit) {
+        var key = si + "/" + f + "/" + k + "/" + fit
+        if (cache[key]) return cache[key]
+        var s = g && g.art ? g.art.sprites[si] : null
+        if (!s) return null
+        var sc = Art.scaleRgba(s.px[f % s.frames], s.w, s.h, k, fit)
+        var img = ctx.createImageData(sc.w, sc.h)
+        Art.fillAtlas(img.data, { cols: 1, width: sc.w, height: sc.h }, [sc.px], sc.w, sc.h)
+        cache[key] = img
+        return img
+    }
+    /** The character select: the picked one big and walking, the row of all of them below. */
+    function paintSelect() {
+        var ctx = selectCanvas.getContext("2d")
+        if (!ctx) return
+        ctx.clearRect(0, 0, Art.SCREEN_W, Art.SCREEN_H)
+        if (!g || !g.pack || !g.pack.looks) return
+        if (!g.selCache) g.selCache = {}
+        var P = g.pack.looks, n = P.list.length, row = Math.min(1, P.powerCount - 1)
+        var cur = P.list[Math.max(0, Math.min(n - 1, selectIndex))]
+        var walk = g.art.sprites[cur.rows[row][1]]
+        if (walk) {
+            var big = spriteImage(ctx, g.selCache, cur.rows[row][1], selectTick, 3, 0)
+            if (big) ctx.drawImage(big, Math.floor((Art.SCREEN_W - big.width) / 2), 118 - big.height)
+        }
+        var cell = Math.floor(Art.SCREEN_W / n), x0 = Math.floor((Art.SCREEN_W - cell * n) / 2)
+        for (var i = 0; i < n; i++) {
+            var si = P.list[i].rows[row][0], sp = g.art.sprites[si]
+            if (!sp) continue
+            var img = spriteImage(ctx, g.selCache, si, i === selectIndex ? (selectTick >> 1) : 0, 1, 0)
+            var cx = x0 + i * cell + Math.floor((cell - sp.w) / 2), cy = 190 - sp.h
+            if (i === selectIndex) {
+                ctx.fillStyle = "#2a2a44"; ctx.fillRect(x0 + i * cell + 1, 150, cell - 2, 44)
+                ctx.strokeStyle = "#ffd25a"; ctx.lineWidth = 1; ctx.strokeRect(x0 + i * cell + 1.5, 150.5, cell - 3, 43)
+            }
+            if (img) ctx.drawImage(img, cx, cy)
+        }
+    }
+    /** HUD power-up icons: each running kind's default sprite fitted into 14 px (the numbers are Texts). */
+    function paintHud() {
+        var ctx = hudCanvas.getContext("2d")
+        if (!ctx) return
+        ctx.clearRect(0, 0, Art.SCREEN_W, Art.HUD_H)
+        if (!g || !g.pack) return
+        if (!g.hudCache) g.hudCache = {}
+        var ps = Hpk.powerSprites(g.pack)
+        for (var i = 0; i < boostList.length; i++) {
+            var b = boostList[i], si = ps[b.kind]
+            if (si === Hpk.NONE) continue
+            var img = spriteImage(ctx, g.hudCache, si, 0, 1, 14)
+            if (img) ctx.drawImage(img, b.x + Math.floor((14 - img.width) / 2), 5 + Math.floor((14 - img.height) / 2))
+        }
+    }
+
+    // ------------------------------------------------------------------ recording (tests, the video)
+
+    /** "v*n,v*n,..." (or a plain array) to one input per frame. */
+    function unrle(x) {
+        if (typeof x !== "string") return x || []
+        var out = [], parts = x.split(",")
+        for (var i = 0; i < parts.length; i++) {
+            if (!parts[i]) continue
+            var q = parts[i].split("*"), v = q[0] | 0, n = q.length > 1 ? (q[1] | 0) : 1
+            for (var k = 0; k < n; k++) out.push(v)
+        }
+        return out
+    }
+    /**
+     * Record a run as PNG shots: spec = { dir, every (frames per shot, 2), scale (3), pre: [["wait", n] | ["right", 1] |
+     * ["left", 1] | ["pick", 1] ...] on the character select, inputs (array or "v*n,..."), tail (frames after the inputs) }.
+     * Steps in-process (the frame loop stops), waits a frame for the paint, then grabs the device screen. Poll filming / filmShots.
+     */
+    function film(spec) {
+        if (!g) return "no game"
+        var inputs = unrle(spec.inputs), pre = []
+        var steps = spec.pre || []
+        for (var i = 0; i < steps.length; i++) for (var k = 0; k < (steps[i][1] | 0); k++) pre.push(k === 0 ? steps[i][0] : "wait")
+        g.film = { spec: spec, inputs: inputs, pre: pre, frame: 0, shot: 0, every: spec.every || 2, scale: spec.scale || 3,
+                   total: pre.length + inputs.length + (spec.tail || 0), started: Date.now() }
+        filmError = ""; filmShots = 0
+        filming = true
+        if (pre.length) { selecting = false; lookChosen = false; openSelect() }
+        filmNext()
+        return "filming " + g.film.total + " frames, " + Math.ceil(g.film.total / g.film.every) + " shots"
+    }
+    function filmNext() {
+        var f = g.film
+        for (var n = 0; n < f.every && f.frame < f.total; n++) {
+            if (f.frame < f.pre.length) {
+                var a = f.pre[f.frame]
+                if (a === "right") moveSelect(1); else if (a === "left") moveSelect(-1); else if (a === "pick") pickLook(selectIndex)
+                if (f.frame % 6 === 0) selectTick++
+            } else if (holdingNow()) break // a level is on its way: shoot the same frame again
+            else stepWith(f.frame < f.pre.length + f.inputs.length ? f.inputs[f.frame - f.pre.length] : 0)
+            f.frame++
+        }
+        syncState()
+        canvas.requestPaint(); hudCanvas.requestPaint()
+        if (selecting) selectCanvas.requestPaint()
+        filmTimer.restart()
+    }
+    function filmGrab() {
+        var f = g.film
+        var ok = screen.grabToImage(function(r) {
+            var name = f.spec.dir + "/f" + ("00000" + f.shot).slice(-6) + ".png"
+            if (!r.saveToFile(name)) { filmError = "could not save " + name; filming = false; return }
+            f.shot++; filmShots = f.shot
+            if (f.frame >= f.total) { filming = false; console.log("lns-game-film done " + f.shot + " shots in " + (Date.now() - f.started) + " ms"); return }
+            filmNext()
+        }, Qt.size(Art.SCREEN_W * f.scale, Art.SCREEN_H * f.scale))
+        if (!ok) { filmError = "grabToImage refused"; filming = false }
+    }
+    Timer { id: filmTimer; interval: 40; repeat: false; onTriggered: player.filmGrab() }
+    Timer { interval: 100; repeat: true; running: player.selecting && !player.filming; onTriggered: { player.selectTick++; selectCanvas.requestPaint() } }
+
+    function paintFrame() {
+        if (!g) return
+        var t0 = Date.now()
+        var ctx = canvas.getContext("2d")
+        if (!ctx) return
+        if (!g.world.s) { ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, Art.SCREEN_W, Art.PLAY_H); return } // the start level is on its way
+        if (!g.atlas || g.atlas.version !== g.art.version) g.atlas = syncAtlases(ctx)
+        var w = g.world, li = w.level
+        ctx.globalAlpha = 1
+        ctx.globalCompositeOperation = "source-over"
+        if (renderMode === "B") {
+            if (!g.img) { g.img = ctx.createImageData(Art.SCREEN_W, Art.PLAY_H); g.prev.fill(1) }
+            Art.drawWorld(g.pack, g.art, li, g.levels[li], w.s, g.sinkB, player.look)
+            var tc = Date.now()
+            g.lastChanged = Art.copyChanged(g.fb, g.prev, g.img.data)
+            var tcopy = Date.now() - tc
+            g.w1.compose += tc - t0; g.w5.compose += tc - t0
+            g.w1.copy += tcopy; g.w5.copy += tcopy
+            // Qt 6.11: the 3-argument putImageData draws nothing; the 7-argument form works.
+            ctx.putImageData(g.img, 0, 0, 0, 0, Art.SCREEN_W, Art.PLAY_H)
+        } else {
+            Art.drawWorld(g.pack, g.art, li, g.levels[li], w.s, sinkA(ctx), player.look)
+        }
+        var ms = Date.now() - t0
+        paintCount++
+        var wins = [g.w1, g.w5]
+        for (var i = 0; i < 2; i++) { wins[i].paints++; wins[i].paint += ms; if (ms > wins[i].worstPaint) wins[i].worstPaint = ms }
+    }
+
+    Rectangle { anchors.fill: parent; color: "#000000" }
+
+    MouseArea {
+        anchors.fill: parent
+        onPressed: player.forceActiveFocus()
+    }
+
+    // The device screen, scaled by a whole number around its centre.
+    Item {
+        id: screen
+        width: Art.SCREEN_W
+        height: Art.SCREEN_H
+        scale: player.pixelScale
+        transformOrigin: Item.TopLeft
+        x: Math.floor((player.width - Art.SCREEN_W * player.pixelScale) / 2)
+        y: Math.floor((player.height - Art.SCREEN_H * player.pixelScale) / 2)
+
+        Canvas {
+            id: canvas
+            objectName: "lnsGameCanvas"
+            width: Art.SCREEN_W
+            height: Art.PLAY_H
+            smooth: false
+            antialiasing: false
+            renderTarget: Canvas.Image
+            renderStrategy: Canvas.Cooperative
+            onPaint: player.paintFrame()
+            onAvailableChanged: if (available) requestPaint()
+        }
+
+        // HUD: the bottom 48 px of the device screen (gfx.ts hud()).
+        Rectangle {
+            y: Art.PLAY_H
+            width: Art.SCREEN_W
+            height: Art.HUD_H
+            color: "#111111"
+            Rectangle { width: parent.width; height: 1; color: "#333333" }
+            Text { x: 8; y: 6; text: player.hudObjective; color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text {
+                x: 8; y: 17; color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8
+                text: "SCORE " + ("000000" + player.score).slice(-Math.max(6, String(player.score).length))
+            }
+            Text { x: 250; y: 6; text: player.hudTime; color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { x: 8; y: 28; text: player.levelName.slice(0, 38).toUpperCase(); color: "#888888"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { x: 250; y: 17; objectName: "lnsGameCoins"; text: "COINS " + ("00" + player.coins).slice(-Math.max(2, String(player.coins).length)); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { x: 250; y: 28; objectName: "lnsGameLives"; text: "LIVES " + player.lives; color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
+            Canvas {
+                id: hudCanvas
+                objectName: "lnsGameHudIcons"
+                width: Art.SCREEN_W; height: Art.HUD_H
+                smooth: false; antialiasing: false
+                renderTarget: Canvas.Image; renderStrategy: Canvas.Cooperative
+                onPaint: player.paintHud()
+            }
+            Repeater {
+                model: player.boostList
+                Text {
+                    x: modelData.x; y: 20; width: 14
+                    horizontalAlignment: Text.AlignHCenter
+                    text: modelData.secs
+                    color: modelData.red ? "#ff5a5a" : "#dddddd"
+                    font.family: "Menlo"; font.pixelSize: 8
+                }
+            }
+        }
+
+        // Character select (over the playfield and HUD)
+        Item {
+            id: selectView
+            objectName: "lnsGameSelect"
+            visible: player.selecting && player.loaded
+            width: Art.SCREEN_W; height: Art.SCREEN_H
+            Rectangle { anchors.fill: parent; color: "#0d0d18" }
+            Canvas {
+                id: selectCanvas
+                width: Art.SCREEN_W; height: Art.SCREEN_H
+                smooth: false; antialiasing: false
+                renderTarget: Canvas.Image; renderStrategy: Canvas.Cooperative
+                onPaint: player.paintSelect()
+            }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 12; text: "PICK YOUR CHARACTER"; color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 12; font.bold: true }
+            Text {
+                objectName: "lnsGameSelectName"
+                anchors.horizontalCenter: parent.horizontalCenter; y: 126
+                text: player.lookNames.length ? String(player.lookNames[Math.max(0, Math.min(player.lookNames.length - 1, player.selectIndex))]).toUpperCase() : ""
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10
+            }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 222; text: player.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
+        }
+
+        // End of a run (playtest.ts): over the playfield
+        Rectangle {
+            visible: player.loaded && player.status !== 0
+            y: 70; width: Art.SCREEN_W; height: 50
+            color: Qt.rgba(0, 0, 0, 0.55)
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter; y: 8
+                color: player.status === 1 ? "#77ff77" : "#ff7777"
+                font.family: "Menlo"; font.pixelSize: 16
+                text: player.status === 1 ? (player.newBest ? "NEW BEST!" : "LEVEL COMPLETE")
+                    : player.status === 2 ? "YOU DIED" : player.status === 3 ? "TIME UP" : player.status === 4 ? "EXIT NOT CONNECTED"
+                    : player.status === 5 ? "GAME OVER" : ""
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter; y: 32
+                color: "#cccccc"; font.family: "Menlo"; font.pixelSize: 8
+                objectName: "lnsGameEndLine"
+                text: (player.status === 2 || player.status === 3) && player.autoRetry
+                    ? (player.lives > 1 ? ((player.lives - 1) + (player.lives === 2 ? " LIFE" : " LIVES") + " LEFT · BACK TO " + player.levelName.toUpperCase())
+                                        : "LAST LIFE LOST")
+                    : player.status === 5 ? ("SCORE " + player.score + " · JUMP OR R TO START AGAIN")
+                    : ("SCORE " + player.score + " · BEST " + player.best + " · R start over · Esc close")
+            }
+        }
+
+        Rectangle {
+            visible: player.paused && player.loaded
+            anchors.centerIn: parent
+            width: 80; height: 20; color: Qt.rgba(0, 0, 0, 0.6)
+            Text { anchors.centerIn: parent; text: "PAUSED"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10 }
+        }
+
+        // Split game: a step is waiting for the level an exit leads to (nothing steps, the frame stays).
+        Rectangle {
+            objectName: "lnsGameLoadingBox"
+            visible: player.loadingKey !== ""
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 84
+            width: loadingText.implicitWidth + 24; height: 22; radius: 3
+            color: Qt.rgba(0, 0, 0, 0.7)
+            Accessible.role: Accessible.StaticText
+            Accessible.name: loadingText.text
+            Text {
+                id: loadingText
+                objectName: "lnsGameLoading"
+                visible: player.loadingKey !== ""
+                anchors.centerIn: parent
+                text: "Loading " + player.loadingKey + "…"
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10
+            }
+        }
+        // Split game: why an exit does nothing (a level failed or was refused, or it leads outside this game).
+        Rectangle {
+            visible: player.notice !== ""
+            x: 4; y: Art.PLAY_H - 18
+            width: Art.SCREEN_W - 8; height: 14
+            color: Qt.rgba(0.35, 0, 0, 0.75)
+            Text {
+                objectName: "lnsGameNotice"
+                visible: player.notice !== ""
+                anchors.fill: parent; anchors.leftMargin: 4
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                text: player.notice
+                color: "#ffdddd"; font.family: "Menlo"; font.pixelSize: 7
+            }
+        }
+    }
+
+    // Test overlay: what is being measured, in real pixels at the top left.
+    Rectangle {
+        x: 8; y: 8
+        width: statsCol.width + 16; height: statsCol.height + 12
+        radius: 4
+        color: Qt.rgba(0, 0, 0, 0.7)
+        visible: player.loaded && player.showStats
+        Column {
+            id: statsCol
+            x: 8; y: 6
+            spacing: 2
+            Text {
+                color: "#9fe7a4"; font.family: "Menlo"; font.pixelSize: 12
+                text: "TEST · mode " + player.renderMode + (player.renderMode === "A" ? " (drawImage per tile)" : " (one putImageData)")
+                    + " · " + player.stats.fps + " fps · frame avg " + player.stats.avgMs + " ms, worst " + player.stats.worstMs + " ms"
+            }
+            Text {
+                color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 12
+                text: "work " + player.stats.workMs + " ms · paint " + player.stats.paintMs + " ms (worst "
+                    + player.stats.worstPaintMs + ") · dropped " + player.stepsDropped
+                    + " · steps " + player.steps + " · x" + player.pixelScale
+            }
+            Text {
+                color: "#aaaaaa"; font.family: "Menlo"; font.pixelSize: 11
+                text: "level " + (player.levelIndex + 1) + "/" + player.levelCount + " " + player.levelName + " · score " + player.score
+                    + " · ←→/AD move · Space/↑/W/Z/X jump · P pause · M mode · Esc close"
+            }
+        }
+    }
+
+    // Close (top right)
+    Rectangle {
+        id: closeBtn
+        anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 8
+        width: 28; height: 28; radius: 4
+        color: closeArea.containsMouse ? "#444444" : "#222222"
+        Accessible.role: Accessible.Button
+        Accessible.name: "Close game"
+        Text { anchors.centerIn: parent; text: "✕"; color: "#ffffff"; font.pixelSize: 14 }
+        MouseArea { id: closeArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.closeRequested() }
+    }
+
+    // Load error
+    Text {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 40, 520)
+        visible: !player.loaded && player.loadError !== ""
+        wrapMode: Text.Wrap
+        horizontalAlignment: Text.AlignHCenter
+        color: "#ff9a9a"
+        font.pixelSize: 14
+        text: player.loadError
+    }
+}

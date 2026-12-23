@@ -1,0 +1,525 @@
+// LNS game player for the web gateway: plays the side-scroller game a name's
+// site points at, in any web browser. A web port of LNS Browser's GamePlayer.qml over the SAME engine files
+// (sim.mjs, hpk.mjs, art.mjs, world.mjs, byte for byte): the game is data only, nothing from the pack runs.
+//
+// The page (made by the gateway) says where the art file is: <main id="lns-game" data-art="/game.hpk">.
+// Levels are levels/<key>.hpk next to it, fetched as exits lead to them (world.mjs holds a step until the
+// level arrives). The gateway checks every file against the SHA-256 pinned in the name's listing.
+//
+// Fixed 60 steps/s from a requestAnimationFrame accumulator, catch-up capped at 4 steps a frame.
+// The playfield is composed in JS into one RGBA buffer (Art.drawWorld + bufferSink, "mode B"), put into a
+// 320x192 canvas, then drawn scaled by a whole number with no smoothing. HUD text is drawn at full size.
+// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · C characters · R start over (after a run).
+import * as Hpk from "./hpk.mjs"
+import * as Sim from "./sim.mjs"
+import * as Art from "./art.mjs"
+import * as World from "./world.mjs"
+
+const W = Art.SCREEN_W, H = Art.SCREEN_H, PH = Art.PLAY_H, HH = Art.HUD_H
+const STEP_MS = 1000 / 60, MAX_CATCH_UP = 4, RETRY_FRAMES = Sim.RETRY_FRAMES
+const FONT = 'Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace'
+
+const main = document.getElementById("lns-game")
+const view = document.getElementById("lns-game-screen")
+const statusLine = document.getElementById("lns-game-status")
+const artPath = main.dataset.art || "/game.hpk"
+const folder = artPath.slice(0, artPath.lastIndexOf("/") + 1)
+const ctx = view.getContext("2d", { alpha: false })
+const pf = document.createElement("canvas")
+pf.width = W; pf.height = PH
+const pctx = pf.getContext("2d")
+
+// ---- state (one plain object, like the QML player's `g`, plus what QML keeps in properties)
+let g = null
+const p = {
+    loaded: false, loadError: "", loadingKey: "", notice: "", noticeUntil: 0,
+    levelIndex: 0, levelName: "", levelKey: "", score: 0, coins: 0, lives: 3, best: 0, newBest: false,
+    status: 0, paused: false, hudObjective: "", hudTime: "", boostList: [],
+    look: -1, lookNames: [], selecting: false, selectMidRun: false, selectIndex: 0, selectTick: 0, lookChosen: false,
+    gameId: "", autoRun: true, heldMask: 0, k: 1
+}
+let keysDown = {}, keysTapped = {}
+let dirty = true, lastT = 0, fresh = true
+
+function say(text) { if (statusLine.textContent !== text) statusLine.textContent = text }
+
+// ------------------------------------------------------------------ loading
+
+function levelLoader(key, done) {
+    const k = String(key)
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(k)) { done("not a level key"); return }
+    fetch(folder + "levels/" + k + ".hpk", { credentials: "omit" })
+        .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
+        .then(function(b) { done(new Uint8Array(b)) }, function(e) { done("levels/" + k + ".hpk could not load: " + (e && e.message ? e.message : e)) })
+}
+
+function newG(extra) {
+    const o = {
+        acc: 0, steps: 0, dropped: 0, ended: false, downFor: 0,
+        fb: new Uint32Array(W * PH), prev: new Uint32Array(W * PH), img: pctx.createImageData(W, PH), sinkB: null,
+        hudCache: {}, selCache: {}, boostSig: ""
+    }
+    for (const key in extra) o[key] = extra[key]
+    o.sinkB = Art.bufferSink(o.fb, o.art)
+    o.prev.fill(1)
+    return o
+}
+
+function loadBytes(bytes) {
+    const art = Art.newArt()
+    const r = World.createGame(bytes, levelLoader, {
+        onLevel: function(game, i) { return Art.addLevelArt(art, game.pack, i, { maxPixels: 4 << 20 }) },
+        onChange: function(game) { if (g && g.game === game) gameChanged() }
+    })
+    if (r.ok) {
+        g = newG({ split: true, game: r.game, pack: r.game.pack, art: art, levels: r.game.sims, world: r.game.w })
+        setupLooks()
+        r.game.start()
+        gameChanged()
+        return
+    }
+    // one file holding the whole game (a bundled pack)
+    const pr = Hpk.openPack(bytes)
+    if (!pr.ok) { fail("This game was refused: " + r.why); return }
+    if (!pr.pack.levels.length) { fail("This game has no levels."); return }
+    const pa = Art.prepareArt(pr.pack, { maxPixels: 4 << 20 })
+    if (!pa.ok) { fail("This game was refused: " + pa.why); return }
+    const levels = Sim.worldFromPack(pr.pack)
+    g = newG({ split: false, pack: pr.pack, art: pa, levels: levels, world: Sim.worldInit(levels, 0) })
+    p.loaded = true
+    setupLooks()
+    syncState()
+    dirty = true
+}
+
+function fail(why) { p.loadError = why; say(why); dirty = true }
+
+/** Split game: a level arrived or failed, a step started or stopped waiting, the player crossed. */
+function gameChanged() {
+    const gm = g.game
+    g.world = gm.w
+    p.loadingKey = gm.loadingKey()
+    const n = gm.notices.length ? gm.notices[gm.notices.length - 1] : ""
+    if (n !== p.notice) { p.notice = n; if (n) p.noticeUntil = performance.now() + 8000 }
+    if (!gm.w.s) { if (gm.error) fail("This game could not start: " + gm.error); dirty = true; return }
+    if (!p.loaded) { p.loaded = true; say("") }
+    syncState()
+    dirty = true
+}
+function holdingNow() { return !!(g && g.split && (g.game.holding || !g.game.w.s)) }
+
+// ------------------------------------------------------------------ characters (cosmetic: no effect on the sim)
+
+function lookStoreKey() { return "lns-game-look:" + p.gameId }
+function setupLooks() {
+    const P = g && g.pack ? g.pack.looks : null
+    const names = []
+    if (P) for (let i = 0; i < P.list.length; i++) names.push(P.list[i].name)
+    p.lookNames = names
+    p.gameId = g.split ? ("art:" + g.game.art.sha256.slice(0, 16)) : ("pack:" + Hpk.sha256Hex(g.pack.bytes).slice(0, 16))
+    let r = -1
+    try { const v = localStorage.getItem(lookStoreKey()); if (v !== null && /^\d+$/.test(v)) r = Number(v) } catch (e) {}
+    p.look = P ? ((r >= 0 && r < P.list.length) ? r : P.defaultLook) : -1
+    p.selectIndex = Math.max(0, p.look)
+    p.selectMidRun = false
+    p.selecting = !!(P && P.list.length > 1)
+}
+function pickLook(i) {
+    const n = p.lookNames.length
+    if (!n) return
+    p.look = Math.max(0, Math.min(n - 1, i | 0))
+    p.lookChosen = true
+    try { localStorage.setItem(lookStoreKey(), String(p.look)) } catch (e) {}
+    p.selecting = false
+    fresh = true
+    if (g) g.prev.fill(1)
+    dirty = true
+}
+function openSelect() {
+    if (p.lookNames.length < 2 || p.selecting) return
+    p.selectIndex = Math.max(0, p.look)
+    p.selectMidRun = p.loaded && p.status === Sim.ST_PLAYING
+    p.selecting = true
+    dirty = true
+}
+function closeSelect() { if (p.selecting && p.selectMidRun) { p.selecting = false; fresh = true; dirty = true } }
+function moveSelect(d) {
+    const n = p.lookNames.length
+    if (!n) return
+    p.selectIndex = (p.selectIndex + (d | 0) + n * 4) % n
+    p.selectTick = 0
+    dirty = true
+}
+
+// ------------------------------------------------------------------ run control
+
+function restart() {
+    if (!g) return
+    if (g.split) { g.game.restart(); g.world = g.game.w } else g.world = Sim.worldInit(g.levels, 0)
+    g.ended = false; g.acc = 0; g.downFor = 0
+    p.newBest = false
+    keysTapped = {}
+    syncState()
+    dirty = true
+}
+/** Spend a life: a new life in the current level, or GAME OVER on the last one. */
+function retryLevel() {
+    if (!g || holdingNow()) return
+    if (g.split) { if (!g.game.retry()) return; g.world = g.game.w } else Sim.worldRetry(g.levels, g.world)
+    g.ended = false; g.acc = 0; g.downFor = 0
+    keysTapped = {}
+    syncState()
+    dirty = true
+}
+/** Game over only: start again from level 1 ("start") or, for replays, in this level ("level"). */
+function continueGame(mode) {
+    if (!g || holdingNow() || !g.world.s || g.world.s.status !== Sim.ST_GAMEOVER) return
+    if (g.split) { if (!g.game.continueGame(mode)) return; g.world = g.game.w } else Sim.worldContinue(g.levels, g.world, mode)
+    g.ended = false; g.acc = 0; g.downFor = 0
+    if (mode === "start") p.newBest = false
+    keysTapped = {}
+    syncState()
+    dirty = true
+}
+function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = true }
+
+// ------------------------------------------------------------------ input
+
+function keyBit(code) {
+    if (code === "ArrowLeft" || code === "KeyA") return Sim.IN_LEFT
+    if (code === "ArrowRight" || code === "KeyD") return Sim.IN_RIGHT
+    if (code === "Space" || code === "ArrowUp" || code === "KeyW" || code === "KeyZ" || code === "KeyX") return Sim.IN_JUMP
+    return 0
+}
+function isGameKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return false
+    const c = e.code
+    return keyBit(c) !== 0 || c === "KeyR" || c === "KeyP" || c === "KeyC" || c === "Escape" || c === "Enter" || c === "NumpadEnter"
+}
+function keyMask() {
+    let b = 0, k
+    for (k in keysDown) if (keysDown[k]) b |= keysDown[k]
+    for (k in keysTapped) b |= keysTapped[k]
+    keysTapped = {}
+    return b
+}
+function press(code, repeat) {
+    if (p.selecting) {
+        if (code === "ArrowLeft" || code === "KeyA") moveSelect(-1)
+        else if (code === "ArrowRight" || code === "KeyD") moveSelect(1)
+        else if (repeat) return
+        else if ((keyBit(code) & Sim.IN_JUMP) || code === "Enter" || code === "NumpadEnter") pickLook(p.selectIndex)
+        else if (code === "KeyC" || code === "Escape") closeSelect()
+        return
+    }
+    if (repeat) return
+    if (code === "KeyC") { openSelect(); return }
+    const bit = keyBit(code)
+    if (bit && p.status === Sim.ST_GAMEOVER && (bit & Sim.IN_JUMP)) { continueGame("start"); return }
+    if (bit) { keysDown[code] = bit; keysTapped[code] = bit; return }
+    if (code === "KeyR") {
+        if (p.status === Sim.ST_GAMEOVER) continueGame("start")
+        else if (p.status === Sim.ST_WON || p.status === Sim.ST_EXIT) restart()
+    } else if (code === "KeyP") setPaused(!p.paused)
+}
+function release(code) { delete keysDown[code] }
+
+window.addEventListener("keydown", function(e) {
+    if (!isGameKey(e)) return
+    e.preventDefault()
+    press(e.code, e.repeat)
+})
+window.addEventListener("keyup", function(e) {
+    if (!isGameKey(e)) return
+    e.preventDefault()
+    release(e.code)
+})
+window.addEventListener("blur", function() { keysDown = {} })
+
+// Touch buttons (shown on touch screens): hold to move, tap to jump; on the character select ◀ ▶ choose, jump picks.
+for (const btn of document.querySelectorAll("[data-key]")) {
+    const code = btn.dataset.key
+    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); press(code, false) }
+    const up = function(e) { e.preventDefault(); btn.classList.remove("down"); release(code) }
+    btn.addEventListener("pointerdown", down)
+    btn.addEventListener("pointerup", up)
+    btn.addEventListener("pointercancel", up)
+    btn.addEventListener("contextmenu", function(e) { e.preventDefault() })
+}
+
+// ------------------------------------------------------------------ stepping
+
+function stepWith(input) {
+    // replay markers first (sim.ts): 512 / 1024 continue at game over, then 256 or DEAD / TIME UP spends a life
+    if ((input & Sim.IN_CONTINUE) && !holdingNow()) continueGame("level")
+    if ((input & Sim.IN_START_OVER) && !holdingNow()) continueGame("start")
+    const ws = g.world.s
+    if ((input & Sim.IN_RETRY) && !holdingNow()) retryLevel()
+    else if (ws && (ws.status === Sim.ST_DEAD || ws.status === Sim.ST_TIMEOUT) && !holdingNow()) {
+        g.downFor = (g.downFor || 0) + 1
+        if (g.downFor >= RETRY_FRAMES) retryLevel()
+    }
+    input = input & 255
+    if (g.split) { if (g.game.step(input)) g.steps++; return }
+    Sim.worldStep(g.levels, g.world, input)
+    g.steps++
+}
+function stepOnce() {
+    if (!g || holdingNow()) return
+    const k = keyMask()
+    stepWith(k !== 0 ? k : p.heldMask)
+}
+
+function syncState() {
+    if (!g || !g.world.s) return
+    const w = g.world, s = w.s, lv = g.pack.levels[w.level]
+    p.levelIndex = w.level; p.levelName = lv.name; p.levelKey = lv.key
+    p.score = s.score; p.coins = s.coins; p.lives = s.lives; p.status = s.status
+    if (s.status !== Sim.ST_PLAYING && !g.ended) {
+        g.ended = true
+        if (s.status === Sim.ST_WON && s.score > p.best) { p.best = s.score; p.newBest = true }
+    }
+    let obj = ""
+    if (lv.objective === 0) {
+        let hasGoal = false
+        for (let i = 0; i < lv.entities.length; i++) if (lv.entities[i].type === Hpk.ENT_GOAL) { hasGoal = true; break }
+        obj = hasGoal ? "REACH GOAL" : "FIND THE EXIT"
+    } else if (lv.objective === 1) {
+        let items = 0
+        for (let j = 0; j < lv.entities.length; j++) if (lv.entities[j].type === Hpk.ENT_COIN || lv.entities[j].type === Hpk.ENT_COLLECTIBLE) items++
+        obj = "ITEMS " + (items - s.itemsLeft) + "/" + items
+    } else if (lv.objective === 3) obj = "TARGET " + lv.scoreTarget
+    else {
+        let en = 0
+        for (let e = 0; e < lv.entities.length; e++) if (lv.entities[e].type === Hpk.ENT_ENEMY) en++
+        obj = "ENEMIES " + (en - s.enemiesLeft) + "/" + en
+    }
+    p.hudObjective = obj
+    p.hudTime = lv.timeLimit ? ("TIME " + Math.max(0, lv.timeLimit - Math.floor(s.frame / 60))) : ""
+    // running power-ups, in kind order from x 104, 18 px apart; the number blinks red in the last 2 s
+    const bl = []
+    if (s.boost) for (let k = 1; k < Sim.BOOST_SLOTS; k++) {
+        if (!(s.boost[k] > 0)) continue
+        const secs = k === Sim.BOOST_SHIELD ? "" : String(Math.ceil(s.boost[k] / 60))
+        const red = k !== Sim.BOOST_SHIELD && s.boost[k] <= 120 && ((s.frame >> 3) & 1) === 1
+        bl.push({ kind: k, x: 104 + 18 * bl.length, secs: secs, red: red })
+    }
+    p.boostList = bl
+}
+
+function running() {
+    return p.autoRun && p.loaded && !p.paused && !p.selecting && document.visibilityState === "visible"
+}
+
+function frame(t) {
+    requestAnimationFrame(frame)
+    const ms = lastT ? Math.max(0, t - lastT) : 0
+    lastT = t
+    if (g && running()) {
+        let dt = ms
+        if (fresh) { fresh = false; dt = Math.min(dt, STEP_MS) } // first frame after a (re)start or a pause
+        g.acc += dt
+        let n = 0
+        if (holdingNow()) g.acc = 0 // waiting for a level: nothing steps, the frame stays
+        while (g.acc >= STEP_MS && n < MAX_CATCH_UP) { stepOnce(); g.acc -= STEP_MS; n++; if (holdingNow()) { g.acc = 0; break } }
+        if (g.acc >= STEP_MS) { const drop = Math.floor(g.acc / STEP_MS); g.dropped += drop; g.acc -= drop * STEP_MS }
+        if (n > 0) { syncState(); composePlayfield(); dirty = true }
+    } else fresh = true
+    if (p.selecting) {
+        const tick = Math.floor(t / 100)
+        if (tick !== p.selectTick) { p.selectTick = tick; dirty = true }
+    }
+    if (p.notice && performance.now() > p.noticeUntil) { p.notice = ""; dirty = true }
+    if (dirty) { dirty = false; draw() }
+}
+
+// ------------------------------------------------------------------ drawing
+
+function fit() {
+    const dpr = window.devicePixelRatio || 1
+    const box = main.getBoundingClientRect()
+    const avW = Math.max(1, box.width) * dpr, avH = Math.max(1, window.innerHeight - 8) * dpr
+    const k = Math.max(1, Math.floor(Math.min(avW / W, avH / H)))
+    if (k !== p.k || view.width !== W * k) {
+        p.k = k
+        view.width = W * k; view.height = H * k
+        view.style.width = (W * k / dpr) + "px"; view.style.height = (H * k / dpr) + "px"
+        dirty = true
+    }
+}
+window.addEventListener("resize", fit)
+
+function composePlayfield() {
+    if (!g || !g.world.s) return
+    const w = g.world, li = w.level
+    Art.drawWorld(g.pack, g.art, li, g.levels[li], w.s, g.sinkB, p.look)
+    Art.copyChanged(g.fb, g.prev, g.img.data)
+    pctx.putImageData(g.img, 0, 0)
+}
+
+/** A small canvas holding sprite si's frame f, scaled k times (nearest) or fitted into a box (fit > 0), cached. */
+function spriteCanvas(cache, si, f, k, fitBox) {
+    const key = si + "/" + f + "/" + k + "/" + fitBox
+    if (cache[key]) return cache[key]
+    const s = g && g.art ? g.art.sprites[si] : null
+    if (!s) return null
+    const sc = Art.scaleRgba(s.px[f % s.frames], s.w, s.h, k, fitBox)
+    const c = document.createElement("canvas")
+    c.width = sc.w; c.height = sc.h
+    const cx = c.getContext("2d")
+    const img = cx.createImageData(sc.w, sc.h)
+    Art.fillAtlas(img.data, { cols: 1, width: sc.w, height: sc.h }, [sc.px], sc.w, sc.h)
+    cx.putImageData(img, 0, 0)
+    cache[key] = c
+    return c
+}
+
+function text(str, x, y, px, color, opts) {
+    const k = p.k
+    ctx.font = (opts && opts.bold ? "bold " : "") + (px * k) + "px " + FONT
+    ctx.fillStyle = color
+    ctx.textBaseline = "top"
+    ctx.textAlign = opts && opts.align ? opts.align : "left"
+    ctx.fillText(str, x * k, y * k)
+}
+function box(x, y, w, h, color) { const k = p.k; ctx.fillStyle = color; ctx.fillRect(x * k, y * k, w * k, h * k) }
+function img(c, x, y) { const k = p.k; ctx.drawImage(c, x * k, y * k, c.width * k, c.height * k) }
+
+function draw() {
+    const k = p.k
+    ctx.imageSmoothingEnabled = false
+    ctx.fillStyle = "#000000"
+    ctx.fillRect(0, 0, view.width, view.height)
+    if (!g || p.loadError) {
+        if (p.loadError) text(p.loadError.slice(0, 52), W / 2, 110, 8, "#ff9a9a", { align: "center" })
+        else text("LOADING…", W / 2, 110, 10, "#dddddd", { align: "center" })
+        return
+    }
+    if (p.selecting && p.loaded) { drawSelect(); return }
+    if (g.world.s) ctx.drawImage(pf, 0, 0, W * k, PH * k)
+    drawHud()
+    if (!p.loaded) { text("LOADING…", W / 2, 90, 10, "#dddddd", { align: "center" }); return }
+    if (p.status !== 0) {
+        box(0, 70, W, 50, "rgba(0,0,0,0.55)")
+        const st = p.status
+        const title = st === 1 ? (p.newBest ? "NEW BEST!" : "LEVEL COMPLETE") : st === 2 ? "YOU DIED" : st === 3 ? "TIME UP"
+            : st === 4 ? "EXIT NOT CONNECTED" : st === 5 ? "GAME OVER" : ""
+        text(title, W / 2, 78, 16, st === 1 ? "#77ff77" : "#ff7777", { align: "center" })
+        const line = (st === 2 || st === 3)
+            ? (p.lives > 1 ? ((p.lives - 1) + (p.lives === 2 ? " LIFE" : " LIVES") + " LEFT · BACK TO " + p.levelName.toUpperCase()) : "LAST LIFE LOST")
+            : st === 5 ? ("SCORE " + p.score + " · JUMP OR R TO START AGAIN")
+            : ("SCORE " + p.score + " · BEST " + p.best + " · R TO START OVER")
+        text(line, W / 2, 102, 8, "#cccccc", { align: "center" })
+    }
+    if (p.paused) { box(W / 2 - 40, H / 2 - 10, 80, 20, "rgba(0,0,0,0.6)"); text("PAUSED", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) }
+    if (p.loadingKey) {
+        const label = "Loading " + p.loadingKey + "…"
+        ctx.font = (10 * k) + "px " + FONT
+        const tw = Math.ceil(ctx.measureText(label).width / k)
+        box(Math.floor((W - tw - 24) / 2), 84, tw + 24, 22, "rgba(0,0,0,0.7)")
+        text(label, W / 2, 89, 10, "#ffffff", { align: "center" })
+    }
+    if (p.notice) {
+        box(4, PH - 18, W - 8, 14, "rgba(89,0,0,0.75)")
+        text(p.notice.slice(0, 70), 8, PH - 15, 7, "#ffdddd")
+    }
+}
+
+function drawHud() {
+    box(0, PH, W, HH, "#111111")
+    box(0, PH, W, 1 / p.k, "#333333")
+    text(p.hudObjective, 8, PH + 6, 8, "#dddddd")
+    text("SCORE " + ("000000" + p.score).slice(-Math.max(6, String(p.score).length)), 8, PH + 17, 8, "#ffd25a")
+    text(p.hudTime, 250, PH + 6, 8, "#dddddd")
+    text(p.levelName.slice(0, 38).toUpperCase(), 8, PH + 28, 8, "#888888")
+    text("COINS " + ("00" + p.coins).slice(-Math.max(2, String(p.coins).length)), 250, PH + 17, 8, "#ffd25a")
+    text("LIVES " + p.lives, 250, PH + 28, 8, "#7fe08a")
+    if (!g || !g.pack) return
+    const ps = Hpk.powerSprites(g.pack)
+    for (let i = 0; i < p.boostList.length; i++) {
+        const b = p.boostList[i], si = ps[b.kind]
+        if (si === Hpk.NONE) continue
+        const c = spriteCanvas(g.hudCache, si, 0, 1, 14)
+        if (c) img(c, b.x + Math.floor((14 - c.width) / 2), PH + 5 + Math.floor((14 - c.height) / 2))
+        if (b.secs) text(b.secs, b.x + 7, PH + 20, 8, b.red ? "#ff5a5a" : "#dddddd", { align: "center" })
+    }
+}
+
+function drawSelect() {
+    const k = p.k
+    box(0, 0, W, H, "#0d0d18")
+    const P = g.pack.looks
+    if (P) {
+        const n = P.list.length, row = Math.min(1, P.powerCount - 1)
+        const cur = P.list[Math.max(0, Math.min(n - 1, p.selectIndex))]
+        const big = spriteCanvas(g.selCache, cur.rows[row][1], p.selectTick, 3, 0)
+        if (big) img(big, Math.floor((W - big.width) / 2), 118 - big.height)
+        const cell = Math.floor(W / n), x0 = Math.floor((W - cell * n) / 2)
+        for (let i = 0; i < n; i++) {
+            const si = P.list[i].rows[row][0], sp = g.art.sprites[si]
+            if (!sp) continue
+            const c = spriteCanvas(g.selCache, si, i === p.selectIndex ? (p.selectTick >> 1) : 0, 1, 0)
+            const cx = x0 + i * cell + Math.floor((cell - sp.w) / 2), cy = 190 - sp.h
+            if (i === p.selectIndex) {
+                box(x0 + i * cell + 1, 150, cell - 2, 44, "#2a2a44")
+                ctx.strokeStyle = "#ffd25a"; ctx.lineWidth = k
+                ctx.strokeRect((x0 + i * cell + 1.5) * k, 150.5 * k, (cell - 3) * k, 43 * k)
+            }
+            if (c) img(c, cx, cy)
+        }
+    }
+    text("PICK YOUR CHARACTER", W / 2, 12, 12, "#ffd25a", { align: "center", bold: true })
+    const nm = p.lookNames.length ? String(p.lookNames[Math.max(0, Math.min(p.lookNames.length - 1, p.selectIndex))]).toUpperCase() : ""
+    text(nm, W / 2, 126, 10, "#ffffff", { align: "center" })
+    text(p.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY", W / 2, 222, 8, "#9a9ab0", { align: "center" })
+}
+
+// ------------------------------------------------------------------ checks (a replay, run in-page)
+
+/** Runs a replay (one input per frame, plain array or "v*n,..." RLE) from a fresh start, waiting at each level
+ *  hold, then resolves with the end state. Normal play pauses while it runs. */
+function unrle(x) {
+    if (typeof x !== "string") return x || []
+    const out = []
+    for (const part of x.split(",")) {
+        if (!part) continue
+        const m = /^(\d+)(?:\*(\d+))?$/.exec(part)
+        if (!m) continue
+        const v = Number(m[1]), n = m[2] ? Number(m[2]) : 1
+        for (let i = 0; i < n; i++) out.push(v)
+    }
+    return out
+}
+async function replay(inputs) {
+    const list = unrle(inputs)
+    p.autoRun = false
+    p.selecting = false
+    restart()
+    const wait = function() { return new Promise(function(r) { setTimeout(r, 20) }) }
+    for (let i = 0; i < list.length; i++) {
+        let tries = 0
+        while (holdingNow()) { if (++tries > 1500) throw new Error("level never arrived: " + p.loadingKey); await wait() }
+        stepWith(list[i] | 0)
+    }
+    while (holdingNow()) await wait()
+    syncState()
+    composePlayfield()
+    dirty = true
+    const s = g.world.s
+    return { steps: g.steps, level: p.levelKey, status: s.status, score: s.score, coins: s.coins, lives: s.lives,
+        hash: g.split ? Sim.hex8(Sim.simHash(s)) : Sim.hex8(Sim.worldHash(g.world)) }
+}
+window.lnsGame = {
+    state: function() { return { loaded: p.loaded, error: p.loadError, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
+    replay: replay,
+    resume: function() { p.autoRun = true; fresh = true }
+}
+
+// ------------------------------------------------------------------ start
+
+fit()
+requestAnimationFrame(frame)
+say("Loading the game…")
+fetch(artPath, { credentials: "omit" })
+    .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
+    .then(function(b) { loadBytes(new Uint8Array(b)) }, function(e) { fail("The game file could not load: " + (e && e.message ? e.message : e)) })

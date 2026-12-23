@@ -1,0 +1,217 @@
+import QtQuick
+import QtTest
+import "qml/game"
+import "testsplit.mjs" as TestSplit
+import "qml/game/sim.mjs" as Sim
+import "qml/game/art.mjs" as Art
+import "scripts.mjs" as Scripts
+import "golden-split.mjs" as Golden
+
+// GamePlayer playing a split pack (an art file + level files fetched by
+// name) under qmltestrunner. A fake loader hands out the embedded starter split after a delay. The
+// scripted run (qmlScript) must hold at the exit with "Loading lab-1…" on screen, keep its frame while
+// holding, cross into lab-1 when it arrives and win there, at the node-verified checkpoints
+// (golden-split.mjs, game-split.test.mjs); both render modes must paint the reference frame in lab-1.
+Item {
+    id: top
+    width: 1000; height: 760
+    property int delayMs: 500
+    property var asked: []
+    property string shotsDir: "/tmp/lns-browser-game-shots/"
+
+    function loader(key, done) {
+        top.asked.push(key)
+        var t = Qt.createQmlObject("import QtQuick; Timer { repeat: false }", top)
+        t.interval = top.delayMs
+        t.triggered.connect(function() {
+            var b = TestSplit.levelBytes(key)
+            done(b ? b : "no such level")
+            t.destroy()
+        })
+        t.start()
+    }
+
+    GamePlayer { id: gp; anchors.fill: parent; autoRun: false; selectOnStart: false; levelLoader: top.loader }
+
+    function findByName(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) { var f = findByName(kids[i], name); if (f) return f }
+        return null
+    }
+
+    TestCase {
+        name: "SplitGame"
+        when: windowShown
+
+        function hashText() { return gp.g.world.key + " " + Sim.hex8(Sim.simHash(gp.g.world.s)) }
+        function paintAndWait() {
+            var before = gp.paintCount
+            gp.renderNow()
+            tryVerify(function() { return gp.paintCount > before }, 5000)
+            wait(60)
+        }
+        // tol: allowed difference per channel. Mode A blends see-through pixels in the canvas, which rounds them
+        // (Sewers 1 tiles: 112,25,18 against the reference 112,24,17); mode B puts the reference pixels, exact.
+        function diffWithReference(tol) {
+            var t = tol || 0
+            var g = gp.g, w = g.world
+            var ref = new Uint32Array(Art.SCREEN_W * Art.PLAY_H)
+            Art.composeFrame(ref, g.pack, g.art, w.level, g.levels[w.level], w.s, gp.look)
+            var r = Math.round(Screen.devicePixelRatio)
+            var DW = Art.SCREEN_W * r, DH = Art.PLAY_H * r
+            var img = gp.canvasItem.getContext("2d").getImageData(0, 0, DW, DH)
+            var d = img.data, bad = 0, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, first = null
+            for (var Y = 0; Y < DH; Y++) {
+                var row = Math.floor(Y / r) * Art.SCREEN_W
+                for (var X = 0; X < DW; X++) {
+                    var v = ref[row + Math.floor(X / r)], o = (Y * DW + X) * 4
+                    if (Math.abs(d[o] - (v & 255)) > t || Math.abs(d[o + 1] - ((v >>> 8) & 255)) > t || Math.abs(d[o + 2] - ((v >>> 16) & 255)) > t || Math.abs(d[o + 3] - (v >>> 24)) > t) {
+                        if (!bad) first = [X, Y, d[o], d[o + 1], d[o + 2], d[o + 3], v & 255, (v >>> 8) & 255, (v >>> 16) & 255, v >>> 24]
+                        bad++; x0 = Math.min(x0, X); y0 = Math.min(y0, Y); x1 = Math.max(x1, X); y1 = Math.max(y1, Y)
+                    }
+                }
+            }
+            if (bad) console.log("diff: " + bad + " pixels in x " + x0 + ".." + x1 + ", y " + y0 + ".." + y1 + "; first (x, y, canvas rgba, reference rgba) " + first.join(" "))
+            return bad
+        }
+        function shot(file) {
+            var res = null
+            gp.grabToImage(function(r) { res = r })
+            tryVerify(function() { return res !== null }, 5000)
+            console.log("shot " + file + " saved=" + res.saveToFile(top.shotsDir + file))
+        }
+
+        function test_1_split_run_holds_crosses_and_wins() {
+            var sc = Scripts.qmlScript(), G = Golden.SPLIT_GOLDEN
+            compare(sc.name, G.script)
+            gp.artBytes = TestSplit.artBytes()
+            verify(gp.splitMode)
+            compare(gp.loadingKey, "swamp-1", "the start level is being fetched")
+            var banner = findByName(gp, "lnsGameLoading")
+            verify(banner !== null && banner.visible, "the loading banner shows")
+            compare(banner.text, "Loading swamp-1…")
+            tryVerify(function() { return gp.loaded && gp.loadingKey === "" }, 5000, "swamp-1 arrives")
+            verify(!banner.visible)
+            compare(gp.levelName, "Swamp 1")
+            compare(gp.worldHashText(), G.checkpoints[0].hash)
+            // run at once: lab-1 (prefetched when swamp-1 started) is still on its way when the player reaches the exit
+            var done = 0, holds = 0, c = 1
+            while (done < sc.inputs.length) {
+                var to = c < G.checkpoints.length ? G.checkpoints[c].step : sc.inputs.length
+                var n = gp.runInputs(sc.inputs.slice(done, to))
+                done += n
+                if (gp.loadingKey !== "") {
+                    holds++
+                    var hk = gp.loadingKey
+                    verify(hk === "lab-1" || hk === "sewers-1", hk)
+                    verify(banner.visible)
+                    compare(banner.text, "Loading " + hk + "…")
+                    compare(gp.statusText, "PLAYING", "a hold is not the end of the run")
+                    shot("game-split-loading.png")
+                    // the live loop does not step while holding: the frame stays
+                    var h0 = hashText(), s0 = gp.stepCount()
+                    gp.autoRun = true
+                    for (var k = 0; k < 5 && gp.loadingKey === hk; k++) { wait(20); if (gp.loadingKey === hk) { compare(hashText(), h0); compare(gp.stepCount(), s0) } }
+                    gp.autoRun = false
+                    tryVerify(function() { return gp.loadingKey === "" }, 5000, hk + " arrives")
+                    verify(!banner.visible)
+                }
+                if (done === to && c < G.checkpoints.length) { compare(hashText(), G.checkpoints[c].hash, "after " + to + " steps"); c++ }
+            }
+            verify(holds >= 1 && holds <= 2, "a hold at an exit whose level is still on its way: " + holds)
+            compare(gp.g.world.key, G.key)
+            compare(gp.levelName, "Sewers 1")
+            compare(gp.status, G.status)
+            compare(gp.statusText, "WON")
+            compare(gp.score, G.score)
+            compare(gp.g.world.exits, G.exits)
+            compare(top.asked.join(","), "swamp-1,lab-1,sewers-1", "each level fetched once")
+            // lab-1's art arrived with it: both render modes paint the reference frame there
+            gp.setMode("A"); paintAndWait(); compare(diffWithReference(2), 0, "mode A at the end (sewers-1), within 2 per channel")
+            gp.setMode("B"); paintAndWait(); compare(diffWithReference(), 0, "mode B at the end (sewers-1), exact")
+            shot("game-split-lab.png")
+        }
+
+        function test_2_restart_keeps_loaded_levels() {
+            gp.restart()
+            compare(gp.loadingKey, "")
+            compare(gp.g.world.key, "swamp-1")
+            compare(gp.score, 0)
+            var sc = Scripts.qmlScript()
+            var n = gp.runInputs(sc.inputs)
+            compare(n, sc.inputs.length, "no hold: every level is loaded")
+            compare(gp.statusText, "WON")
+            compare(top.asked.length, 3)
+        }
+
+        function test_2b_dying_in_lab_1_retries_lab_1_then_game_over() {
+            gp.restart()
+            var sc = Scripts.qmlScript()
+            // play until the run is in lab-1, then kill the player there
+            var i = 0
+            while (i < sc.inputs.length && gp.g.world.key !== "lab-1") { gp.runInputs([sc.inputs[i]]); i++ }
+            compare(gp.g.world.key, "lab-1", "the scripted run reaches lab-1")
+            gp.runInputs(sc.inputs.slice(i, i + 120))
+            var deathScore = gp.score
+            gp.g.world.s.status = Sim.ST_DEAD
+            gp.syncState()
+            compare(gp.statusText, "DEAD")
+            var line = findByName(gp, "lnsGameEndLine")
+            var lives0 = gp.lives
+            verify(lives0 >= 2, "lives " + lives0)
+            verify(line !== null && line.text.indexOf("LEFT · BACK TO LAB 1") > 0, line ? line.text : "no end line")
+            compare(findByName(gp, "lnsGameLives").text, "LIVES " + lives0)
+            // the automatic retry: after retryFrames frames of YOU DIED, the next step starts lab-1 again (not swamp-1)
+            gp.retryFrames = 3
+            gp.runInputs([0, 0])
+            compare(gp.statusText, "DEAD", "still showing YOU DIED")
+            gp.runInputs([0])
+            compare(gp.status, 0, "the level starts again by itself")
+            compare(gp.g.world.key, "lab-1")
+            compare(gp.score, deathScore, "a new life keeps the score")
+            compare(gp.retries, 1)
+            compare(gp.lives, lives0 - 1, "the new life cost one")
+            // R does nothing while playing or dying (Jef: no R mid game)
+            gp.forceActiveFocus()
+            keyClick(Qt.Key_R)
+            compare(gp.g.world.key, "lab-1"); compare(gp.retries, 1); compare(gp.lives, lives0 - 1)
+            // lose every life left: GAME OVER, then jump starts again from swamp-1 (Jef: back to level 1)
+            for (var k = 0; k < 10 && gp.status !== Sim.ST_GAMEOVER; k++) { gp.g.world.s.status = Sim.ST_DEAD; gp.syncState(); gp.runInputs([0, 0, 0]) }
+            compare(gp.statusText, "GAME OVER"); compare(gp.lives, 0)
+            verify(line.text.indexOf("JUMP OR R TO START AGAIN") > 0, line.text)
+            gp.runInputs([Sim.IN_RIGHT])
+            compare(gp.status, Sim.ST_GAMEOVER, "nothing steps at game over")
+            keyClick(Qt.Key_Space)
+            compare(gp.g.world.key, "swamp-1", "jump at game over starts again from swamp-1")
+            compare(gp.lives, Sim.START_LIVES); compare(gp.score, 0); compare(gp.coins, 0); compare(gp.status, 0)
+            gp.retryFrames = 60
+        }
+
+        function test_3_failed_level_shows_a_message_and_the_exit_does_nothing() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            compare(c.status, Component.Ready, c.errorString())
+            var p = c.createObject(top, { width: 400, height: 300, autoRun: false,
+                levelLoader: function(key, done) { done(key === "swamp-1" ? TestSplit.levelBytes(key) : "not found") } })
+            p.artBytes = TestSplit.artBytes()
+            verify(p.loaded)
+            var note = findByName(p, "lnsGameNotice")
+            verify(note !== null && note.visible)
+            verify(note.text.indexOf("Could not load lab-1: not found") >= 0, note.text)
+            var sc = Scripts.qmlScript()
+            compare(p.runInputs(sc.inputs), sc.inputs.length, "never holds on a failed level")
+            compare(p.g.world.key, "swamp-1")
+            verify(p.statusText !== "EXIT NOT CONNECTED")
+            p.destroy()
+        }
+
+        function test_4_bundled_pack_and_bad_art() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            var p = c.createObject(top, { width: 400, height: 300, autoRun: false, artBytes: TestSplit.levelBytes("lab-1"), levelLoader: top.loader })
+            verify(!p.loaded)
+            verify(p.loadError.indexOf("Refused") === 0, p.loadError)
+            p.destroy()
+        }
+    }
+}
