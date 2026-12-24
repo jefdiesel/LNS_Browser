@@ -181,6 +181,11 @@ function soundSite(effects) {
   s.files["/game.hpk"] = withSounds(s.files["/game.hpk"], effects)
   return s.files
 }
+/** Frames until the song for now plays (a song renders within a wall-clock budget a frame, so count frames, not time). */
+function untilPlaying(pl, max = 2000) {
+  for (let i = 0; i < max; i++) { if (pl.game.sound().playing) return true; pl.frames(1) }
+  return pl.game.sound().playing
+}
 /** Past the character screen (Space picks), then one jump (sound starts on that first key). */
 async function jumpOnce(pl) {
   if (pl.game.state().selecting) { pl.key("keydown", "Space"); pl.key("keyup", "Space"); pl.frames(2) }
@@ -210,11 +215,10 @@ test("4b. a song renders a slice per frame, starts once whole, and only the last
   const loops = () => pl.log.sources.filter((x) => x.loop && !x.stopped).length
   assert.equal(pl.game.sound().song.endsWith(":283"), true)
   assert.equal(pl.game.sound().playing, false, "a 9.6 s song is not made in one frame (at most 48000 samples a frame)")
-  pl.frames(12)
-  assert.equal(pl.game.sound().playing, true)
+  assert.equal(untilPlaying(pl), true)
   assert.equal(loops(), 1)
   const inputs = qmlScript().inputs
-  const at = async (n) => { await pl.game.replay(inputs.slice(0, n)); pl.frames(15) }
+  const at = async (n) => { await pl.game.replay(inputs.slice(0, n)); pl.frames(1); untilPlaying(pl) } // a frame first: the song switches in a frame
   await at(700) // lab-1
   assert.equal(pl.game.state().level, "lab-1")
   assert.equal(pl.game.sound().playing, true)
@@ -228,8 +232,7 @@ test("4b. a song renders a slice per frame, starts once whole, and only the last
   pl.frames(2)
   assert.equal(pl.game.state().level, "swamp-1")
   assert.equal(pl.game.sound().playing, false)
-  pl.frames(12)
-  assert.equal(pl.game.sound().playing, true)
+  assert.equal(untilPlaying(pl), true)
   assert.equal(pl.game.sound().kept.length, 2)
 })
 
@@ -335,8 +338,7 @@ test("4f. old Safari (no copyToChannel) plays sound and keeps its first key; a s
   assert.equal(a.game.state().selecting, true)
   a.key("keydown", "Space"); a.key("keyup", "Space") // the first key: starts sound AND picks the character
   assert.equal(a.game.state().selecting, false, "the first key was not lost")
-  a.frames(12)
-  assert.equal(a.game.sound().playing, true, "the song plays")
+  assert.equal(untilPlaying(a), true, "the song plays")
   a.key("keydown", "Space"); a.frames(3); a.key("keyup", "Space"); a.frames(3)
   assert.deepEqual(a.game.sound().effects, ["sfx_jump"])
   // audio that throws: the game goes on, silent, and says so
