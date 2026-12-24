@@ -206,6 +206,57 @@ Item {
             p.destroy()
         }
 
+        // A level that failed to fetch: the whole reason shows (wrapped inside the playfield, not cut off), shows
+        // again when the player reaches its exit, and is fetched again there; this time it arrives and the run
+        // crosses and wins as if it had never failed.
+        function test_3b_failed_level_is_fetched_again_at_its_exit() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            compare(c.status, Component.Ready, c.errorString())
+            var asked = { "lab-1": 0 }
+            var p = c.createObject(top, { width: 400, height: 300, autoRun: false,
+                levelLoader: function(key, done) {
+                    if (key === "lab-1") {
+                        asked["lab-1"]++
+                        if (asked["lab-1"] === 1) { done("the storage node did not answer in time (timed out after 30 s while fetching the level file)"); return }
+                    }
+                    done(TestSplit.levelBytes(key))
+                } })
+            p.artBytes = TestSplit.artBytes()
+            verify(p.loaded)
+            var note = findByName(p, "lnsGameNotice")
+            verify(note.visible)
+            verify(note.text.indexOf("Could not load lab-1: the storage node did not answer") === 0, note.text)
+            verify(note.text.indexOf("Reach its exit to try again.") > 0, note.text)
+            verify(note.lineCount > 1, "wrapped, not cut off: " + note.lineCount)
+            verify(!note.truncated, "the whole line shows")
+            var box = note.parent
+            verify(box.x >= 0 && box.x + box.width <= Art.SCREEN_W, "inside the playfield")
+            verify(box.y >= 0 && box.y + box.height <= Art.PLAY_H, "inside the playfield")
+            var sc = Scripts.qmlScript()
+            compare(p.runInputs(sc.inputs), sc.inputs.length)
+            compare(asked["lab-1"], 2, "fetched again at the exit")
+            compare(p.g.world.key, "sewers-1")
+            compare(p.statusText, "WON")
+            p.destroy()
+        }
+
+        // A level that keeps failing: each time the player arrives on its exit the reason shows again (a new
+        // notice, the timer restarted), even though the text is the same.
+        function test_3c_failed_level_says_why_again_at_its_exit() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            var p = c.createObject(top, { width: 400, height: 300, autoRun: false,
+                levelLoader: function(key, done) { done(key === "swamp-1" ? TestSplit.levelBytes(key) : "not found") } })
+            p.artBytes = TestSplit.artBytes()
+            verify(p.loaded)
+            p.notice = "" // as if the 8 s timer had run out
+            var sc = Scripts.qmlScript()
+            p.runInputs(sc.inputs)
+            compare(p.g.world.key, "swamp-1")
+            verify(p.notice.indexOf("Could not load lab-1: not found") === 0, "shown again at the exit: " + p.notice)
+            verify(p.g.game.stats.divergedSteps > 0, "steps over the dead exit are marked, so such a run is never claimed")
+            p.destroy()
+        }
+
         function test_4_bundled_pack_and_bad_art() {
             var c = Qt.createComponent("qml/game/GamePlayer.qml")
             var p = c.createObject(top, { width: 400, height: 300, autoRun: false, artBytes: TestSplit.levelBytes("lab-1"), levelLoader: top.loader })

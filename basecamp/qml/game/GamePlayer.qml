@@ -134,6 +134,7 @@ Item {
     /** A new run: the recorder empty, no finish screen, no claim. */
     function newRun() {
         if (g && g.rec) { Replay.reset(g.rec); g.won = false }
+        if (g && g.split) g.diverged0 = g.game.stats.divergedSteps
         runSerial++
         finish = null
         claimState = ""
@@ -143,6 +144,8 @@ Item {
     function finishRun() {
         g.won = true
         if (!canClaim()) return
+        // a step taken over the exit of a level that failed to load: a referee with every level would have crossed there
+        if (g.split && g.game.stats.divergedSteps !== g.diverged0) g.rec.broken = true
         var s = g.world.s, art = g.game.art
         var end = { status: statusName(s.status), key: g.world.key, score: s.score, coins: s.coins, lives: s.lives, hash: worldHashText() }
         var text = Replay.replayJson(g.rec, {
@@ -288,13 +291,14 @@ Item {
     function startSplit(artInput) {
         var art = Art.newArt()
         var r = World.createGame(artInput, levelLoader, {
+            retryFailed: true, // a level that failed to fetch is fetched again when the player reaches its exit
             onLevel: function(game, i) { return Art.addLevelArt(art, game.pack, i, { maxPixels: 4 << 20 }) },
             onChange: function(game) { if (g && g.game === game) gameChanged() }
         })
         if (!r.ok) { loadError = "Refused game: " + r.why; console.log("lns-game refused game: " + r.why); return }
         g = {
             split: true, game: r.game, pack: r.game.pack, art: art, levels: r.game.sims, world: r.game.w,
-            acc: 0, steps: 0, dropped: 0, ended: false, rec: Replay.newRecorder(), won: false,
+            acc: 0, steps: 0, dropped: 0, ended: false, rec: Replay.newRecorder(), won: false, diverged0: 0, noticeSerial: 0,
             atlas: null, fb: new Uint32Array(Art.SCREEN_W * Art.PLAY_H), prev: new Uint32Array(Art.SCREEN_W * Art.PLAY_H),
             img: null, sinkB: null, fresh: true, lastChanged: 0,
             w1: newWindow(), w5: newWindow()
@@ -312,7 +316,9 @@ Item {
         g.world = gm.w
         if (loadingKey !== gm.loadingKey()) loadingKey = gm.loadingKey()
         var n = gm.notices.length ? gm.notices[gm.notices.length - 1] : ""
-        if (n !== notice) { notice = n; if (n) noticeTimer.restart() }
+        // a new notice shows again even with the same text (the player reached a failed level's exit again)
+        if (n !== notice || gm.noticeSerial !== g.noticeSerial) { notice = n; if (n) noticeTimer.restart() }
+        g.noticeSerial = gm.noticeSerial
         levelCount = gm.keys.length
         if (!gm.w.s) {
             if (gm.error) loadError = gm.error
@@ -1056,17 +1062,23 @@ Item {
             }
         }
         // Split game: why an exit does nothing (a level failed or was refused, or it leads outside this game).
+        // The whole line, wrapped inside the playfield (at most 4 lines), above its bottom edge.
         Rectangle {
             visible: player.notice !== ""
-            x: 4; y: Art.PLAY_H - 18
-            width: Art.SCREEN_W - 8; height: 14
+            x: 4
+            width: Art.SCREEN_W - 8; height: noticeText.height + 6
+            y: Art.PLAY_H - 4 - height
             color: Qt.rgba(0.35, 0, 0, 0.75)
             Text {
+                id: noticeText
                 objectName: "lnsGameNotice"
                 visible: player.notice !== ""
-                anchors.fill: parent; anchors.leftMargin: 4
-                verticalAlignment: Text.AlignVCenter
+                x: 4; y: 3
+                width: parent.width - 8
+                wrapMode: Text.Wrap
+                maximumLineCount: 4
                 elide: Text.ElideRight
+                textFormat: Text.PlainText
                 text: player.notice
                 color: "#ffdddd"; font.family: "Menlo"; font.pixelSize: 7
             }
