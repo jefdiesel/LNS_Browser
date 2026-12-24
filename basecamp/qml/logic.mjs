@@ -10118,6 +10118,8 @@ export function createShelfSendController(invokeQueue) {
 // pictures are PNG or JPEG data: URLs within caps, drawn through Basecamp's sandboxed image provider.
 // ---------------------------------------------------------------------------------------------------------------
 export const MAP_CORE_MODULE = "logos_map_core";
+// Game sound (basecamp/qml/game/sound.mjs): an optional core module; a game is silent without it.
+export const GAME_AUDIO_MODULE = "game_audio";
 export const MAP_OPEN_INTENT = "map.open";
 export const PLACE_TEXT_MAX = 4000;
 export const PLACE_FACTS_MAX = 40;

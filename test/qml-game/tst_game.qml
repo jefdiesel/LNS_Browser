@@ -168,12 +168,15 @@ Item {
             keyClick(Qt.Key_W)
             gp.stepOnce()
             verify(gp.g.world.s.vy < 0, "W jumps")
-            // M, P, R, Escape
+            // N, M, P, R, Escape
             var m = gp.renderMode
-            keyClick(Qt.Key_M)
-            verify(gp.renderMode !== m, "M switches the render mode")
-            keyClick(Qt.Key_M)
+            keyClick(Qt.Key_N)
+            verify(gp.renderMode !== m, "N switches the render mode")
+            keyClick(Qt.Key_N)
             compare(gp.renderMode, m)
+            keyClick(Qt.Key_M)
+            compare(gp.renderMode, m, "M is sound now (silent here: no game_audio)")
+            verify(gp.soundOn)
             keyClick(Qt.Key_P)
             verify(gp.paused, "P pauses")
             keyClick(Qt.Key_P)

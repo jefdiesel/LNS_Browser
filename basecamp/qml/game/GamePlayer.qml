@@ -9,7 +9,7 @@
 // Native 320x240 device screen (playfield 320x192 + HUD 48), scaled by a whole number, crisp pixels.
 // Fixed 60 steps/s from a FrameAnimation accumulator; catch-up is capped so a stall cannot spiral.
 //
-// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · M render mode · Esc close. No R while playing
+// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · M sound · N render mode · Esc close. No R while playing
 // (Jef 2026-12-23): 3 lives, 100 coins or a life pickup add one. Dying (or running out of time) shows it for
 // retryFrames sim frames, then spends a life: a new life in the CURRENT level (Sim.worldRetry: arrival point,
 // score, coins and collected items kept). The last life ends in GAME OVER; jump or R starts again from level 1
@@ -34,6 +34,7 @@ import "sim.mjs" as Sim
 import "art.mjs" as Art
 import "world.mjs" as World
 import "replay.mjs" as Replay
+import "sound.mjs" as Sound
 
 Item {
     id: player
@@ -146,6 +147,16 @@ Item {
     property string gameRoot: ""            // CID of the lns-links/1 root list the game was opened from ("" = no claim)
     property string gameName: ""            // the LNS name the game was opened by, or ""
     property string browserVersion: ""      // written into the replay ("browser")
+    // Sound (sound.mjs): the host's call into the game_audio core module, function(method, args, done(answer or
+    // null)); null = no sound. The game never waits on it and never depends on it.
+    property var soundCall: null
+    property string soundClient: "lnsb"     // this player's own client name in game_audio
+    property bool soundOn: true             // M; the host remembers it (soundToggled)
+    property string soundNotice: ""         // "SOUND ON · M TURNS IT OFF", for 2.5 s
+    property var snd: null                  // the driver (Sound.newDriver), made on the first load with soundCall
+    // sound can be heard now: the game runs on screen (not paused, hidden, filming, at the title or the select)
+    readonly property bool soundLive: loop.running && soundOn
+    signal soundToggled(bool on)
     property int claimMaxBytes: Replay.MAX_BYTES // a longer replay is not sent ("Run too long to claim")
     property int runSerial: 0               // a new run (a game opening, restart()): an older claim's answer is dropped
     property var finish: null               // a won, claimable run: { steps, time, score, coins, lives, key, hash, gameId, title, replay ("" = not sendable) }
@@ -382,6 +393,7 @@ Item {
         g.prev.fill(1)
         levelCount = levels.length
         loaded = true
+        soundStart()
         setupLooks()
         syncState()
         canvas.requestPaint()
@@ -422,6 +434,7 @@ Item {
         }
         g.sinkB = Art.bufferSink(g.fb, art)
         g.prev.fill(1)
+        soundStart()
         setupLooks()
         r.game.start()
         gameChanged()
@@ -431,6 +444,11 @@ Item {
     function gameChanged() {
         var gm = g.game
         g.world = gm.w
+        var hd = g.sndHeld
+        if (hd && gm.holding !== hd.hold) { // the held step ran again (its state stepped on), or the hold was dropped
+            g.sndHeld = null
+            if (snd && hd.s.frame !== hd.frame) snd.noteStep(hd.s, hd.level, hd.alive0)
+        }
         if (loadingKey !== gm.loadingKey()) loadingKey = gm.loadingKey()
         var n = gm.notices.length ? gm.notices[gm.notices.length - 1] : ""
         // a new notice shows again even with the same text (the player reached a failed level's exit again)
@@ -456,7 +474,7 @@ Item {
     onArtBytesChanged: load()
     onLevelLoaderChanged: if (artBytes && !g) load()
     Component.onCompleted: { if ((packBytes || artBytes) && !g) load(); forceActiveFocus() }
-    Component.onDestruction: artGen++ // an art bundle answering after close is dropped
+    Component.onDestruction: { artGen++; if (snd) snd.close() } // an art bundle answering after close is dropped
 
     // ------------------------------------------------------------------ public controls
 
@@ -470,6 +488,40 @@ Item {
         canvas.requestPaint()
     }
     function toggleMode() { setMode(renderMode === "A" ? "B" : "A") }
+
+    // ------------------------------------------------------------------ sound (sound.mjs; silent without game_audio)
+
+    /** A game started: the driver (made once, asking game_audio's version) renders and sends its effects. */
+    function soundStart() {
+        if (!snd && typeof soundCall === "function") {
+            var call = soundCall
+            snd = Sound.newDriver(function(m, a, done) { call(m, a, done) }, soundClient)
+            snd.setOn(soundOn)
+            snd.start()
+        }
+        if (snd && g) { g.sndHeld = null; snd.usePack(g.pack) }
+    }
+    /** Each frame, and whenever sound may have to stop: effects of the steps just taken, the level's song. */
+    function soundFrame() {
+        if (!snd) return
+        var st = g && g.world.s ? g.world.s.status : -1
+        var song = (soundLive && st !== Sim.ST_WON && st !== Sim.ST_GAMEOVER && st >= 0) ? Sound.songNow(g.pack, g.world.level) : null
+        snd.frame(soundLive, song)
+    }
+    onSoundLiveChanged: soundFrame()
+    /** M: sound off or on (the host remembers it). Without game_audio it says so instead. */
+    function toggleSound() {
+        if (!snd || snd.state === "none") soundNotice = "NO SOUND · INSTALL GAME AUDIO"
+        else {
+            soundOn = !soundOn
+            snd.setOn(soundOn)
+            soundToggled(soundOn)
+            soundNotice = soundOn ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+        }
+        soundNoticeTimer.restart()
+    }
+    onSoundOnChanged: if (snd) snd.setOn(soundOn)
+    onSoundCallChanged: if (g && !snd) soundStart() // the host may hand it over after the game loaded
     function setPaused(p) { paused = !!p; if (!paused) pausedByHost = false; if (g) g.acc = 0 }
     // Paused because the host went to the back (another app in front, minimised): P or a click plays on.
     property bool pausedByHost: false
@@ -554,7 +606,7 @@ Item {
         if (event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) return false
         var k = event.key
         if (k === Qt.Key_Escape && escapeYields) return false // the host's open panel takes Esc first
-        return keyBit(k) !== 0 || k === Qt.Key_R || k === Qt.Key_P || k === Qt.Key_M || k === Qt.Key_Escape || k === Qt.Key_C || k === Qt.Key_Return || k === Qt.Key_Enter
+        return keyBit(k) !== 0 || k === Qt.Key_R || k === Qt.Key_P || k === Qt.Key_M || k === Qt.Key_N || k === Qt.Key_Escape || k === Qt.Key_C || k === Qt.Key_Return || k === Qt.Key_Enter
     }
     function keyMask() {
         var b = 0, k
@@ -581,7 +633,8 @@ Item {
             if (event.isAutoRepeat) return
             if ((keyBit(k) & Sim.IN_JUMP) || k === Qt.Key_Return || k === Qt.Key_Enter) leaveTitle()
             else if (k === Qt.Key_Escape) askLeave()
-            else if (k === Qt.Key_M) toggleMode()
+            else if (k === Qt.Key_M) toggleSound()
+            else if (k === Qt.Key_N) toggleMode()
             return
         }
         if (selecting) {
@@ -604,7 +657,8 @@ Item {
             else if (status === Sim.ST_WON || status === Sim.ST_EXIT) restart()
         }
         else if (k === Qt.Key_P) setPaused(!paused)
-        else if (k === Qt.Key_M) toggleMode()
+        else if (k === Qt.Key_M) toggleSound()
+        else if (k === Qt.Key_N) toggleMode()
         else if (k === Qt.Key_Escape) askLeave()
         else if ((k === Qt.Key_Return || k === Qt.Key_Enter) && finishView.visible) claim() // the finish screen's button
     }
@@ -633,8 +687,16 @@ Item {
         input = input & 255
         var before = Art.pickupBefore(g.world.s)
         var s0 = g.world.s, level0 = (g.split ? g.game.w : g.world).level
+        // the engine steps the state in place: this step's events are on s0 (only a step taken while playing sounds)
+        var alive0 = (snd && soundLive && snd.ready()) ? Sound.aliveBefore(s0) : null
         if (g.split) { if (!g.game.step(input)) return; g.steps++ }
         else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
+        if (alive0) {
+            var h = g.split ? g.game.holding : null
+            // held at an exit whose level is still loading: the step runs again when it arrives (gameChanged)
+            if (h && !h.start && h.snapshot) g.sndHeld = { hold: h, s: h.snapshot, frame: h.snapshot.frame, level: level0, alive0: alive0 }
+            else snd.noteStep(s0, level0, alive0)
+        }
         var pb = Art.pickupBanner(before, g.world.s) || Art.checkpointBanner(s0, level0, (g.split ? g.game.w : g.world).level)
         if (pb) { pickupTitle = pb.title; pickupSub = pb.sub; g.pickupEnd = g.steps + Art.BANNER_FRAMES }
         else if (pickupTitle !== "" && g.steps >= (g.pickupEnd | 0)) { pickupTitle = ""; pickupSub = "" }
@@ -717,6 +779,7 @@ Item {
             g.acc -= drop * stepMs
         }
         if (n > 0) { syncState(); canvas.requestPaint() }
+        soundFrame()
         var work = Date.now() - t0
         var wins = [g.w1, g.w5]
         for (var i = 0; i < 2; i++) {
@@ -776,6 +839,7 @@ Item {
     }
 
     Timer { id: noticeTimer; interval: 8000; onTriggered: player.notice = "" }
+    Timer { id: soundNoticeTimer; interval: 2500; onTriggered: player.soundNotice = "" }
 
     FrameAnimation {
         id: loop
@@ -1374,6 +1438,22 @@ Item {
                 color: "#ffdddd"; font.family: "Menlo"; font.pixelSize: 7
             }
         }
+        // M: sound on or off (its own slot: game notices don't wipe it)
+        Rectangle {
+            visible: player.soundNotice !== ""
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 4
+            width: soundNoticeText.implicitWidth + 10; height: soundNoticeText.implicitHeight + 6
+            color: Qt.rgba(0, 0, 0, 0.7)
+            Text {
+                id: soundNoticeText
+                objectName: "lnsGameSoundNotice"
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: player.soundNotice
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 7
+            }
+        }
     }
 
     // Test overlay: what is being measured, in real pixels at the top left.
@@ -1401,7 +1481,7 @@ Item {
             Text {
                 color: "#aaaaaa"; font.family: "Menlo"; font.pixelSize: 11
                 text: "level " + (player.levelIndex + 1) + "/" + player.levelCount + " " + player.levelName + " · score " + player.score
-                    + " · ←→/AD move · Space/↑/W/Z/X jump · P pause · M mode · Esc close"
+                    + " · ←→/AD move · Space/↑/W/Z/X jump · P pause · M sound · N mode · Esc close"
             }
         }
     }

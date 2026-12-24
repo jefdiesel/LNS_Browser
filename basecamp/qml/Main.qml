@@ -37,6 +37,7 @@ Item {
     property var heldGame: null // a game that arrived in one tab while another tab's run was under way: its card's Play opens it
     property var pendingGameLeave: null // what the player's LEAVE runs next (Back, a tab's x, ...): askBeforeLeavingGame
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
+    property bool gameSoundOn: true          // M in a game (this session): sound on or off
     property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
     property var gamePage: null // { split, bytes, loader, artLoader, title, root, name } of a game opened as a page
 
@@ -358,6 +359,19 @@ Item {
 
     // ── Logos Map place page (a name with no site that Logos Map knows as a place) ──
     // logos_map_core is optional: without it every call fails and the no-site page stays as it is.
+    // game sound: the game_audio core module (optional); done(answer object) or done(null), never an error dialog
+    function callGameAudio(method, args, done) {
+        if (!bridgeReady || !logos.callModuleAsync) { Qt.callLater(function() { done(null) }); return }
+        var slow = method === "begin" || method === "append" || method === "end" || method === "unload"
+        try {
+            logos.callModuleAsync(Logic.GAME_AUDIO_MODULE, method, args, function(reply) {
+                var res = Logic.answer(reply)
+                var v = res.ok ? res.value : null
+                if (typeof v === "string") { try { v = JSON.parse(v) } catch (e) { v = null } }
+                done(v && typeof v === "object" ? v : null)
+            }, slow ? 15000 : 5000)
+        } catch (e) { Qt.callLater(function() { done(null) }) }
+    }
     function callMap(method, args, done, failed, timeoutMs) {
         callCore(Logic.MAP_CORE_MODULE, method, args, done, failed, timeoutMs)
     }
@@ -10632,6 +10646,8 @@ Item {
                                 else item.packBytes = gp.bytes
                             }
                             item.lookMemory = root.gameLooks
+                            item.soundOn = root.gameSoundOn
+                            item.soundCall = root.callGameAudio
                             item.forceActiveFocus()
                             root.gameTitleFromPlayer(item) // a game loaded at once (later: onLoadedChanged)
                         }
@@ -10648,6 +10664,7 @@ Item {
                             if (typeof then === "function") then() // LEAVE after Back, a tab's x, ...: that goes on now
                         }
                         function onLeaveCancelled() { root.pendingGameLeave = null }
+                        function onSoundToggled(on) { root.gameSoundOn = on }
                         function onLoadedChanged() { root.gameTitleFromPlayer(gameTestLoader.item) }
                         // a won run's Finisher claim: hand it to the app that provides lez.game.finish (Logos Pioneers)
                         function onClaimRequested(serial, replay) { root.claimGameFinish(gameTestLoader.item, serial, replay) }
