@@ -25,7 +25,10 @@ export const NONE = 0xFFFF
  * added, and level files that import each picture by its picture hash instead of an index into one art file. */
 export const HPK_VERSION_V3 = 3
 export const FLAG_BUNDLE = 4
-export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024, gameEffects: 32, effectBytes: 4096 }
+export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artBytes: 2 * 1024 * 1024, gameEffects: 32, effectBytes: 4096,
+    // Picture bytes hashed (or compared) while the art is put together, all bundles together. Pictures in a bundle
+    // may share pixel data, so without this a 1 MB bundle could make the reader hash gigabytes (0.6.2).
+    pictureBytes: 8 * 1024 * 1024 }
 /** AUDS kinds: 0 a song score, 1 a sound effect score (named audio/effects/<name>). */
 export const AUD_SONG = 0, AUD_EFFECT = 1
 const EFFECT_NAME_RE = /^audio\/effects\/[a-z0-9_.-]{1,64}$/
@@ -697,6 +700,8 @@ export function pictureBytes(s, palettes) {
     return out
 }
 export function pictureHash(s, palettes) { return sha256Hex(pictureBytes(s, palettes)) }
+/** The length pictureBytes(s, ...) will have, without building it. */
+function pictureSize(s) { return PICTURE_TAG.length + 16 + 2 * s.frames + 2 + 2 * (1 << s.bpp) + s.frames * s.frameBytes }
 
 function sameBytes(a, c) {
     if (a.length !== c.length) return false
@@ -723,8 +728,13 @@ export function assembleGame3(game, bundleBytes) {
 
 function assembleUnsafe(game, list) {
     if (!game || !game.bundles || !list || list.length !== game.bundles.length) return fail("the game's art bundles are not all here")
-    let total = game.size
+    let total = game.size, hashed = 0
     const palettes = [], sprites = [], index = Object.create(null)
+    const spend = function(n) {
+        hashed += n
+        return hashed <= V3_CAPS.pictureBytes
+    }
+    const tooMuch = "the game's art bundles describe more than " + V3_CAPS.pictureBytes + " bytes of pictures (pictures may share pixel data, but not this much)"
     for (let i = 0; i < list.length; i++) {
         const sha = game.bundles[i], file = "art/" + sha.slice(0, 16) + ".hpk"
         const bytes = asBytes(list[i])
@@ -739,9 +749,11 @@ function assembleUnsafe(game, list) {
         for (let k = 0; k < B.palettes.length; k++) palettes.push(B.palettes[k])
         for (let k = 0; k < B.sprites.length; k++) {
             const s = B.sprites[k]
+            if (!spend(pictureSize(s))) return fail(tooMuch)
             const canon = pictureBytes(s, B.palettes)
             const h = sha256Hex(canon)
             if (index[h] !== undefined) {
+                if (!spend(pictureSize(sprites[index[h]]))) return fail(tooMuch)
                 if (!sameBytes(pictureBytes(sprites[index[h]], palettes), canon)) return fail("picture " + h.slice(0, 16) + "… is two different pictures")
                 continue // the first wins
             }
@@ -774,7 +786,7 @@ function assembleUnsafe(game, list) {
             gameId: game.gameId, startKey: game.startKey, bundles: game.bundles.slice(),
             palettes: palettes, tilesets: [], sprites: sprites, levels: [], audio: game.audio || [], meta: game.meta,
             looks: { defaultLook: L.defaultLook, powerCount: L.powerCount, list: list2 },
-            pictureIndex: index, _pal: []
+            pictureIndex: index, pictureBytesHashed: hashed, _pal: []
         }
     }
 }
