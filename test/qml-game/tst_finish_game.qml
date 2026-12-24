@@ -306,12 +306,23 @@ Item {
             verify(findByName(p, "lnsGameLeave").visible)
             compare(findByName(p, "lnsGameLeaveWhy").text, "THIS RUN ENDS HERE")
             var n = p.stepCount()
+            compare(p.leaveChoice, 0, "RESUME is chosen first")
+            keyClick(Qt.Key_Return)
+            verify(!p.leaveAsking && !p.paused, "Enter on RESUME resumes (a habitual Enter keeps the run)")
+            compare(closes, 1)
+            keyClick(Qt.Key_Escape)
+            verify(p.leaveAsking)
             keyClick(Qt.Key_P)
             verify(!p.leaveAsking && !p.paused, "P resumes")
             compare(p.stepCount(), n, "the same run")
-            p.askLeave() // the x button
-            verify(p.leaveAsking)
+            p.askLeave() // the x button: the dialog's keys work after a click elsewhere
+            verify(p.leaveAsking && p.activeFocus, "the player has the keys")
+            var cancels = 0
+            var cc = function() { cancels++ }
+            p.leaveCancelled.connect(cc)
             mouseClick(findByName(p, "lnsGameLeaveResume"))
+            compare(cancels, 1, "RESUME tells the host (it drops a pending Back or tab close)")
+            p.leaveCancelled.disconnect(cc)
             verify(!p.leaveAsking && !p.paused, "RESUME")
             p.askLeave()
             mouseClick(findByName(p, "lnsGameLeaveYes"))
@@ -326,7 +337,13 @@ Item {
             verify(p.leaveAsking)
             compare(findByName(p, "lnsGameLeaveWhy").text, "THIS WIN CAN'T BE CLAIMED LATER")
             keyClick(Qt.Key_Escape)
-            compare(closes, 3, "a second Esc leaves")
+            verify(!p.leaveAsking, "a second Esc backs out, as in a pause menu")
+            compare(closes, 2)
+            keyClick(Qt.Key_Escape)
+            keyClick(Qt.Key_Right)
+            compare(p.leaveChoice, 1, "→ chooses LEAVE")
+            keyClick(Qt.Key_Return)
+            compare(closes, 3, "Enter on LEAVE leaves")
             p.closeRequested.disconnect(cb)
             p.destroy()
         }
@@ -336,8 +353,13 @@ Item {
             verify(p.titling, "the title screen first")
             compare(findByName(p, "lnsGameTitleName").text, "MANINGS")
             compare(findByName(p, "lnsGameTitleSub").text, "SWAMP, LAB, SEWERS")
-            verify(findByName(p, "lnsGameTitleFinisher").visible, "opened by name: the Finisher line")
-            compare(findByName(p, "lnsGameTitleFinisher").text, "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE")
+            verify(!findByName(p, "lnsGameTitleFinisher").visible, "not on the referee's list: no Finisher line")
+            p.finisherGameIds = [String(p.g.game.art.gameId)]
+            verify(findByName(p, "lnsGameTitleFinisher").visible, "on the list: a plain yes")
+            compare(findByName(p, "lnsGameTitleFinisher").text, "THIS GAME HAS A FINISHER NFT: WIN EVERY LEVEL")
+            compare(findByName(p, "lnsGameTitleFinisherHow").text, "CLAIM IT WITH LOGOS PIONEERS 0.7.2 OR LATER")
+            verify(!p.hostPause(), "the title runs nothing: an app switch puts no PAUSED over it")
+            verify(!p.paused)
             var credit = findByName(p, "lnsGameTitleCredit").text
             verify(credit.indexOf("LNS://MANINGS") === 0, credit)
             // a click passes it; the run starts with nothing recorded from the title

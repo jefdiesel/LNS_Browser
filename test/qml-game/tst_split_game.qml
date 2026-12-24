@@ -162,7 +162,7 @@ Item {
             var lives0 = gp.lives
             verify(lives0 >= 2, "lives " + lives0)
             verify(line !== null && line.text.indexOf("LEFT · BACK TO LAB 1") > 0, line ? line.text : "no end line")
-            compare(findByName(gp, "lnsGameLives").text, "LIVES " + lives0)
+            compare(findByName(gp, "lnsGameLives").text, "LIVES " + (lives0 - 1), "the HUD counts the life the death costs, as the banner does")
             // the automatic retry: after retryFrames frames of YOU DIED, the next step starts lab-1 again (not swamp-1)
             gp.retryFrames = 3
             gp.runInputs([0, 0])

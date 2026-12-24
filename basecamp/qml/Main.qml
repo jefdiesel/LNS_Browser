@@ -12,7 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
-    readonly property string browserVersion: "0.6.6" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
+    readonly property string browserVersion: "0.6.7" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []
@@ -31,6 +31,8 @@ Item {
     // Another browser tab is in front of the game's tab: the player is kept, paused and hidden, and shows again
     // (still paused) when its tab is back. Before 0.6.6 a tab switch closed it and the run was lost (quorum 2026-12-24).
     property bool gameOffTab: false
+    property var heldGame: null // a game that arrived in one tab while another tab's run was under way: its card's Play opens it
+    property var pendingGameLeave: null // what the player's LEAVE runs next (Back, a tab's x, ...): askBeforeLeavingGame
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
     property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
     property var gamePage: null // { split, bytes, loader, artLoader, title, root, name } of a game opened as a page
@@ -131,6 +133,7 @@ Item {
     // no event, so the browser must poll isRunning until the node is up instead of waiting forever.
     property bool storageReadyPollBusy: false
     property double lastStorageStartAttemptAt: 0
+    property int storageStartRefusals: 0 // starts refused in a row: the poll waits longer each time (20 s up to 5 min)
     readonly property string storageStartingMessage: "Basecamp's Storage node is still starting. Start it in Settings or click Retry."
 
     // Fetch route (0.4.11): every Storage fetch first tries the private route (Mix) with a short
@@ -1288,6 +1291,7 @@ Item {
     }
 
     function goHome() {
+        if (activeTab && askBeforeLeavingGame(activeTab.id, goHome)) return
         showHomeInActiveTab(true)
     }
 
@@ -1368,6 +1372,7 @@ Item {
     }
 
     function openHistoryPage() {
+        if (activeTab && askBeforeLeavingGame(activeTab.id, openHistoryPage)) return
         showHistoryPageInActiveTab(true)
     }
 
@@ -1387,8 +1392,8 @@ Item {
     function gameCardReason(kind) {
         if (kind === 2) return "This is one level of a game. Open the game's own address to play it."
         if (kind === 4) return "This is part of a game's art. Open the game's own address to play it."
-        if (kind === 1) return "A game. Play opens it in the built-in player; its levels are fetched from this site as you reach them. Esc closes the player."
-        if (kind === 0) return "A game. Play opens it in the built-in player. Esc closes the player."
+        if (kind === 1) return "A game. Play opens it in the built-in player; its levels are fetched from this site as you reach them."
+        if (kind === 0) return "A game. Play opens it in the built-in player."
         return "A game file this browser does not know (header flags " + kind + ")."
     }
     function openGamePage(dl, bytes, sha, source, meta, siteInfoObj, kind) {
@@ -1411,7 +1416,7 @@ Item {
         if (!playable || !current) return
         // pinned now: levels and art resolve against the listing this page came from, never a newer one
         var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
-        showGamePlayer({
+        var spec = {
             tabId: dl.tabId, navSeq: dl.navSeq,
             split: kind === 1,
             bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), // downloads arrive as plain arrays
@@ -1421,7 +1426,21 @@ Item {
             root: kind === 1 ? claimFrom.root : "",
             name: kind === 1 ? claimFrom.name : "",
             displayTitle: folderTitle, // "": the tab takes the game's own name (META) once it loads
-        })
+        }
+        // one player for all tabs: a run under way behind another tab is not ended by a second game (quorum r2); this
+        // tab shows the game's card, which says so, and its Play is the person's choice to end that run
+        var other = gameTestLoader.item
+        if (gameTestOpen && gamePage && gamePage.tabId !== dl.tabId && other && typeof other.runAtStake === "function" && other.runAtStake()) {
+            heldGame = spec
+            return
+        }
+        showGamePlayer(spec)
+    }
+    /** The card's line while a run in another tab would be ended by this card's Play. */
+    function heldGameWarning(t) {
+        if (!t || !heldGame || heldGame.tabId !== t.id || heldGame.navSeq !== t.navSeq) return ""
+        if (!gameTestOpen || !gamePage || gamePage.tabId === t.id) return ""
+        return "Another tab's game is paused in the middle of a run. Play here ends that run."
     }
     /** With no # title for the page, the tab, Favorites and History take the game's own name once the player has read it. */
     function gameTitleFromPlayer(item) {
@@ -1452,6 +1471,13 @@ Item {
             gamePlayOpening = false
             return true
         }
+        var held = heldGame
+        if (held && held.tabId === t.id && held.navSeq === t.navSeq) { // arrived behind another tab's run: Play opens it now
+            heldGame = null
+            showGamePlayer(held)
+            gamePlayOpening = false
+            return true
+        }
         problem = ""
         navigateInActiveTab(t.url, false)
         return true
@@ -1471,6 +1497,24 @@ Item {
     }
     /** A game opened as a page belongs to its navigation: a new one (reload, back, Home, a newer verified
      *  version) closes it, so a step never waits for a level whose fetch that navigation dropped. */
+    /** A run (or an unclaimed win) in the game over tab `tabId` would be lost: the player asks first (its Leave
+     *  dialog), and LEAVE runs `then`. Back, Forward, Reload, Home, History, an address or link, and a tab's x all
+     *  ask (quorum r2: only the game's own x did). False: nothing at stake, go on. */
+    function askBeforeLeavingGame(tabId, then) {
+        var p = gameTestLoader.item
+        if (!gameTestOpen || !p || !gamePage || gameTestRoute !== "page" || gamePage.tabId !== tabId) return false
+        if (typeof p.runAtStake !== "function" || !p.runAtStake()) return false
+        if (gameOffTab) { var i = findTabIndexById(tabId); if (i !== -1) selectTab(i) }
+        pendingGameLeave = then
+        p.askLeave()
+        return true
+    }
+    /** The tab x and Ctrl+W: a running game in that tab asks first. */
+    function closeTabByUser(index) {
+        var t = tabs[index]
+        if (t && askBeforeLeavingGame(t.id, function() { var i = findTabIndexById(t.id); if (i !== -1) closeTabAt(i) })) return
+        closeTabAt(index)
+    }
     function closePageGame(tabId) {
         if (gameTestOpen && gameTestRoute === "page" && (tabId === undefined || !gamePage || gamePage.tabId === tabId)) gameTestOpen = false
     }
@@ -1496,6 +1540,7 @@ Item {
         closeAllPopups()
         var s = Object.assign({}, spec)
         if (s.tabId === undefined || s.tabId === null) s.tabId = activeTab ? activeTab.id : -1 // the tab it plays over
+        if (heldGame && heldGame.tabId === s.tabId) heldGame = null
         gamePage = s
         gameTestRoute = "page"
         gameTestOpen = false // a new game replaces an open one
@@ -1563,6 +1608,7 @@ Item {
     }
 
     function navigateInActiveTab(rawUrl, recordHistory) {
+        var asked = rawUrl // as given: LEAVE runs this navigation again
         closeAllPopups()
         historyClearConfirm = false
         if (activeTab === null) {
@@ -1577,6 +1623,7 @@ Item {
             return
         }
         var t = activeTab
+        if (askBeforeLeavingGame(t.id, function() { navigateInActiveTab(asked, recordHistory) })) return
         closeGameOn(t.id) // the navigation really starts: it closes this tab's game (one kept behind another tab stays)
         var nextSeq = t.navSeq + 1
         var initialTitle = parsed.kind === "lns" ? parsed.name : Logic.shortHash(parsed.cid, 10, 6)
@@ -1606,6 +1653,7 @@ Item {
         if (!activeTab) return
         var hist = Logic.toArray(activeTab.history)
         if (targetIdx < 0 || targetIdx >= hist.length || targetIdx === activeTab.historyIdx) return
+        if (askBeforeLeavingGame(activeTab.id, function() { jumpToTabHistoryIndex(targetIdx) })) return // before historyIdx moves
         var target = hist[targetIdx]
         patchTabById(activeTab.id, { historyIdx: targetIdx })
         if (target === Logic.INTERNAL_HISTORY_URL) {
@@ -1644,7 +1692,7 @@ Item {
             return
         }
         if (activeTab.url !== "") {
-            navigateInActiveTab(activeTab.url, false)
+            navigateInActiveTab(activeTab.url, false) // a running game asks first (askBeforeLeavingGame)
         }
     }
 
@@ -2215,6 +2263,7 @@ Item {
             path: cardPath,
             size: cardSize,
             reason: cardReason,
+            title: displayTitle, // a game's card heading: its name, not "game.hpk"
             rootCid: cardRootCid,
             game: (cardInfo && cardInfo.game) ? { kind: Number(cardInfo.game.kind), playable: cardInfo.game.playable === true } : null,
             canSaveToShelf: Logic.isParallelShelfSupportedFile(safeName, rawMime),
@@ -2947,11 +2996,13 @@ Item {
             storageReadyPollBusy = false
             if (running === true) {
                 console.log("lns_browser: storage poll: node is running")
+                storageStartRefusals = 0
                 basecampStorageStarting = false
                 basecampStorageRunning = true
                 verifyBasecampStorageReadyAndConnect()
-            } else if (!basecampStorageStarting && Date.now() - lastStorageStartAttemptAt > 20000) {
-                // Not running and nobody is starting it: ask again (a busy node just answers false).
+            } else if (!basecampStorageStarting && Date.now() - lastStorageStartAttemptAt > Math.min(300000, 20000 * Math.pow(2, Math.min(4, storageStartRefusals)))) {
+                // Not running and nobody is starting it: ask again (a busy node just answers false). A node that keeps
+                // refusing (its init failed) is asked less often: 20, 40, 80, 160 s, then every 5 min (quorum r2).
                 startBasecampStorage()
             }
         }, function() {
@@ -2977,7 +3028,9 @@ Item {
             // for this call, so stop waiting for one; storageReadyPollTimer picks the node up.
             if (accepted === false) {
                 basecampStorageStarting = false
-                console.log("lns_browser: storage start refused (node busy); polling until it is up")
+                storageStartRefusals += 1
+                if (storageStartRefusals <= 3 || storageStartRefusals % 12 === 0)
+                    console.log("lns_browser: storage start refused (" + storageStartRefusals + " in a row); asking again later")
             }
         }
         var onStartError = function(err) {
@@ -6669,7 +6722,7 @@ Item {
     // ── Keyboard Shortcuts ───────────────────────────────────────────────
     Shortcut { sequences: ["Ctrl+L"]; onActivated: { urlEdit.forceActiveFocus(); urlEdit.selectAll() } }
     Shortcut { sequences: ["Ctrl+T"]; onActivated: root.openNewTab("", true) }
-    Shortcut { sequences: ["Ctrl+W"]; onActivated: if (root.activeTabIndex >= 0) root.closeTabAt(root.activeTabIndex) }
+    Shortcut { sequences: ["Ctrl+W"]; onActivated: if (root.activeTabIndex >= 0) root.closeTabByUser(root.activeTabIndex) }
     Shortcut { sequences: ["Ctrl+R"]; onActivated: root.reloadOrStop() }
     Shortcut { sequences: ["Ctrl+["]; onActivated: root.goBack() }
     Shortcut { sequences: ["Ctrl+]"]; onActivated: root.goForward() }
@@ -6743,7 +6796,11 @@ Item {
         hostAway = !root.visible || !hostTabActive || vis === Window.Hidden || vis === Window.Minimized
             || (hostAppSeenActive && !appActive) || (hostWindowSeenActive && !winActive) || (hostFocusSeen && !inside)
     }
-    onHostAwayChanged: if (hostAway && gameTestOpen && gameTestLoader.item) gameTestLoader.item.hostPause()
+    onHostAwayChanged: {
+        if (!gameTestOpen || !gameTestLoader.item) return
+        if (hostAway) gameTestLoader.item.hostPause()
+        else if (!gameOffTab) Qt.callLater(focusActiveViewport) // back from another Basecamp app: the keys are the game's
+    }
     onVisibleChanged: hostAwayTimer.restart()
     Timer { id: hostAwayTimer; interval: 250; onTriggered: root.updateHostAway() }
     Connections {
@@ -6979,19 +7036,19 @@ Item {
                                             color: "transparent"
                                             activeFocusOnTab: true
                                             onActiveFocusChanged: if (activeFocus) root.ensureHorizontalVisible(tabStripFlick, tabDelegate)
-                                            Keys.onReturnPressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
-                                            Keys.onEnterPressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
-                                            Keys.onSpacePressed: function(event) { root.closeTabAt(index); root.focusPageLater(); event.accepted = true }
+                                            Keys.onReturnPressed: function(event) { root.closeTabByUser(index); root.focusPageLater(); event.accepted = true }
+                                            Keys.onEnterPressed: function(event) { root.closeTabByUser(index); root.focusPageLater(); event.accepted = true }
+                                            Keys.onSpacePressed: function(event) { root.closeTabByUser(index); root.focusPageLater(); event.accepted = true }
                                             Accessible.role: Accessible.Button
                                             Accessible.name: "Close tab " + tabDelegate.tabLabel
                                             Accessible.focusable: true
                                             Accessible.focused: activeFocus
-                                            Accessible.onPressAction: { root.closeTabAt(index); root.focusPageLater() }
+                                            Accessible.onPressAction: { root.closeTabByUser(index); root.focusPageLater() }
                                             Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "✕"; color: root.dim; font.pixelSize: px(10); Accessible.ignored: true }
                                             MouseArea {
                                                 anchors.fill: parent
                                                 cursorShape: Qt.PointingHandCursor
-                                                onClicked: function(mouse) { mouse.accepted = true; root.closeTabAt(index) }
+                                                onClicked: function(mouse) { mouse.accepted = true; root.closeTabByUser(index) }
                                             }
                                             Rectangle {
                                                 visible: closeTabBtn.activeFocus
@@ -9114,10 +9171,12 @@ Item {
                                 spacing: px(12)
 
                                 Text {
+                                    objectName: "lnsb.fallback.title"
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    text: fallbackCardView.fb ? fallbackCardView.fb.filename : ""
+                                    // a game: its name (the site's # title, or the tab's game name), not "game.hpk" (quorum r2)
+                                    text: fallbackCardView.fb ? ((fallbackCardView.fb.game && fallbackCardView.fb.title) || fallbackCardView.fb.filename) : ""
                                     color: root.ink
                                     font.family: root.sans
                                     font.pixelSize: px(20)
@@ -9132,7 +9191,7 @@ Item {
                                     wrapMode: Text.WordWrap
                                     text: fallbackCardView.fb
                                         ? (fallbackCardView.fb.game
-                                            ? ("A game, checked as it downloaded from " + fallbackCardView.fb.source + ". Save to Downloads keeps a copy of this file.")
+                                            ? ((fallbackCardView.fb.reason || "A game.") + " It was checked as it downloaded from " + fallbackCardView.fb.source + ".")
                                             : ("Verified file from " + fallbackCardView.fb.source + ". This MIME type (" + fallbackCardView.fb.mime + ") is not rendered inline; you can save the verified file to your Downloads folder."))
                                         : ""
                                     color: root.ink
@@ -9143,7 +9202,7 @@ Item {
                                 }
 
                                 Text {
-                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.reason)
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.reason && !fallbackCardView.fb.game) // a game's reason is in the line above
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
@@ -9151,20 +9210,6 @@ Item {
                                     color: root.dim
                                     font.family: root.mono
                                     font.pixelSize: px(12)
-                                    Accessible.role: Accessible.StaticText
-                                    Accessible.name: text
-                                }
-
-                                Text {
-                                    objectName: "lnsb.fallback.finisher"
-                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.game && fallbackCardView.fb.game.claimable)
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.WordWrap
-                                    text: Logic.GAME_FINISHER_CARD_LINE
-                                    color: root.ink
-                                    font.family: root.sans
-                                    font.pixelSize: px(13)
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -9204,6 +9249,22 @@ Item {
                                     color: root.dim
                                     font.family: root.mono
                                     font.pixelSize: px(fallbackCardView.fb && fallbackCardView.fb.game ? 10 : 12)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
+                                    objectName: "lnsb.fallback.heldGame"
+                                    readonly property string line: root.heldGameWarning(root.activeTab)
+                                    visible: line !== ""
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: line
+                                    color: root.ink
+                                    font.family: root.sans
+                                    font.pixelSize: px(13)
+                                    font.bold: true
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -10405,7 +10466,13 @@ Item {
                     Connections {
                         target: gameTestLoader.item
                         ignoreUnknownSignals: true
-                        function onCloseRequested() { root.closeGameTest() }
+                        function onCloseRequested() {
+                            var then = root.pendingGameLeave
+                            root.pendingGameLeave = null
+                            root.closeGameTest()
+                            if (typeof then === "function") then() // LEAVE after Back, a tab's x, ...: that goes on now
+                        }
+                        function onLeaveCancelled() { root.pendingGameLeave = null }
                         function onLoadedChanged() { root.gameTitleFromPlayer(gameTestLoader.item) }
                         // a won run's Finisher claim: hand it to the app that provides lez.game.finish (Logos Pioneers)
                         function onClaimRequested(serial, replay) { root.claimGameFinish(gameTestLoader.item, serial, replay) }

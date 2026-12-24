@@ -95,6 +95,7 @@ Item {
     property string hudTime: ""
 
     signal closeRequested()
+    signal leaveCancelled() // RESUME in the Leave dialog: the host drops what LEAVE would have done
     // Set by the host while it has a panel or popup open that Esc closes: Esc then goes to the host (closes the panel)
     // and the game stays; the close button still closes the game.
     property bool escapeYields: false
@@ -116,6 +117,11 @@ Item {
     // opens with start screens on (selectOnStart), before the select. Outside the sim: no steps, nothing recorded.
     property bool titling: false
     property bool titleDone: false
+    // The games the Finisher referee (lez.itsremi.app/faucet/pioneers/finisher/games) lists on 2026-12-24, by v3 game id
+    // (it stays the same across versions): their title says plainly that a Finisher NFT can be claimed (quorum r2: "if
+    // this game offers one" left everyone unsure). Another game says nothing there; its finish screen still offers a claim.
+    property var finisherGameIds: ["fe1ceb2d5b6231c208f69ac7aabaf102", "bcfa80b3aaf6ae9a989865981ff9af65",
+        "ff967745b97200cb03d2d2aebab324ae", "9aa8e6f9da74dbb2637c8b75efd08f70"]
     property string displayTitle: ""        // the site's "# title" for the game's folder (Main), else the pack's META name
     property bool selectMidRun: false       // opened with C during a run (Esc / C go back to the run)
     property int selectIndex: 0
@@ -142,6 +148,7 @@ Item {
     readonly property bool claimReady: finish !== null && (claimState === "" || claimState === "failed")
     // "Leave this game?" (x or Esc while a run or an unclaimed win is at stake): quorum 2026-12-24, one tap lost the run
     property bool leaveAsking: false
+    property int leaveChoice: 0             // the Leave dialog's chosen button: 0 RESUME (the default), 1 LEAVE
     signal claimRequested(int serial, string replay)
     /** A claim may be offered: a split v3 game with a game id, opened from a root list. */
     function canClaim() {
@@ -226,6 +233,11 @@ Item {
         }
         return manings ? "ART: THE MANINGS BY MANING (CC0)" : "ART: CC0"
     }
+    /** Opened by its LNS name and on the referee's list: the title says a Finisher NFT can be claimed. */
+    function hasFinisher() {
+        if (gameRoot === "" || !g || !g.split || !g.game || !g.game.art || !g.game.art.v3) return false
+        return finisherGameIds.indexOf(String(g.game.art.gameId)) !== -1
+    }
     /** Space, Enter, a jump key or a click: the title gives way to the select (or the game). */
     function leaveTitle() {
         if (!titling) return
@@ -286,13 +298,15 @@ Item {
         if (leaveAsking) { answerLeave(true); return }
         if (!runAtStake()) { closeRequested(); return }
         if (!paused) setPaused(true)
+        leaveChoice = 0 // RESUME first: a habitual Enter never ends the run (quorum r2)
         leaveAsking = true
+        forceActiveFocus() // opened by a click on x: the dialog's keys still work
     }
     function answerLeave(leave) {
         if (!leaveAsking) return
         leaveAsking = false
         if (leave) closeRequested()
-        else { setPaused(false); forceActiveFocus() }
+        else { setPaused(false); forceActiveFocus(); leaveCancelled() }
     }
     function moveSelect(d) {
         var n = lookNames.length
@@ -445,7 +459,7 @@ Item {
     // Paused because the host went to the back (another app in front, minimised): P or a click plays on.
     property bool pausedByHost: false
     function hostPause() {
-        if (!loaded || paused) return false
+        if (!loaded || paused || titling || (selecting && !selectMidRun)) return false // nothing runs there: no pause to lift
         setPaused(true)
         pausedByHost = true
         return true
@@ -543,8 +557,9 @@ Item {
         var k = event.key
         if (leaveAsking) {
             if (event.isAutoRepeat) return
-            if (k === Qt.Key_Escape || k === Qt.Key_Return || k === Qt.Key_Enter) answerLeave(true)
-            else if (k === Qt.Key_P || k === Qt.Key_C) answerLeave(false)
+            if (k === Qt.Key_Left || k === Qt.Key_Right || k === Qt.Key_A || k === Qt.Key_D || k === Qt.Key_Tab) leaveChoice = 1 - leaveChoice
+            else if (k === Qt.Key_Return || k === Qt.Key_Enter || k === Qt.Key_Space) answerLeave(leaveChoice === 1)
+            else if (k === Qt.Key_Escape || k === Qt.Key_P || k === Qt.Key_C) answerLeave(false) // Esc backs out, as in a pause menu
             return
         }
         if (titling) {
@@ -602,9 +617,10 @@ Item {
         }
         input = input & 255
         var before = Art.pickupBefore(g.world.s)
+        var s0 = g.world.s, level0 = (g.split ? g.game.w : g.world).level
         if (g.split) { if (!g.game.step(input)) return; g.steps++ }
         else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
-        var pb = Art.pickupBanner(before, g.world.s)
+        var pb = Art.pickupBanner(before, g.world.s) || Art.checkpointBanner(s0, level0, (g.split ? g.game.w : g.world).level)
         if (pb) { pickupTitle = pb.title; pickupSub = pb.sub; g.pickupEnd = g.steps + Art.BANNER_FRAMES }
         else if (pickupTitle !== "" && g.steps >= (g.pickupEnd | 0)) { pickupTitle = ""; pickupSub = "" }
         recordStep(input | applied)
@@ -1014,7 +1030,8 @@ Item {
             Text { x: 250; y: 6; text: player.hudTime; color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
             Text { x: 8; y: 28; text: player.levelName.slice(0, 38).toUpperCase(); color: "#888888"; font.family: "Menlo"; font.pixelSize: 8 }
             Text { x: 250; y: 17; objectName: "lnsGameCoins"; text: "CHIPS " + ("00" + player.coins).slice(-Math.max(2, String(player.coins).length)); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
-            Text { x: 250; y: 28; objectName: "lnsGameLives"; text: "LIVES " + player.lives; color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
+            // after a death the banner counts the life it costs ("1 LIFE LEFT"): the HUD says the same (display only)
+            Text { x: 250; y: 28; objectName: "lnsGameLives"; text: "LIVES " + ((player.status === Sim.ST_DEAD || player.status === Sim.ST_TIMEOUT) ? Math.max(0, player.lives - 1) : player.lives); color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
             Canvas {
                 id: hudCanvas
                 objectName: "lnsGameHudIcons"
@@ -1070,6 +1087,8 @@ Item {
             visible: player.titling && player.loaded
             width: Art.SCREEN_W; height: Art.SCREEN_H
             Rectangle { anchors.fill: parent; color: Qt.rgba(0.05, 0.05, 0.09, 0.72) }
+            // the HUD's numbers showed through the dim layer under the title's lines (quorum r2): covered here
+            Rectangle { y: Art.PLAY_H; width: parent.width; height: Art.HUD_H; color: "#0d0d17" }
             Canvas {
                 id: titleCanvas
                 width: Art.SCREEN_W; height: Art.SCREEN_H
@@ -1085,14 +1104,18 @@ Item {
                 width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
                 visible: text !== ""
                 text: String(player.titleParts()[1]).toUpperCase(); color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9 }
-            Text { objectName: "lnsGameTitleStart"; anchors.horizontalCenter: parent.horizontalCenter; y: 176; textFormat: Text.PlainText
+            Text { objectName: "lnsGameTitleStart"; anchors.horizontalCenter: parent.horizontalCenter; y: 170; textFormat: Text.PlainText
                 text: "SPACE, ENTER OR CLICK TO START"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10; font.bold: true
                 opacity: (player.selectTick % 10) < 7 ? 1 : 0.45 }
             // a game opened by its LNS name can end in a Finisher claim (the finish screen): say so before the run
-            Text { objectName: "lnsGameTitleFinisher"; anchors.horizontalCenter: parent.horizontalCenter; y: 196; textFormat: Text.PlainText
-                visible: player.gameRoot !== ""
-                text: "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE"
-                color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { objectName: "lnsGameTitleFinisher"; anchors.horizontalCenter: parent.horizontalCenter; y: 190; textFormat: Text.PlainText
+                visible: player.loaded && player.hasFinisher()
+                text: "THIS GAME HAS A FINISHER NFT: WIN EVERY LEVEL"
+                color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8; font.bold: true }
+            Text { objectName: "lnsGameTitleFinisherHow"; anchors.horizontalCenter: parent.horizontalCenter; y: 202; textFormat: Text.PlainText
+                visible: player.loaded && player.hasFinisher()
+                text: "CLAIM IT WITH LOGOS PIONEERS 0.7.2 OR LATER"
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 8 }
             Text { objectName: "lnsGameTitleCredit"; anchors.horizontalCenter: parent.horizontalCenter; y: 222; textFormat: Text.PlainText
                 width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
                 text: { var c = player.artCredit(); var n = player.gameName !== "" ? ("LNS://" + player.gameName.toUpperCase()) : ""; return n && c ? n + " · " + c : (n || c) }
@@ -1236,7 +1259,7 @@ Item {
         // where it covered the Claim button when Basecamp went to the back after a win
         Rectangle {
             objectName: "lnsGamePausedBox"
-            visible: player.paused && player.loaded && (player.status === Sim.ST_PLAYING || player.status === Sim.ST_DEAD || player.status === Sim.ST_TIMEOUT)
+            visible: player.paused && player.loaded && !player.titling && !player.selecting && !player.leaveAsking && (player.status === Sim.ST_PLAYING || player.status === Sim.ST_DEAD || player.status === Sim.ST_TIMEOUT)
             anchors.centerIn: parent
             width: Math.max(80, pausedText.implicitWidth + 16); height: 20; color: Qt.rgba(0, 0, 0, 0.88)
             Text {
@@ -1268,20 +1291,22 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter; y: 44; spacing: 10
                 Rectangle {
                     objectName: "lnsGameLeaveResume"
-                    width: 90; height: 22; radius: 2; color: resumeArea.containsMouse ? "#3a3a5a" : "#2a2a44"; border.color: "#9a9ab0"; border.width: 1
+                    width: 90; height: 22; radius: 2; color: resumeArea.containsMouse ? "#3a3a5a" : "#2a2a44"
+                    border.color: player.leaveChoice === 0 ? "#ffd25a" : "#9a9ab0"; border.width: player.leaveChoice === 0 ? 2 : 1
                     Accessible.role: Accessible.Button; Accessible.name: "Resume the game"
                     Text { anchors.centerIn: parent; text: "RESUME"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9; font.bold: true }
                     MouseArea { id: resumeArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.answerLeave(false) }
                 }
                 Rectangle {
                     objectName: "lnsGameLeaveYes"
-                    width: 90; height: 22; radius: 2; color: leaveArea.containsMouse ? "#6a2a2a" : "#4a1f1f"; border.color: "#ff7777"; border.width: 1
+                    width: 90; height: 22; radius: 2; color: leaveArea.containsMouse ? "#6a2a2a" : "#4a1f1f"
+                    border.color: player.leaveChoice === 1 ? "#ffd25a" : "#ff7777"; border.width: player.leaveChoice === 1 ? 2 : 1
                     Accessible.role: Accessible.Button; Accessible.name: "Leave the game"
                     Text { anchors.centerIn: parent; text: "LEAVE"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9; font.bold: true }
                     MouseArea { id: leaveArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.answerLeave(true) }
                 }
             }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 74; text: "ESC OR ENTER LEAVES · P RESUMES"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 74; text: "← → CHOOSE · ENTER PICKS · ESC RESUMES"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
         // Split game: a step is waiting for the level an exit leads to (nothing steps, the frame stays).

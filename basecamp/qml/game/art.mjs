@@ -52,6 +52,16 @@ export function pickupBanner(before, s) {
 }
 
 /**
+ * The banner for a checkpoint: a step that crossed an exit back into the same level (an exit whose `to` is its own
+ * level's key, at an entry beside it; the next life starts there). s0: the state the step started with (its events),
+ * level0 / level1: the level index before and after the step. { title, sub, kind: -1 } or null. Display only.
+ */
+export function checkpointBanner(s0, level0, level1) {
+    if (!s0 || !(s0.events & Sim.EV_EXIT) || level0 !== level1) return null
+    return { title: "CHECKPOINT", sub: "YOUR NEXT LIFE STARTS HERE", kind: -1 }
+}
+
+/**
  * Decode everything the levels draw. opts.maxPixels caps the decoded pixels (mirrored copies count).
  * Returns { ok: true, sprites: { [si]: {...} }, tilesets: { [ti]: {...} }, pixels } or { ok: false, why }.
  */

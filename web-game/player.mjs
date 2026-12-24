@@ -632,7 +632,8 @@ function stepWith(input) {
     if (g.split) { took = g.game.step(input); if (took) g.steps++ }
     else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
     if (took) { // a pickup's banner for 2 s (display only)
-        const pb = Art.pickupBanner(before, (g.split ? g.game.w : g.world).s)
+        const w1 = g.split ? g.game.w : g.world
+        const pb = Art.pickupBanner(before, w1.s) || Art.checkpointBanner(s0, level0, w1.level)
         if (pb) { g.pickup = pb; g.pickupEnd = g.steps + Art.BANNER_FRAMES }
         else if (g.pickup && g.steps >= g.pickupEnd) g.pickup = null
     }
@@ -859,7 +860,7 @@ function drawHud() {
     text(p.hudTime, 250, PH + 6, 8, "#dddddd")
     text(p.levelName.slice(0, 38).toUpperCase(), 8, PH + 28, 8, "#888888")
     text("CHIPS " + ("00" + p.coins).slice(-Math.max(2, String(p.coins).length)), 250, PH + 17, 8, "#ffd25a")
-    text("LIVES " + p.lives, 250, PH + 28, 8, "#7fe08a")
+    text("LIVES " + ((p.status === Sim.ST_DEAD || p.status === Sim.ST_TIMEOUT) ? Math.max(0, p.lives - 1) : p.lives), 250, PH + 28, 8, "#7fe08a") // after a death: as the banner counts
     if (!g || !g.pack) return
     const ps = Hpk.powerSprites(g.pack)
     for (let i = 0; i < p.boostList.length; i++) {

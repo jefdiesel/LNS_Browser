@@ -130,7 +130,11 @@ Item {
             }
             compare(p.stepCount(), 3, "the run is not lost")
             main.navigateInActiveTab("lns://another", true)
-            verify(!main.gameTestOpen, "a real navigation closes it")
+            verify(main.gameTestOpen && p.leaveAsking, "a real navigation asks first: a run is under way")
+            p.answerLeave(true)
+            verify(!main.gameTestOpen, "LEAVE closes it")
+            var t = main.tabs[main.activeTabIndex]
+            verify(t.url === "lns://another" || t.loading, "and the navigation goes on: " + t.url)
         }
 
         function test_5_stop_drops_a_late_game_file() {
@@ -320,8 +324,11 @@ Item {
             var n = p.stepCount()
             wait(300)
             compare(p.stepCount(), n, "no steps behind another tab")
+            main.forceActiveFocus() // the focus moved while away (quorum r2: arrows did nothing on return)
+            verify(!p.activeFocus)
             main.hostTabActive = true // back to the Browser tab
             tryCompare(main, "hostAway", false, 2000)
+            tryVerify(function() { return p.activeFocus }, 2000, "the keys are the game's again")
             verify(p.paused, "it stays paused until the player says so")
             compare(findByName(p, "lnsGamePaused").text, "PAUSED · P OR CLICK TO PLAY")
             mouseClick(p, p.width / 2, p.height / 2)
@@ -385,6 +392,72 @@ Item {
             // its own tab navigating closes it
             main.activeNavTabId = gameTab
             main.navigateInActiveTab("lns://another", true)
+            verify(p.leaveAsking, "it asks first")
+            p.answerLeave(true)
+            verify(!main.gameTestOpen)
+        }
+
+        function test_18_a_second_game_does_not_end_a_run_in_another_tab() {
+            main.openNewTab("", false)
+            main.selectTab(0)
+            var gameTab = pageTab(720)
+            var p = openGame()
+            p.runInputs([2, 2, 2])
+            var n = p.stepCount()
+            main.selectTab(1)
+            var t2 = pageTab(721)
+            var t = gameCard(721, true, "Sky Rails")
+            verify(main.gameTestOpen && top.loaderItem() === p, "the paused run stays (quorum r2: it was replaced)")
+            compare(main.gamePage.tabId, gameTab)
+            compare(p.stepCount(), n)
+            verify(t.fallbackCardState && t.fallbackCardState.game.playable, "this tab shows the new game's card")
+            var warn = findByName(main, "lnsb.fallback.heldGame")
+            verify(warn.visible)
+            compare(warn.text, "Another tab's game is paused in the middle of a run. Play here ends that run.")
+            compare(findByName(main, "lnsb.fallback.title").text, "Sky Rails", "named by its site title, not game.hpk")
+            verify(main.playGameCard(), "Play: the person's choice")
+            compare(main.gamePage.tabId, t2, "the new game opens")
+            verify(main.heldGame === null)
+            verify(!warn.visible)
+        }
+
+        function test_17_home_back_or_a_tab_x_ask_before_a_run_is_lost() {
+            main.openNewTab("", false)
+            main.selectTab(0)
+            pageTab(700)
+            var p = openGame()
+            main.goHome()
+            verify(!main.gameTestOpen, "nothing played yet: Home goes at once")
+            pageTab(701)
+            p = openGame()
+            p.runInputs([2, 2, 2])
+            var n = p.stepCount()
+            main.goHome()
+            verify(main.gameTestOpen && p.leaveAsking, "Home asks")
+            p.answerLeave(false)
+            verify(main.gameTestOpen && !p.leaveAsking && !p.paused, "RESUME: the run goes on")
+            verify(main.pendingGameLeave === null, "and Home is dropped")
+            compare(p.stepCount(), n)
+            compare(main.tabs.length, 2)
+            main.closeTabByUser(0)
+            verify(p.leaveAsking, "the tab x asks")
+            compare(main.tabs.length, 2, "not closed yet")
+            p.answerLeave(true)
+            verify(!main.gameTestOpen)
+            compare(main.tabs.length, 1, "LEAVE closes the tab")
+            // the game's tab behind another: its x brings it to the front and asks there
+            main.openNewTab("", false)
+            main.selectTab(0)
+            var gameTab = pageTab(702)
+            p = openGame()
+            p.runInputs([2, 2])
+            main.selectTab(1)
+            verify(main.gameOffTab)
+            main.closeTabByUser(0)
+            compare(main.tabs[main.activeTabIndex].id, gameTab, "the game's tab comes to the front")
+            verify(!main.gameOffTab && p.leaveAsking, "and asks")
+            p.answerLeave(true)
+            compare(main.tabs.length, 1)
             verify(!main.gameTestOpen)
         }
     }
