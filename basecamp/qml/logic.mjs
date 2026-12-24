@@ -19,6 +19,10 @@ export const MAX_ONCHAIN_LINKS_BYTES = 10 * 1024;
 export const MAX_LINKS_DEPTH = 32;
 export const MAX_LINKS_LIST_BYTES = 2 * 1024 * 1024;
 export const MAX_LINKS_ENTRIES = 10000;
+/** A links list with no index page but this file opens it (a game published as a folder). */
+export const FOLDER_GAME_FILE = "game.hpk";
+/** A folder with no index page lists at most this many of its entries. */
+export const MAX_FOLDER_LISTING = 500;
 export const MAX_URL_BYTES = 2048;
 export const DEFAULT_MAX_CONCURRENT_PREFETCH = 6;
 export const MAX_SVG_OPS = 256;
@@ -2086,9 +2090,15 @@ export function stepLinksResolve(list, segments, stepIndex, trailingSlash) {
   // Reached target directory (either root `/` or after descending into final folder segment)
   if (idx >= segs.length) {
     const indexName = list.index || "index.html";
-    const indexEntry = Object.prototype.hasOwnProperty.call(list.byName, indexName)
+    let indexEntry = Object.prototype.hasOwnProperty.call(list.byName, indexName)
       ? list.byName[indexName]
       : null;
+    // A folder with no index page but a game file (a game published as a folder: game.hpk, art/, levels/)
+    // opens the game, exactly as `# index game.hpk` would.
+    if ((!indexEntry || indexEntry.kind !== "file") && Object.prototype.hasOwnProperty.call(list.byName, FOLDER_GAME_FILE)
+      && list.byName[FOLDER_GAME_FILE].kind === "file") {
+      indexEntry = list.byName[FOLDER_GAME_FILE];
+    }
     const dirPrefix = segs.length === 0 ? "" : "/" + segs.join("/");
     const canonicalDir = dirPrefix + "/";
     if (indexEntry && indexEntry.kind === "file") {
@@ -2108,6 +2118,7 @@ export function stepLinksResolve(list, segments, stepIndex, trailingSlash) {
       isDirectory: true,
       canonicalUrlPath: canonicalDir,
       folderEntries: toArray(list.entries),
+      folderTitle: list.title || "",
       error: "No index page (" + indexName + ") in " + canonicalDir,
     };
   }
@@ -2155,6 +2166,52 @@ export function stepLinksResolve(list, segments, stepIndex, trailingSlash) {
     folderEntries: toArray(list.entries),
     folderTitle: list.title || "",
   };
+}
+
+/**
+ * The page shown for a links-list folder that has no index page (and no game.hpk): its entries as links, each
+ * opening `<siteBase><dir><name>` (a folder with a trailing `/`). At most MAX_FOLDER_LISTING entries; the rest are
+ * counted. null when the folder lists nothing (then "No such page" is right). Names were checked by parseLinksList
+ * (no `< > " '`, no separators) and are escaped anyway.
+ */
+export function folderListingHtml(siteBase, dir, entries, title) {
+  const list = toArray(entries);
+  if (!list.length) return null;
+  const base = String(siteBase || "").replace(/\/+$/, "");
+  let d = String(dir || "/");
+  if (d.charAt(0) !== "/") d = "/" + d;
+  if (d.charAt(d.length - 1) !== "/") d += "/";
+  const heading = sanitizeDisplayText(String(title || ""), 200) || ("Files in " + d);
+  const shown = Math.min(list.length, MAX_FOLDER_LISTING);
+  let items = "";
+  for (let i = 0; i < shown; i++) {
+    const e = list[i];
+    if (!e || !isValidSegmentName(String(e.name || ""))) continue;
+    const label = e.name + (e.kind === "dir" ? "/" : "");
+    items += "<li><a href=\"" + escapeHtml(base + d + label) + "\">" + escapeHtml(label) + "</a></li>";
+  }
+  const more = list.length > shown
+    ? "<p>And " + (list.length - shown) + " more not shown.</p>"
+    : "";
+  return "<!doctype html><html><head><title>" + escapeHtml(heading) + "</title></head><body>"
+    + "<h1>" + escapeHtml(heading) + "</h1>"
+    + "<p>This folder (" + escapeHtml(d) + ") has no index page. It holds:</p>"
+    + "<ul>" + items + "</ul>" + more + "</body></html>";
+}
+
+/**
+ * What the "No such page" card's button does: "root" opens the site's root, unless that is the page that was not
+ * found (its button would only reload it): then "back" in the tab's history, or "home" when there is none.
+ * { action, label }.
+ */
+export function notFoundBackTarget(notFoundState, tabUrl, canGoBack) {
+  const nf = notFoundState && typeof notFoundState === "object" ? notFoundState : null;
+  const base = nf ? String(nf.siteBase || "").replace(/\/+$/, "") : "";
+  const url = String(tabUrl || "").split(/[?#]/)[0].replace(/\/+$/, "");
+  const atRoot = !nf || !base || String(nf.requestedPath || "/") === "/" || url === base;
+  if (!atRoot) return { action: "root", label: "Back to " + base + "/" };
+  if (canGoBack) return { action: "back", label: "Go back" };
+  return { action: "home", label: "Go to Favorites" };
 }
 
 /**

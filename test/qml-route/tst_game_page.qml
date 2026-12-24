@@ -143,6 +143,32 @@ Item {
             compare(main.tabs[main.activeTabIndex].fallbackCardState, null, "and no card")
         }
 
+        function test_6_a_folder_without_an_index_lists_its_files() {
+            var tabId = pageTab(560)
+            var lst = Logic.parseLinksList("# lns-links/1\n# title Effects game\nart/ zDvZRwzmFolderArt0001 " + "b".repeat(64)
+                + "\nlevels/ zDvZRwzmFolderLvl0001 " + "c".repeat(64) + "\n")
+            verify(lst.ok, lst.error)
+            main.activeWalk = { tabId: tabId, navSeq: 560, siteBase: "lns://manings", siteInfo: null, rootCid: "zDvZRwzmFolderRoot001",
+                rootSha256: "a".repeat(64), rootVerified: true, segments: [], trailingSlash: false, stepIndex: 0, requestedPath: "/", depth: 0 }
+            main.advanceLinksWalk(lst)
+            tryVerify(function() { return main.tabs[main.activeTabIndex].staticDoc !== null }, 5000, "the listing is drawn")
+            var t = main.tabs[main.activeTabIndex]
+            compare(t.notFoundState, null, "not 'No such page'")
+            verify(String(t.rawHtml).indexOf('href="lns://manings/levels/"') >= 0, "each entry opens: " + t.rawHtml)
+            verify(String(t.rawHtml).indexOf("Effects game") >= 0)
+        }
+
+        function test_7_no_such_page_at_the_root_never_reloads_itself() {
+            var tabId = pageTab(570)
+            main.dispatchNotFound(tabId, 570, "/", "lns://manings", false)
+            verify(main.activeTab.notFoundState !== null)
+            compare(main.notFoundBackTarget.action, "home", "no history: Favorites, not the same page again")
+            compare(findByName(main, "lnsb.notFound.back").text, "Go to Favorites")
+            verify(main.notFoundBack())
+            compare(main.activeTab.url, "", "Favorites")
+            compare(main.activeTab.notFoundState, null)
+        }
+
         function test_3_switching_tabs_closes_the_game() {
             main.openNewTab("", false)
             main.selectTab(0)

@@ -1759,6 +1759,17 @@ Item {
         replaceTabAt(idx, Logic.errorTabState(tabs[idx], cid, path, msg, ex))
     }
 
+    // "No such page": the button never reloads the page that was not found (the site's root): it goes back instead.
+    readonly property var notFoundBackTarget: Logic.notFoundBackTarget(activeTab ? activeTab.notFoundState : null, activeTab ? activeTab.url : "", Logic.canTabGoBack(activeTab))
+    function notFoundBack() {
+        if (!activeTab || !activeTab.notFoundState) return false
+        var target = notFoundBackTarget
+        if (target.action === "back") goBack()
+        else if (target.action === "home") goHome()
+        else navigateInActiveTab(activeTab.notFoundState.siteBase + "/", true)
+        return true
+    }
+
     function dispatchNotFound(tabId, navSeq, requestedPath, siteBase, singlePage) {
         var idx = findTabIndexById(tabId)
         if (idx === -1) return
@@ -3399,6 +3410,11 @@ Item {
                             if (onMiss) onMiss()
                             return
                         }
+                        // a game file (game.hpk as the index) is never drawn as an older HTML page: load it normally
+                        if (gameFileKind(pgBytes) >= 0) {
+                            if (onMiss) onMiss()
+                            return
+                        }
                         var pgDec = Logic.bytesToUtf8Strict(pgBytes)
                         var pgHtml = pgDec.ok ? pgDec.text : Logic.bytesToUtf8(pgBytes)
                         renderCachedHtmlPage(pgHtml, entry.cid, entrySha, foundStep.resolvedPath, "links", foundStep.folderTitle || "", sidebarFiles, parsedRoot, null)
@@ -3601,6 +3617,24 @@ Item {
         var walk = bg.walk
         var step = Logic.stepLinksResolve(list, walk.segments, walk.stepIndex, walk.trailingSlash)
         if (step.action === "not_found") {
+            var bgListing = step.isDirectory ? Logic.folderListingHtml(bg.siteBase, step.canonicalUrlPath, step.folderEntries, step.folderTitle) : null
+            if (bgListing) { // a folder with no index page: its entries, as in advanceLinksWalk
+                swapInVerifiedBackgroundUpdate(bg, bgListing, {
+                    mode: "links",
+                    source: Logic.lezChunkHashFromCid(bg.targetRootCid) ? "LEZ" : "Logos Storage",
+                    title: step.folderTitle || ("Files in " + step.canonicalUrlPath),
+                    cid: bg.targetRootCid,
+                    root_cid: bg.targetRootCid,
+                    sha256: bg.targetRootSha,
+                    root_sha256: bg.targetRootSha,
+                    verified: true,
+                    onChainVerified: false,
+                    siteBase: bg.siteBase,
+                    path: step.canonicalUrlPath,
+                    files: folderEntriesToSidebar(step.canonicalUrlPath, step.folderEntries),
+                })
+                return
+            }
             activeBgUpdate = null
             bgUpdateRetryTimer.stop()
             dispatchNotFound(bg.tabId, bg.navSeq, bg.requestedPath, bg.siteBase, false)
@@ -4022,6 +4056,25 @@ Item {
         var step = Logic.stepLinksResolve(list, walk.segments, walk.stepIndex, walk.trailingSlash)
         if (step.action === "not_found") {
             activeWalk = null
+            // a folder with no index page lists what it holds; only an empty one is "No such page"
+            var listing = step.isDirectory ? Logic.folderListingHtml(walk.siteBase, step.canonicalUrlPath, step.folderEntries, step.folderTitle) : null
+            if (listing) {
+                renderHtmlStatic(walk.tabId, walk.navSeq, listing, Logic.createSafeMap(), {
+                    mode: "links",
+                    source: Logic.lezChunkHashFromCid(walk.rootCid) ? "LEZ" : "Logos Storage",
+                    title: step.folderTitle || ("Files in " + step.canonicalUrlPath),
+                    cid: walk.rootCid,
+                    root_cid: walk.rootCid,
+                    sha256: walk.rootSha256,
+                    root_sha256: walk.rootSha256,
+                    verified: walk.rootVerified,
+                    onChainVerified: false,
+                    siteBase: walk.siteBase,
+                    path: step.canonicalUrlPath,
+                    files: folderEntriesToSidebar(step.canonicalUrlPath, step.folderEntries),
+                }, walk.siteInfo)
+                return
+            }
             dispatchNotFound(walk.tabId, walk.navSeq, walk.requestedPath, walk.siteBase, false)
             return
         }
@@ -9203,28 +9256,25 @@ Item {
                                     id: nfBackBtn
                                     implicitWidth: nfBackTxt.implicitWidth + px(20); height: px(32); radius: px(7); color: root.brass
                                     activeFocusOnTab: true
-                                    Keys.onReturnPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
-                                    Keys.onEnterPressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
-                                    Keys.onSpacePressed: function(event) { if (root.activeTab && root.activeTab.notFoundState) { root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true); event.accepted = true } }
+                                    Keys.onReturnPressed: function(event) { if (root.notFoundBack()) event.accepted = true }
+                                    Keys.onEnterPressed: function(event) { if (root.notFoundBack()) event.accepted = true }
+                                    Keys.onSpacePressed: function(event) { if (root.notFoundBack()) event.accepted = true }
                                     Accessible.role: Accessible.Button
                                     Accessible.name: nfBackTxt.text
                                     Accessible.focusable: root.activeTab !== null && !!root.activeTab.notFoundState
                                     Accessible.focused: activeFocus
-                                    Accessible.onPressAction: if (root.activeTab && root.activeTab.notFoundState) {
-                                        root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true)
-                                    }
+                                    Accessible.onPressAction: root.notFoundBack()
                                     Text {
                                         id: nfBackTxt; anchors.centerIn: parent
+                                        objectName: "lnsb.notFound.back"
                                         textFormat: Text.PlainText
-                                        text: (root.activeTab && root.activeTab.notFoundState) ? ("Back to " + root.activeTab.notFoundState.siteBase + "/") : "Back to root"
+                                        text: root.notFoundBackTarget.label
                                         color: root.slate; font.bold: true; font.pixelSize: px(12)
                                         Accessible.ignored: true
                                     }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (root.activeTab && root.activeTab.notFoundState) {
-                                            root.navigateInActiveTab(root.activeTab.notFoundState.siteBase + "/", true)
-                                        }
+                                        onClicked: root.notFoundBack()
                                     }
                                     Rectangle { visible: nfBackBtn.activeFocus; anchors.fill: parent; radius: nfBackBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
                                 }
