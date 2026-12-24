@@ -16,7 +16,7 @@ UTF-8 JSON, one object:
   "root": "<CID of the lns-links/1 root list the game was opened from>",
   "name": "gauntletrun",
   "look": 3,
-  "engine": "lns-sim/1",
+  "engine": "lns-sim/2",
   "browser": "0.6.4",
   "rate": 60,
   "start": "<level key the run began in: the game's own start level>",
@@ -32,7 +32,13 @@ UTF-8 JSON, one object:
 - `look`: the character index picked last. Art only; it does not change play.
 - `engine`: the version of the game rules the run was played on (`RULES` in sim.mjs). It changes whenever sim.mjs's
   behaviour changes (a test pins sim.mjs's SHA-256 to it), so a referee refuses a run recorded on rules it doesn't
-  have instead of misjudging it.
+  have instead of misjudging it. Rules so far:
+  - `lns-sim/1`: the first rules (Browser 0.6.0 to 0.6.3).
+  - `lns-sim/2` (Browser 0.6.4): lifts, platforms moving up and down, hold their rider and catch a player falling onto
+    them. Rules 1 dropped a rider within a few frames on a lift whose top sits between pixels. A level whose platforms
+    all move sideways plays exactly the same under both.
+  A referee replays a run under the rules it names, and keeps every older rules version for runs recorded under it.
+  The Browser plays and records new runs on the newest rules.
 - `browser`: the Names Browser version that recorded the run. Informational, for debugging.
 - `rate`: engine steps per second (60). Time = `steps / rate`.
 - `start`: the key of the level the run began in. Always the game's own start level (its level 0, e.g. a hub), never

@@ -100,7 +100,8 @@ export function loadGame3(gameInput, bundleLoader, done) {
 /**
  * A split game over an art file (v2: its bytes; v3: the art loadGame3 assembled). opts: { startKey (default: the art file's), limits (override caps, tests),
  * onLevel(game, i) -> null | why (e.g. decode its art; a why refuses the level), onChange(game),
- * prefetchPerLevel, prefetchInFlight }. Returns { ok: true, game } or { ok: false, why }. Call game.start().
+ * prefetchPerLevel, prefetchInFlight, rules (a Sim.SIM_RULES number for the whole run; default Sim.RULES_LATEST; a replay
+ * passes the rules it was recorded under) }. Returns { ok: true, game } or { ok: false, why }. Call game.start().
  */
 export function createGame(artInput, loader, opts) {
     const o = opts || {}
@@ -111,6 +112,8 @@ export function createGame(artInput, loader, opts) {
     const limits = {}
     for (const k in GAME_LIMITS) limits[k] = (o.limits && has(o.limits, k)) ? o.limits[k] : GAME_LIMITS[k]
     if (art.size > limits.maxBytes) return { ok: false, why: "the art file is larger than " + limits.maxBytes + " bytes" }
+    const rules = o.rules === undefined ? Sim.RULES_LATEST : o.rules
+    if (rules !== 1 && rules !== 2) return { ok: false, why: "unknown game rules " + JSON.stringify(o.rules) }
     const startKey = o.startKey !== undefined ? String(o.startKey) : art.startKey
     if (!Hpk.isGameKey(startKey)) return { ok: false, why: "start key " + JSON.stringify(startKey) + " is not a game key" }
 
@@ -123,6 +126,7 @@ export function createGame(artInput, loader, opts) {
         keys: [],            // world index -> key
         startKey: startKey,
         files: {},           // key -> { state: "idle"|"queued"|"loading"|"ready"|"failed", why, exits, arrivals, index }
+        rules: rules,        // Sim.SIM_RULES number, for every level, retry and continue of this game (not hashed)
         w: { level: 0, key: startKey, s: null, taken: {}, exits: 0, entryEntry: -1, retries: 0, continues: 0 },
         holding: null,       // { key, input, snapshot } while a step waits for a level; { key, start: true } before the start level
         error: "",           // the start level could not load
@@ -163,7 +167,7 @@ export function createGame(artInput, loader, opts) {
         const s = w.s
         if (s.status === Sim.ST_GAMEOVER) return false
         if (s.lives <= 1) { s.lives = 0; s.status = Sim.ST_GAMEOVER; changed(g); return true }
-        w.s = Sim.simInit(g.sims[w.level], { score: s.score, coins: s.coins, lives: s.lives - 1, taken: s.taken, entry: w.entryEntry })
+        w.s = Sim.simInit(g.sims[w.level], { score: s.score, coins: s.coins, lives: s.lives - 1, taken: s.taken, entry: w.entryEntry, rules: g.rules })
         w.retries++
         changed(g)
         return true
@@ -176,7 +180,7 @@ export function createGame(artInput, loader, opts) {
         const c = w.continues + 1
         if (mode === "start") { g.restart(); g.w.continues = c; return true }
         const s = w.s
-        w.s = Sim.simInit(g.sims[w.level], { score: s.score, coins: s.coins, lives: Sim.START_LIVES, taken: s.taken, entry: w.entryEntry })
+        w.s = Sim.simInit(g.sims[w.level], { score: s.score, coins: s.coins, lives: Sim.START_LIVES, taken: s.taken, entry: w.entryEntry, rules: g.rules })
         w.continues = c
         changed(g)
         return true
@@ -331,7 +335,7 @@ function prefetch(g, i) {
 function beginStart(g) {
     const i = fileOf(g, g.startKey).index
     g.w.level = i; g.w.key = g.startKey
-    g.w.s = Sim.simInit(g.sims[i], { score: 0 })
+    g.w.s = Sim.simInit(g.sims[i], { score: 0, rules: g.rules })
     g.w.entryEntry = -1
     prefetch(g, i)
 }
@@ -444,7 +448,7 @@ function runStep(g, input, snapshot) {
     const score = w.s.score, coins = w.s.coins, lives = w.s.lives, power = w.s.power, growPending = w.s.growPending, boost = w.s.boost
     w.level = t; w.key = x.to
     const arrive = tf.arrivals[x.arrival]
-    w.s = Sim.simInit(g.sims[t], { score: score, coins: coins, lives: lives, power: power, growPending: growPending, boost: boost, taken: has(w.taken, x.to) ? w.taken[x.to] : null, entry: arrive })
+    w.s = Sim.simInit(g.sims[t], { score: score, coins: coins, lives: lives, power: power, growPending: growPending, boost: boost, taken: has(w.taken, x.to) ? w.taken[x.to] : null, entry: arrive, rules: g.rules })
     w.exits++
     w.entryEntry = arrive === undefined ? -1 : arrive
     prefetch(g, t)
