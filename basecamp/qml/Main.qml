@@ -1646,8 +1646,10 @@ Item {
 
     function runFind() {
         var q = findQuery.trim()
-        if (!q || !activeTab || !activeTab.staticDoc) {
-            findStatus = ""
+        // a game, a file card, a PDF or a new tab: say so plainly instead of nothing
+        var noText = Logic.findStatusWithoutText(activeTab, q, gameTestOpen && gameTestRoute === "page")
+        if (noText !== null) {
+            findStatus = noText
             return
         }
         var count = activeTabReadingMode
@@ -2682,9 +2684,10 @@ Item {
             networkProfile = null
             loadNetwork(function() {
                 refreshNamesCheck(function() {
-                    if (!networkProfile) { problem = "Could not read the network profile: " + networkLoadError; return }
-                    problem = networkProfile.registry ? "" : networkProfile.problem
-                    notice = networkProfile.registry ? ("Names are now looked up on " + networkProfile.label + ".") : ""
+                    // the same gate as a lookup: never "now looked up on X" while Settings says nothing is looked up
+                    var r = Logic.networkSwitchResult(networkProfile, namesCheck, networkLoadError)
+                    problem = r.problem
+                    notice = r.notice
                 })
             })
         }, function(err) {
@@ -10506,9 +10509,8 @@ Item {
                     Item { Layout.fillWidth: true }
                     Text {
                         textFormat: Text.PlainText
-                        text: (root.activeBadge.lezChunk && root.activeBadge.verified)
-                            ? "on LEZ (lez-chunk) · LNS Static Profile v1 · Native Qt Quick · Zero JS · Verified"
-                            : "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified"
+                        objectName: "lnsb.statusBar.profile"
+                        text: Logic.statusBarText(root.activeBadge) // "verified" only when the badge says so
                         color: root.dim
                         font.family: root.mono
                         font.pixelSize: px(10)

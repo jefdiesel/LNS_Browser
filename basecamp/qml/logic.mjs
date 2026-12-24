@@ -9110,6 +9110,40 @@ export function networkLookupGate(net, check) {
   return { ok: true, message: "" };
 }
 
+/**
+ * After a network switch: the red bar and the notice, from the same gate the lookups use, so the notice never
+ * says names are looked up on a network the Settings panel says nothing is looked up on. { problem, notice }.
+ */
+export function networkSwitchResult(net, check, loadError) {
+  if (!net) return { problem: "Could not read the network profile: " + String(loadError || "no answer"), notice: "" };
+  const gate = networkLookupGate(net, check);
+  if (!gate.ok) return { problem: gate.message, notice: "" };
+  if (check && check.state === "match") return { problem: "", notice: "Names are now looked up on " + net.label + "." };
+  return { problem: "", notice: "This browser now uses " + net.label + "." + (check && check.message ? " " + check.message : "") };
+}
+
+/** The status bar's line: it claims "verified" only for a page the badge shows as verified. */
+export function statusBarText(badge) {
+  const b = badge && typeof badge === "object" ? badge : {};
+  if (b.verified && b.lezChunk) return "on LEZ (lez-chunk) · LNS Static Profile v1 · Native Qt Quick · Zero JS · Verified";
+  if (b.verified) return "LNS Static Profile v1 · Native Qt Quick · Zero JS · SHA-256 verified";
+  return "LNS Static Profile v1 · Native Qt Quick · Zero JS";
+}
+
+/**
+ * Find in Page on a page with no text to count: a plain line instead of silence. null when the page has text
+ * (count its matches); "" for an empty query.
+ */
+export function findStatusWithoutText(tab, query, gameOpen) {
+  if (!String(query || "").trim()) return "";
+  const card = tab && tab.fallbackCardState;
+  if (gameOpen || (card && card.game)) return "A game page has no text to search.";
+  if (tab && tab.staticDoc) return null;
+  if (tab && tab.pdfState) return "Find in Page can't search inside a PDF.";
+  if (card) return "This file is not shown as text, so there is nothing to search.";
+  return "This page has no text to search.";
+}
+
 /** One line for Settings: which network, which registry, and what Names says. */
 export function networkSummary(net, check) {
   if (!net) return "Network: could not be read.";

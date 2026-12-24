@@ -301,6 +301,28 @@ Item {
             p.autoRun = false
         }
 
+        function test_15_find_on_a_game_page_says_there_is_no_text() {
+            pageTab(650)
+            openGame()
+            main.findOpen = true
+            main.findQuery = "coin"
+            main.runFind()
+            compare(main.findStatus, "A game page has no text to search.")
+            main.findOpen = false
+            main.findQuery = ""
+        }
+
+        function test_16_the_status_bar_claims_verified_only_when_true() {
+            var bar = findByName(main, "lnsb.statusBar.profile")
+            main.openNewTab("", false) // New Tab
+            verify(bar.text.indexOf("verified") < 0, "New Tab: " + bar.text)
+            var tabId = pageTab(660)
+            main.dispatchNotFound(tabId, 660, "/missing", "lns://manings", false)
+            verify(bar.text.indexOf("verified") < 0, "No such page: " + bar.text)
+            main.attachFallbackCardPage(tabId, 660, { cid: "zDvZRwzmGameFile00001", filename: "notes.zip" }, { verified: true }, null)
+            verify(bar.text.indexOf("SHA-256 verified") > 0, "a verified file: " + bar.text)
+        }
+
         function test_3_switching_tabs_closes_the_game() {
             main.openNewTab("", false)
             main.selectTab(0)

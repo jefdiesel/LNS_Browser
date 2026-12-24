@@ -95,3 +95,55 @@ test("'No such page': the button goes to the site's root, but never reloads the 
   assert.equal(Logic.notFoundBackTarget({ requestedPath: "/x", siteBase: "lns://m" }, "lns://m/#top", true).action, "back")
   assert.equal(Logic.notFoundBackTarget(null, "", false).action, "home")
 })
+
+const NET = { label: "LEZ testnet", rpc: "https://rpc.example", registry: "38jEfVV1RegistryAAAAAAAAAAAAAAAAAAAAAAAAAh2gq", problem: "" }
+
+test("after a network switch the notice agrees with the Settings panel: no 'now looked up' when nothing is", () => {
+  const other = Logic.namesNetworkCheck(NET, { registry: "OtherRegistryBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", names_sequencer: "https://other" })
+  assert.equal(other.state, "mismatch")
+  const r = Logic.networkSwitchResult(NET, other, "")
+  assert.equal(r.notice, "", "no green 'Names are now looked up on …'")
+  assert.equal(r.problem, other.message)
+  assert.match(r.problem, /nothing was looked up/)
+  assert.equal(Logic.networkSummary(NET, other).includes("nothing was looked up"), true, "the panel says the same")
+  // the same network: the notice is right
+  const same = Logic.namesNetworkCheck(NET, { registry: NET.registry })
+  assert.deepEqual(Logic.networkSwitchResult(NET, same, ""), { problem: "", notice: "Names are now looked up on LEZ testnet." })
+  // Names' registry unknown: no claim that names are looked up on it; the panel's reason is in the notice
+  const unknown = Logic.namesNetworkCheck(NET, null)
+  const u = Logic.networkSwitchResult(NET, unknown, "")
+  assert.equal(u.problem, "")
+  assert.ok(!u.notice.includes("are now looked up"), u.notice)
+  assert.ok(u.notice.startsWith("This browser now uses LEZ testnet. Couldn't read which registry Names uses"), u.notice)
+  // a network with no registry yet, or none read
+  assert.deepEqual(Logic.networkSwitchResult({ label: "x", registry: "", problem: "No registry yet." }, unknown, ""), { problem: "No registry yet.", notice: "" })
+  assert.equal(Logic.networkSwitchResult(null, unknown, "timed out").problem, "Could not read the network profile: timed out")
+  // what a lookup does after the switch matches what the notice said
+  assert.equal(Logic.networkLookupGate(NET, other).ok, false)
+  assert.equal(Logic.networkLookupGate(NET, same).ok, true)
+})
+
+test("the status bar says 'SHA-256 verified' only on a verified page", () => {
+  const base = "LNS Static Profile v1 · Native Qt Quick · Zero JS"
+  const page = { url: "lns://jef/", kind: "lns", verified: true, staticDoc: { t: 1 } }
+  assert.equal(Logic.statusBarText(Logic.formatBadgeState(page, false)), base + " · SHA-256 verified")
+  assert.equal(Logic.statusBarText(Logic.formatBadgeState({ url: "", kind: "internal" }, false)), base, "New Tab")
+  assert.equal(Logic.statusBarText(Logic.formatBadgeState({ url: "lns://jef/", kind: "lns", verified: false, storageError: "no peers" }, false)), base, "an error page")
+  assert.equal(Logic.statusBarText(Logic.formatBadgeState({ url: "lns://jef/x", kind: "lns", verified: true, staticDoc: null, notFoundState: { requestedPath: "/x" } }, false)), base, "No such page")
+  assert.equal(Logic.statusBarText(Logic.formatBadgeState({ url: "lns://jef/", kind: "lns", loading: true }, false)), base, "loading")
+  assert.equal(Logic.statusBarText({ verified: true, lezChunk: true }), "on LEZ (lez-chunk) · " + base + " · Verified")
+  assert.equal(Logic.statusBarText({ verified: false, lezChunk: true }), base)
+  assert.equal(Logic.statusBarText(null), base)
+})
+
+test("Find in Page says plainly when a page has no text to search", () => {
+  const game = { fallbackCardState: { filename: "game.hpk", game: { kind: 1, playable: true } } }
+  assert.equal(Logic.findStatusWithoutText(game, "coin", false), "A game page has no text to search.")
+  assert.equal(Logic.findStatusWithoutText({ staticDoc: { t: 1 } }, "coin", true), "A game page has no text to search.", "the player over a page")
+  assert.equal(Logic.findStatusWithoutText({ staticDoc: { t: 1 } }, "coin", false), null, "a page with text: count")
+  assert.equal(Logic.findStatusWithoutText(game, "  ", false), "", "no query, no line")
+  assert.equal(Logic.findStatusWithoutText({ pdfState: { pages: 2 } }, "x", false), "Find in Page can't search inside a PDF.")
+  assert.equal(Logic.findStatusWithoutText({ fallbackCardState: { filename: "a.zip" } }, "x", false), "This file is not shown as text, so there is nothing to search.")
+  assert.equal(Logic.findStatusWithoutText({ url: "" }, "x", false), "This page has no text to search.")
+  assert.equal(Logic.findStatusWithoutText(null, "x", false), "This page has no text to search.")
+})
