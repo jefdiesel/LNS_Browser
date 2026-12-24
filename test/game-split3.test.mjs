@@ -74,7 +74,7 @@ function coinArt(g, key) {
 
 test("testsplit3.mjs: every embedded fixture file matches its SPLIT.txt (sha256 and size)", () => {
   const names = Object.keys(T3.FIXTURES)
-  assert.deepEqual(names, ["bad-bundle-sha", "bundle-listed-twice", "effects", "game-song", "level-no-player", "level-over-imports", "missing-picture", "ok", "over-cap-bundles", "over-cap-bytes", "two-bundles"])
+  assert.deepEqual(names, ["bad-bundle-sha", "bundle-listed-twice", "effects", "game-song", "hazard-art", "level-no-player", "level-over-imports", "missing-picture", "ok", "over-cap-bundles", "over-cap-bytes", "two-bundles"])
   for (const n of names) {
     const files = T3.fixtureFiles(n)
     for (const f of T3.FIXTURES[n].files) {

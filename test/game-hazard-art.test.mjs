@@ -5,7 +5,10 @@ import assert from "node:assert/strict"
 import * as Hpk from "../basecamp/qml/game/hpk.mjs"
 import * as Sim from "../basecamp/qml/game/sim.mjs"
 import * as Art from "../basecamp/qml/game/art.mjs"
+import * as World from "../basecamp/qml/game/world.mjs"
 import { packBytes } from "./qml-game/testpack.mjs"
+import * as T3 from "./qml-game/testsplit3.mjs"
+import { qmlScript } from "./qml-game/scripts.mjs"
 
 const opened = Hpk.openPack(packBytes())
 
@@ -84,4 +87,60 @@ test("a hazard's art changes nothing in play: same steps with or without a sprit
     }
     const g = withHazard(undefined)
     assert.equal(run(g.coinSprite), run(Hpk.NONE))
+})
+
+// ---- the handheld project's hazard-art fixture: ok's game plus hazard pictures (spikes by default, acid in sewers-1)
+
+function game3(name) {
+    const files = T3.fixtureFiles(name)
+    let r = null
+    World.loadGame3(files["game.hpk"], function(h, done) {
+        const q = "art/" + h.slice(0, 16) + ".hpk"
+        done(Object.prototype.hasOwnProperty.call(files, q) ? files[q] : "no such file: " + q)
+    }, function(x) { r = x })
+    assert.ok(r && r.ok, r && r.why)
+    const art = Art.newArt()
+    const g0 = World.createGame(r.art, function(key, done) {
+        const q = "levels/" + key + ".hpk"
+        done(Object.prototype.hasOwnProperty.call(files, q) ? files[q] : "no such level: " + key)
+    }, { onLevel: function(gm, i) { Art.addLevelArt(art, gm.pack, i, { maxPixels: 4 << 20 }) } })
+    assert.equal(g0.ok, true, g0.why)
+    g0.game.start()
+    return { g: g0.game, art }
+}
+
+function playScript(G) {
+    const sc = qmlScript(), seen = {}
+    const check = function() {
+        const g = G.g, li = g.w.level
+        if (seen[g.w.key]) return
+        seen[g.w.key] = true
+        const sink = recorder()
+        Art.drawWorld(g.pack, G.art, li, g.sims[li], g.w.s, sink)
+        const lv = g.pack.levels[li]
+        const hazards = lv.entities.filter(function(e) { return e.type === Hpk.ENT_HAZARD })
+        seen[g.w.key] = { hazards: hazards.length, rects: sink.calls.filter(function(c) { return c.kind === "rect" }).length,
+            drawn: hazards.filter(function(e) { return e.sprite !== Hpk.NONE && sink.calls.some(function(c) { return c.kind === "sprite" && c.si === e.sprite }) }).length,
+            names: hazards.map(function(e) { return e.sprite === Hpk.NONE ? "-" : g.pack.sprites[e.sprite].name }) }
+    }
+    check()
+    for (let i = 0; i < sc.inputs.length; i++) { G.g.step(sc.inputs[i]); check() }
+    return { seen, end: [G.g.w.key, G.g.w.s.status, G.g.w.s.score, Sim.hex8(Sim.simHash(G.g.w.s))] }
+}
+
+test("hazard-art fixture: plays exactly like ok, and every hazard draws its picture, never the red box", () => {
+    const a = playScript(game3("hazard-art")), b = playScript(game3("ok"))
+    assert.deepEqual(a.end, b.end, "same end as ok (hazard art changes drawing only)")
+    const keys = Object.keys(a.seen)
+    assert.ok(keys.length >= 3, "the run visits every level: " + keys.join(", "))
+    let hazards = 0
+    for (const k of keys) {
+        const v = a.seen[k]
+        hazards += v.hazards
+        assert.equal(v.rects, 0, k + ": no red box")
+        assert.equal(v.drawn, v.hazards, k + ": every hazard draws a picture (" + v.names.join(", ") + ")")
+        assert.ok(b.seen[k].rects === b.seen[k].hazards, k + ": in ok, the same hazards still get red boxes (no sprite)")
+    }
+    assert.ok(hazards > 0, "the fixture has hazards")
+    assert.ok(keys.some(function(k) { return a.seen[k].names.some(function(n) { return /hazards\/acid/.test(n) }) }), "sewers-1 uses the acid picture")
 })
