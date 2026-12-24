@@ -9195,12 +9195,19 @@ export function gameFinishParams(gameRoot, gameId, name, title, replay) {
  * The plain line for the person after a lez.game.finish answer: { ok, message }. The envelope (intentResult) says
  * whether an app answered; the provider's own { ok, message, replay_cid } is in its data (an object or JSON text).
  */
+/** Provider states that mean the claim is under way or done (lez.game.finish answer data.state). */
+export const GAME_FINISH_STARTED_STATES = ["working", "verified", "sent", "landed"];
 export function gameFinishAnswer(a, b, c) {
   const res = intentResult(a, b, c);
   let d = res.data;
   if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { d = null; } }
   const obj = d && typeof d === "object" && !Array.isArray(d) ? d : null;
   const msg = obj && typeof obj.message === "string" ? obj.message.trim().slice(0, 500) : "";
+  // a claim the provider has started (it may answer before the end, within Basecamp's time limit) is never offered
+  // again, whatever its ok flag says: a second claim would pay a second run record
+  if (obj && typeof obj.state === "string" && GAME_FINISH_STARTED_STATES.indexOf(obj.state) >= 0) {
+    return { ok: true, message: msg || "Logos Pioneers is working on your claim." };
+  }
   if (res.ok) {
     const ok = !(obj && obj.ok === false);
     return { ok: ok, message: msg || (ok ? "Sent to Logos Pioneers" : "Logos Pioneers could not claim this run.") };
