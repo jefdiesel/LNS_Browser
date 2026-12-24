@@ -2945,10 +2945,11 @@ test("Round 3 Finding 6: Home and History bump navSeq so a late page cannot atta
   assert.ok(helper.includes("resetActiveNavigationState()") && helper.includes("activeNavSeq = nextSeq"));
   const homeFn = round3Fn(src, "showHomeInActiveTab");
   assert.ok(homeFn.includes("beginInternalPageNavSeq(t)") && homeFn.includes("navSeq: homeSeq"));
-  const histFn = round3Fn(src, "showHistoryPageInActiveTab");
+  const histFn = round3Fn(src, "showInternalPageInActiveTab"); // History and the Map tab
   assert.ok(histFn.includes("beginInternalPageNavSeq(t)") && histFn.includes("navSeq: histSeq"));
+  assert.ok(round3Fn(src, "showHistoryPageInActiveTab").includes('showInternalPageInActiveTab("history"'));
   const sp = src.slice(src.indexOf("StaticPage {"), src.indexOf("StaticPage {") + 400);
-  assert.ok(sp.includes("!root.activeTabIsHistory"), "the page view never paints over History");
+  assert.ok(sp.includes("!root.activeTabIsHistory") && sp.includes("!root.activeTabIsMap"), "the page view never paints over History or the Map");
 });
 
 test("Round 3 Finding 7: stale edge cases — waiting for Storage, bg conflicts, save timeout", () => {

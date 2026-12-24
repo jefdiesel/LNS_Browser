@@ -1,0 +1,1 @@
+Copied from logos-map 0.1.8, commit 5d6867b. Change it there, not here.

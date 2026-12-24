@@ -49,6 +49,7 @@ export const MAX_AVATAR_DATA_URL_BYTES = 12 * 1024;
 export const MAX_NAV_DROPDOWN_ITEMS = 15;
 export const INTERNAL_HISTORY_URL = "internal:history";
 export const INTERNAL_HOME_URL = "internal:home";
+export const INTERNAL_MAP_URL = "internal:map";
 
 export const DEFAULT_FAVORITES = [
   { url: "lns://nameswallet", title: "Names Wallet", name: "nameswallet" },
@@ -4089,6 +4090,9 @@ function buildNavDropdownEntry(url, meta, index) {
   if (s === INTERNAL_HOME_URL) {
     return { index: index, url: s, title: "Favorites", address: "", name: "", isInternal: true };
   }
+  if (s === INTERNAL_MAP_URL) {
+    return { index: index, url: s, title: "Map", address: "", name: "", isInternal: true };
+  }
   const parsed = parseUrl(s);
   const resolvedName = (meta && meta.name) ? String(meta.name) : (parsed.ok && parsed.kind === "lns" ? parsed.name : "");
   const fallbackTitle = resolvedName || (parsed.ok && parsed.kind === "cid" ? shortHash(parsed.cid, 10, 6) : s);
@@ -4305,7 +4309,7 @@ export function siteNameForUrl(url, fallbackName) {
   const fb = normalizeName(fallbackName || "");
   if (fb && isValidName(fb)) return fb;
   const s = String(url || "").trim();
-  if (!s || s === INTERNAL_HISTORY_URL || s === INTERNAL_HOME_URL) return "";
+  if (!s || s === INTERNAL_HISTORY_URL || s === INTERNAL_HOME_URL || s === INTERNAL_MAP_URL) return "";
   const parsed = parseUrl(s);
   if (parsed.ok) {
     if (parsed.kind === "lns") return parsed.name;
@@ -10421,4 +10425,47 @@ export function mapOpenAnswer(a, b, c) {
     case "timeout": return { ok: false, message: "Logos Map did not answer in time." };
     default: return { ok: false, message: "Logos Map could not open it" + (res.error && res.error !== "failed" ? " (" + String(res.error).slice(0, 120) + ")" : "") + "." };
   }
+}
+
+// ── The Map tab: Logos Map's own screen (qml/map, copied by logos-map's tools/for-browser.sh) ──────────────────
+// Its core answers version() -> {"version":"0.1.8"}; the screen needs 0.1.5 or later.
+export const MAP_MIN_CORE = "0.1.5";
+function versionParts(v) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || "").trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+// "ok" | "old" | "missing" from version()'s value (an object or its JSON text), or "missing" when it failed
+export function mapCoreState(value) {
+  let v = value;
+  if (typeof v === "string") { try { v = JSON.parse(v); } catch (e) { v = { version: v }; } }
+  const have = versionParts(v && typeof v === "object" ? v.version : v);
+  if (!have) return "missing";
+  const need = versionParts(MAP_MIN_CORE);
+  for (let i = 0; i < 3; i++) {
+    if (have[i] > need[i]) return "ok";
+    if (have[i] < need[i]) return "old";
+  }
+  return "ok";
+}
+export function mapCoreLine(state) {
+  if (state === "old") return "Update Logos Map to " + MAP_MIN_CORE + " or later to see the map.";
+  if (state === "missing") return "Install Logos Map to see the map.";
+  return "";
+}
+// what the place page (or a link) asks the map to show: {name, at}, both strings; null when it asks nothing
+export function mapAsk(params) {
+  if (!params || typeof params !== "object") return null;
+  const name = normalizeName(String(params.name || ""));
+  const at = String(params.at || "").trim().slice(0, 64);
+  if (name !== "" && isValidName(name)) return { name: name, at: "" };
+  if (/^-?\d{1,3}(\.\d+)?, ?-?\d{1,3}(\.\d+)?$/.test(at)) return { name: "", at: at.replace(/ /g, "") };
+  return null;
+}
+export function mapTabIndex(tabs) {
+  const list = toArray(tabs);
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (t && t.kind === "internal" && t.internalPage === "map") return i;
+  }
+  return -1;
 }

@@ -154,7 +154,7 @@ Rectangle {
     function openMap(params) {
         if (!params || !host || !host.openMap || opening) return
         opening = true
-        openMessage = "Opening Logos Map…"
+        openMessage = ""
         var mine = seq
         host.openMap(params, function(r) {
             if (mine !== seq) return
@@ -328,7 +328,7 @@ Rectangle {
                             id: openTxt
                             anchors.centerIn: parent
                             textFormat: Text.PlainText
-                            text: page.opening ? "Opening Logos Map…" : "Open in Logos Map"
+                            text: page.opening ? "Opening the map…" : "Show on map"
                             color: page.opening ? page.dim : page.slate
                             font.family: page.sans; font.pixelSize: page.sPx(14); font.bold: true
                         }

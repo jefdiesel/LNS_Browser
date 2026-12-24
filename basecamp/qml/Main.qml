@@ -12,7 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
-    readonly property string browserVersion: "0.6.9" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
+    readonly property string browserVersion: "0.7.0" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []
@@ -228,10 +228,11 @@ Item {
     readonly property string mono: "Menlo"
 
     readonly property bool activeTabIsHistory: activeTab !== null && activeTab.kind === "internal" && activeTab.internalPage === "history"
+    readonly property bool activeTabIsMap: activeTab !== null && activeTab.kind === "internal" && activeTab.internalPage === "map"
     readonly property bool activeTabHasSite: activeTab !== null && activeTab.url !== "" && activeTab.kind !== "internal"
-    readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !activeTab.noSiteState)
-    readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !!activeTab.noSiteState && activeTab.staticDoc === null
-    readonly property bool activeTabCanRead: activeTab !== null && !activeTabIsHistory && activeTab.staticDoc !== null && !activeTab.notFoundState && !activeTab.storageError && !activeTab.noSiteState
+    readonly property bool activeTabIsNewTab: activeTab === null || (!activeTabIsHistory && !activeTabIsMap && activeTab.url === "" && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !activeTab.noSiteState)
+    readonly property bool activeTabNoSite: activeTab !== null && !activeTabIsHistory && !activeTabIsMap && !activeTab.loading && !activeTab.notFoundState && !activeTab.storageError && !!activeTab.noSiteState && activeTab.staticDoc === null
+    readonly property bool activeTabCanRead: activeTab !== null && !activeTabIsHistory && !activeTabIsMap && activeTab.staticDoc !== null && !activeTab.notFoundState && !activeTab.storageError && !activeTab.noSiteState
     readonly property bool activeTabReadingMode: activeTabCanRead && !!activeTab.readingMode
     readonly property var activeBadge: Logic.formatBadgeState(activeTab, badgeExpanded)
     readonly property var activeBadgeA11y: Logic.formatBadgeAccessibleInfo(activeBadge, activeTab)
@@ -370,7 +371,12 @@ Item {
         retainSandboxImageUrl(u)
         return u
     }
+    // the place page's "Show on map": the Map tab here (the separate Logos Map app keeps map.open for other apps)
     function openMap(params, done) {
+        openMapTab(params)
+        done({ ok: true, message: "" })
+    }
+    function openMapApp(params, done) {
         if (!bridgeReady || !logos.request) { done(Logic.mapOpenAnswer(false, null, "unavailable")); return }
         try {
             logos.request(Logic.MAP_OPEN_INTENT, params, function(a, b, c) { done(Logic.mapOpenAnswer(a, b, c)) })
@@ -1336,7 +1342,10 @@ Item {
         return nextSeq
     }
 
-    function showHistoryPageInActiveTab(recordHistory) {
+    // History and Map are pages of the browser itself, shown in the current tab
+    function showInternalPageInActiveTab(page, recordHistory) {
+        var pageUrl = page === "map" ? Logic.INTERNAL_MAP_URL : Logic.INTERNAL_HISTORY_URL
+        var pageTitle = page === "map" ? "Map" : "History"
         closeGameOn(activeTab ? activeTab.id : null)
         closeAllPopups()
         historyClearConfirm = false
@@ -1357,7 +1366,7 @@ Item {
                 var seededHome = Logic.pushTabHistory(t, Logic.INTERNAL_HOME_URL, "Favorites", "")
                 baseTab = Object.assign({}, t, seededHome)
             }
-            histState = Logic.pushTabHistory(baseTab, Logic.INTERNAL_HISTORY_URL, "History", "")
+            histState = Logic.pushTabHistory(baseTab, pageUrl, pageTitle, "")
         }
         patchTabById(t.id, {
             navSeq: histSeq,
@@ -1365,9 +1374,9 @@ Item {
             siteBase: "",
             host: "",
             kind: "internal",
-            internalPage: "history",
+            internalPage: page,
             path: "/",
-            title: "History",
+            title: pageTitle,
             loading: false,
             loadProgress: 0,
             verified: false,
@@ -1396,6 +1405,53 @@ Item {
         verifiedDrawerOpen = false
         badgeExpanded = false
         badgeShrinkTimer.stop()
+    }
+
+    function showHistoryPageInActiveTab(recordHistory) { showInternalPageInActiveTab("history", recordHistory) }
+
+    // ── The Map tab: Logos Map's own screen (qml/map, copied from logos-map by its tools/for-browser.sh: change it
+    // there, not here). One screen for every tab, made the first time it is opened, shown only while its tab is in
+    // front (it asks LEZ every 30 s only while it is visible). It needs logos_map_core 0.1.5 or later.
+    property string mapCore: ""          // "", "checking", "ok", "old", "missing"
+    property var mapPending: null        // {name, at} to show once the screen is ready
+    function openMapTab(params) {
+        var ask = Logic.mapAsk(params)
+        if (ask) mapPending = ask
+        var i = Logic.mapTabIndex(tabs)
+        if (i >= 0) {
+            if (i !== activeTabIndex) selectTab(i)
+        } else {
+            // keep the page you were on: the map gets its own tab, unless this one is a blank new tab
+            if (activeTab && (activeTab.url !== "" || activeTab.kind === "internal" || activeTab.loading || !!activeTab.noSiteState))
+                openNewTab("", false)
+            showInternalPageInActiveTab("map", true)
+        }
+        checkMapCore()
+    }
+    function checkMapCore() {
+        if (mapCore === "ok") { startMapScreen(); return }
+        if (mapCore === "checking") return
+        mapCore = "checking"
+        callMap("version", [], function(v) {
+            mapCore = Logic.mapCoreState(v)
+            if (mapCore === "ok") startMapScreen()
+        }, function(e) { mapCore = "missing" }, 20000)
+    }
+    function startMapScreen() {
+        if (!mapLoader.item && mapLoader.status !== Loader.Loading) mapLoader.setSource("map/MapScreen.qml", { embedded: true })
+        else giveMapPending()
+    }
+    function giveMapPending() {
+        if (!mapPending || !mapLoader.item) return
+        var ask = mapPending
+        mapPending = null
+        mapLoader.item.show(ask)
+    }
+    // a page the map wants (a name's site, a link in a comment): in its own tab, so the map stays where it was
+    function openFromMap(url) {
+        var clean = String(url || "").trim()
+        if (clean.indexOf("lns://") !== 0) return
+        openNewTab(clean, false)
     }
 
     function openHistoryPage() {
@@ -1689,6 +1745,11 @@ Item {
         }
         if (target === Logic.INTERNAL_HOME_URL) {
             showHomeInActiveTab(false)
+            return
+        }
+        if (target === Logic.INTERNAL_MAP_URL) {
+            showInternalPageInActiveTab("map", false)
+            checkMapCore()
             return
         }
         navigateInActiveTab(target, false)
@@ -7347,6 +7408,30 @@ Item {
                         }
                     }
 
+                    // Map (Logos Map's screen in a tab)
+                    Rectangle {
+                        id: mapBtn
+                        objectName: "lnsb.mapBtn"
+                        visible: !root.narrowToolbar
+                        Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
+                        width: px(32); height: px(32); radius: px(7)
+                        color: root.activeTabIsMap ? root.card : root.raised
+                        border.color: root.activeTabIsMap ? root.brass : root.line
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: function(event) { root.openMapTab(null); event.accepted = true }
+                        Keys.onEnterPressed: function(event) { root.openMapTab(null); event.accepted = true }
+                        Keys.onSpacePressed: function(event) { root.openMapTab(null); event.accepted = true }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Map"
+                        Accessible.description: "Show Logos Map in a tab"
+                        Accessible.focusable: true
+                        Accessible.focused: activeFocus
+                        Accessible.onPressAction: root.openMapTab(null)
+                        Image { anchors.centerIn: parent; width: px(20); height: px(20); source: "map-tab.png"; sourceSize.width: 64; sourceSize.height: 64; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true; Accessible.ignored: true }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openMapTab(null) }
+                        Rectangle { visible: mapBtn.activeFocus; anchors.fill: parent; radius: mapBtn.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                    }
+
                     // Address Bar with Verified ✓ Badge + Favorite ☆ Star (Enter navigates, Escape leaves)
                     Rectangle {
                         objectName: "lnsb.addressBar"
@@ -9040,7 +9125,7 @@ Item {
                         id: staticPageView
                         anchors.fill: parent
                         visible: root.activeTab !== null
-                            && !root.activeTabIsHistory
+                            && !root.activeTabIsHistory && !root.activeTabIsMap
                             && !root.activeTabReadingMode
                             && root.activeTab.staticDoc !== null
                             && !root.activeTab.pdfState
@@ -9118,7 +9203,7 @@ Item {
                         anchors.fill: parent
                         embedded: false
                         visible: root.activeTab !== null
-                            && !root.activeTabIsHistory
+                            && !root.activeTabIsHistory && !root.activeTabIsMap
                             && !root.activeTabReadingMode
                             && root.activeTab.pdfState !== null
                             && root.activeTab.pdfState !== undefined
@@ -9175,7 +9260,7 @@ Item {
                         contentWidth: width
                         contentHeight: fallbackCardBox.implicitHeight + px(64)
                         visible: root.activeTab !== null
-                            && !root.activeTabIsHistory
+                            && !root.activeTabIsHistory && !root.activeTabIsMap
                             && !root.activeTabReadingMode
                             && root.activeTab.fallbackCardState !== null
                             && root.activeTab.fallbackCardState !== undefined
@@ -9999,6 +10084,41 @@ Item {
                         }
                     }
 
+                    // H. The Map tab (⋯ → Map, the map button, a place page's "Show on map")
+                    Rectangle {
+                        id: mapArea
+                        objectName: "lnsb.map"
+                        visible: root.activeTabIsMap
+                        anchors.fill: parent
+                        color: root.slate
+                        Loader {
+                            id: mapLoader
+                            objectName: "lnsb.map.screen"
+                            anchors.fill: parent
+                            visible: root.mapCore === "ok"
+                            onLoaded: Qt.callLater(root.giveMapPending)
+                        }
+                        Connections {
+                            target: mapLoader.item
+                            ignoreUnknownSignals: true
+                            function onPageWanted(url) { root.openFromMap(url) }
+                        }
+                        Text {
+                            objectName: "lnsb.map.line"
+                            visible: root.mapCore !== "ok"
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - px(48), px(500))
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: root.mapCore === "checking" || root.mapCore === "" ? "Opening the map…" : Logic.mapCoreLine(root.mapCore)
+                            color: root.dim
+                            font.pixelSize: px(14)
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: text
+                        }
+                    }
+
                     // G. Dedicated History Page (opened from ⋯ → History or ⌘Y, shown in current tab)
                     Flickable {
                         id: historyScroll
@@ -10746,6 +10866,32 @@ Item {
                 anchors.top: parent.top; anchors.margins: px(6)
                 spacing: px(2)
 
+                // Map
+                Rectangle {
+                    id: menuMapItem
+                    objectName: "lnsb.menu.map"
+                    Layout.fillWidth: true; Layout.preferredHeight: px(34); height: px(34); radius: px(6)
+                    color: (mMapArea.containsMouse || activeFocus) ? root.raised : "transparent"
+                    activeFocusOnTab: true
+                    KeyNavigation.down: menuHistItem
+                    KeyNavigation.up: menuSettingsItem
+                    Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.openMapTab(null); event.accepted = true }
+                    Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.openMapTab(null); event.accepted = true }
+                    Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.openMapTab(null); event.accepted = true }
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: "Map"
+                    Accessible.description: "Logos Map in a tab"
+                    Accessible.focusable: root.menuOpen
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: { root.closeAllPopups(); root.openMapTab(null) }
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: px(10); anchors.rightMargin: px(10)
+                        Text { textFormat: Text.PlainText; text: "Map"; color: root.ink; font.pixelSize: px(13); Layout.fillWidth: true; Accessible.ignored: true }
+                    }
+                    MouseArea { id: mMapArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeAllPopups(); root.openMapTab(null) } }
+                    Rectangle { visible: menuMapItem.activeFocus; anchors.fill: parent; radius: menuMapItem.radius; color: "transparent"; border.width: 2; border.color: root.focusRing; z: 20; Accessible.ignored: true }
+                }
+
                 // History (⌘Y)
                 Rectangle {
                     id: menuHistItem
@@ -10753,7 +10899,7 @@ Item {
                     color: (mHistArea.containsMouse || activeFocus) ? root.raised : "transparent"
                     activeFocusOnTab: true
                     KeyNavigation.down: menuFavItem
-                    KeyNavigation.up: menuSettingsItem
+                    KeyNavigation.up: menuMapItem
                     Keys.onReturnPressed: function(event) { root.openHistoryPage(); event.accepted = true }
                     Keys.onEnterPressed: function(event) { root.openHistoryPage(); event.accepted = true }
                     Keys.onSpacePressed: function(event) { root.openHistoryPage(); event.accepted = true }
@@ -10959,7 +11105,7 @@ Item {
                     color: (mCfgArea.containsMouse || activeFocus) ? root.raised : "transparent"
                     activeFocusOnTab: true
                     KeyNavigation.up: menuPubItem
-                    KeyNavigation.down: menuHistItem
+                    KeyNavigation.down: menuMapItem
                     Keys.onReturnPressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
                     Keys.onEnterPressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }
                     Keys.onSpacePressed: function(event) { root.closeAllPopups(); root.settingsOpen = !root.settingsOpen; root.publishOpen = false; root.downloadsDrawerOpen = false; if (root.settingsOpen) Qt.callLater(function() { if (peersEdit) peersEdit.forceActiveFocus() }); event.accepted = true }

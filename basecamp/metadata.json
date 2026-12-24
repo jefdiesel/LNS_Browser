@@ -1,10 +1,10 @@
 {
   "name": "lns_browser",
   "display_name": "LNS Browser",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "type": "ui_qml",
   "category": "web",
-  "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser only looks names up through the Names app, on the network chosen in Settings, asks Logos Map (when installed) whether a name with no site is a place on its map, and makes Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer (found by a DNS lookup of seed.lnsweb.online) unless turned off or replaced in Settings.",
+  "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser looks names up through the Names app, on the network chosen in Settings, and makes Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer (found by a DNS lookup of seed.lnsweb.online) unless turned off or replaced in Settings. With Logos Map installed, a name with no site that is a place on its map shows its place page, and the Map tab shows Logos Map's own screen: it downloads map blocks, and posting a comment, a photo or a pin asks Names Wallet for your approval like any other app.",
   "view": "qml/Main.qml",
   "icon": "src/icons/icon.png",
   "dependencies": [
@@ -51,6 +51,9 @@
     },
     {
       "intent": "map.open"
+    },
+    {
+      "intent": "basecamp.apps.launch"
     }
   ],
   "nix": {
