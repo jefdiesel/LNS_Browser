@@ -274,6 +274,26 @@ Item {
             p.destroy()
         }
 
+        // The character screen names the real keys, and they work: Space plays, Enter plays, C goes back mid-run.
+        function test_3e_the_character_screen_names_its_keys() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            var p = c.createObject(top, { width: 960, height: 720, autoRun: false, levelLoader: top.loader })
+            p.artBytes = TestSplit.artBytes()
+            tryVerify(function() { return p.loaded && p.loadingKey === "" }, 5000)
+            if (!p.selecting) { p.destroy(); skip("the starter art has one character: no select screen"); return }
+            var hint = findByName(p, "lnsGameSelectHint")
+            compare(hint.text, "← → CHOOSE · SPACE OR ENTER TO PLAY")
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Space)
+            verify(!p.selecting, "Space plays")
+            keyClick(Qt.Key_C)
+            verify(p.selecting && p.selectMidRun, "C opens it mid-run")
+            compare(hint.text, "← → CHOOSE · SPACE OR ENTER PICKS · C BACK")
+            keyClick(Qt.Key_Return)
+            verify(!p.selecting, "Enter picks")
+            p.destroy()
+        }
+
         function test_4_bundled_pack_and_bad_art() {
             var c = Qt.createComponent("qml/game/GamePlayer.qml")
             var p = c.createObject(top, { width: 400, height: 300, autoRun: false, artBytes: TestSplit.levelBytes("lab-1"), levelLoader: top.loader })

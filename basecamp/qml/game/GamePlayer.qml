@@ -943,7 +943,10 @@ Item {
                 text: player.lookNames.length ? String(player.lookNames[Math.max(0, Math.min(player.lookNames.length - 1, player.selectIndex))]).toUpperCase() : ""
                 color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10
             }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 222; text: player.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
+            // the real keys (Space, Up, W, Z or X jump; Enter too): "jump" alone did not say which key that is
+            Text { objectName: "lnsGameSelectHint"; anchors.horizontalCenter: parent.horizontalCenter; y: 222; textFormat: Text.PlainText
+                text: player.selectMidRun ? "← → CHOOSE · SPACE OR ENTER PICKS · C BACK" : "← → CHOOSE · SPACE OR ENTER TO PLAY"
+                color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
         // End of a run (playtest.ts): over the playfield (a claimable win shows the finish screen instead)
