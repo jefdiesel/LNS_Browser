@@ -282,7 +282,9 @@ function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = 
 
 // ------------------------------------------------------------------ music
 
-const music = { ctx: null, gain: null, src: null, key: "", buffers: {}, on: true, sfxPack: null, sfx: {}, pending: {}, log: [] }
+// songs: rendered a slice per frame (job), the last SONG_KEEP kept ({ key, buf }, newest last; buf null = cannot play)
+const music = { ctx: null, gain: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, log: [] }
+const SONG_KEEP = 2, SONG_SLICE_MS = 4, SONG_SLICE_MAX = 48000 // a frame renders at most 4 ms, or 48000 samples, of a song
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
 // only these are ever rendered (a pack may list others), each trimmed as the format says and cut at SFX_MAX_SECONDS
@@ -383,7 +385,8 @@ function sfxFlush() {
         music.log.push(names[i]); if (music.log.length > 200) music.log.shift()
     }
 }
-/** The song for now (none while paused, hidden, off, or after a win or game over); switches only when it changes. */
+/** The song for now (none while paused, hidden, off, or after a win or game over); switches only when it changes.
+ *  A song not yet rendered becomes the job musicWork renders, a slice per frame; it starts once whole. */
 function musicUpdate() {
     if (!music.ctx) return
     const playing = music.on && p.loaded && !p.paused && document.visibilityState === "visible" && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
@@ -393,15 +396,38 @@ function musicUpdate() {
     if (music.src) { try { music.src.stop() } catch (e) {} music.src.disconnect(); music.src = null }
     music.key = key
     if (!song) return
-    let buf = music.buffers[key]
-    if (buf === undefined) {
-        buf = null
-        const ps = Score.parseScore(song.bytes)
-        const r = ps.ok ? Score.renderScore(ps.score, Math.min(48000, music.ctx.sampleRate)) : null
-        if (r && r.ok) { buf = music.ctx.createBuffer(1, r.samples.length, r.rate); buf.copyToChannel(r.samples, 0) }
-        music.buffers[key] = buf
-    }
-    if (!buf) return
+    const kept = keptSong(key)
+    if (kept) { if (kept.buf) startSong(kept.buf); return }
+    if (music.job && music.job.key === key) return // still rendering
+    const ps = Score.parseScore(song.bytes)
+    const w = ps.ok ? Score.scoreRenderer(ps.score, Math.min(48000, music.ctx.sampleRate)) : null
+    if (!w || !w.ok) { keepSong(key, null); return }
+    music.job = { key: key, w: w } // replaces a song no longer wanted
+}
+/** Each frame: a slice of the song being rendered; once whole, kept, and started if it is still the song for now. */
+function musicWork() {
+    const job = music.job
+    if (!job || !music.ctx) return
+    const t0 = performance.now()
+    let made = 0
+    while (!job.w.done && made < SONG_SLICE_MAX && performance.now() - t0 < SONG_SLICE_MS) { job.w.render(8192); made += 8192 }
+    if (!job.w.done) return
+    music.job = null
+    const buf = music.ctx.createBuffer(1, job.w.samples.length, job.w.rate)
+    buf.copyToChannel(job.w.samples, 0)
+    keepSong(job.key, buf)
+    if (music.key === job.key && !music.src) startSong(buf)
+}
+function keptSong(key) {
+    for (let i = 0; i < music.songs.length; i++) if (music.songs[i].key === key) return music.songs[i]
+    return null
+}
+function keepSong(key, buf) {
+    music.songs = music.songs.filter(function(x) { return x.key !== key })
+    music.songs.push({ key: key, buf: buf })
+    while (music.songs.length > SONG_KEEP) music.songs.shift()
+}
+function startSong(buf) {
     const src = music.ctx.createBufferSource()
     src.buffer = buf
     src.loop = true
@@ -558,6 +584,7 @@ function running() {
 function frame(t) {
     requestAnimationFrame(frame)
     musicUpdate()
+    musicWork()
     sfxFlush()
     const ms = lastT ? Math.max(0, t - lastT) : 0
     lastT = t
@@ -759,8 +786,9 @@ window.lnsGame = {
     state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
     resume: function() { p.autoRun = true; fresh = true },
-    /** Sound, for checks: on, started (the audio context exists), the song playing, the last effects started. */
-    sound: function() { return { on: music.on, started: !!music.ctx, song: music.key, effects: music.log.slice() } }
+    /** Sound, for checks: on, started (the audio context exists), the song for now and whether it plays, the songs
+     *  kept, the last effects started. */
+    sound: function() { return { on: music.on, started: !!music.ctx, song: music.key, playing: !!music.src, kept: music.songs.map(function(x) { return x.key }), effects: music.log.slice() } }
 }
 
 // ------------------------------------------------------------------ start

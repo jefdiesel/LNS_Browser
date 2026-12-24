@@ -184,3 +184,16 @@ test("each level's song: v3 levels carry their own, v2 levels index the art file
   assert.equal(Hpk.levelSong(art, { music: 0xffff }), null)
   assert.equal(Hpk.levelSong(art, null), null)
 })
+
+test("scoreRenderer makes the same samples a slice at a time", () => {
+  const p = Score.parseScore(JSON.stringify(SONG)).score
+  const whole = Score.renderScore(p, 48000)
+  const w = Score.scoreRenderer(p, 48000)
+  assert.ok(w.ok && !w.done)
+  let calls = 0
+  while (!w.render(7777)) calls++
+  assert.ok(calls > 10 && w.done)
+  assert.equal(sha(Buffer.from(w.samples.buffer)), sha(Buffer.from(whole.samples.buffer)))
+  assert.equal(w.render(100), true, "nothing more to make")
+  assert.equal(Score.scoreRenderer(p, 100).ok, false)
+})

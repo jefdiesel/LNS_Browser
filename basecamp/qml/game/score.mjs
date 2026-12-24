@@ -129,6 +129,18 @@ export function voiceNotes(v, steps) {
  * opts (optional): { effect: true } trims it as an effect (scoreSteps); { maxSeconds } renders at most that long.
  */
 export function renderScore(score, rate, opts) {
+    const w = scoreRenderer(score, rate, opts)
+    if (!w.ok) return w
+    w.render(w.samples.length)
+    return { ok: true, samples: w.samples, rate: w.rate, seconds: w.seconds }
+}
+
+/**
+ * The same samples as renderScore, made a slice at a time (a player can spread a long song over several frames):
+ * { ok: true, samples, rate, seconds, done, render(n) } or { ok: false, why }. render(n) makes up to n more
+ * samples into `samples` and returns true once all are made (then `done` is true).
+ */
+export function scoreRenderer(score, rate, opts) {
     const o = opts || {}
     const r = Math.floor(rate)
     if (!(r >= 8000 && r <= 96000)) return { ok: false, why: "rate out of range" }
@@ -154,24 +166,30 @@ export function renderScore(score, rate, opts) {
     }
     const drums = score.drums || "0"
     const out = new Float32Array(total)
-    let seed = 0x12345678
-    for (let k = 0; k < total; k++) {
-        const t = k / r, n = Math.min(steps - 1, Math.floor(t / step)), local = t - n * step
-        const hit = Math.max(0, digit(drums.charAt(n % drums.length)))
-        let x = 0
-        for (let v = 0; v < voices.length; v++) {
-            const vo = voices[v], note = vo.at[n]
-            if (!note) continue
-            const env = Math.max(0, Math.min((t - note.from) / 0.005, (note.to - t) / 0.008, 1))
-            x += osc(vo.wave, note.freq * t) * env * vo.gain
+    let seed = 0x12345678, k = 0
+    const w = { ok: true, samples: out, rate: r, seconds: total / r, done: total === 0, render: null }
+    w.render = function(count) {
+        const end = Math.min(total, k + Math.max(0, Math.floor(count)))
+        for (; k < end; k++) {
+            const t = k / r, n = Math.min(steps - 1, Math.floor(t / step)), local = t - n * step
+            const hit = Math.max(0, digit(drums.charAt(n % drums.length)))
+            let x = 0
+            for (let v = 0; v < voices.length; v++) {
+                const vo = voices[v], note = vo.at[n]
+                if (!note) continue
+                const env = Math.max(0, Math.min((t - note.from) / 0.005, (note.to - t) / 0.008, 1))
+                x += osc(vo.wave, note.freq * t) * env * vo.gain
+            }
+            if ((hit & 1) && local < 0.11) x += Math.sin(2 * Math.PI * (115 * local - 310 * local * local)) * Math.exp(-28 * local) * 0.2 * mix.kick
+            seed = (Math.imul(seed, 1664525) + 1013904223) | 0 // the noise runs every sample, drum or not
+            const noise = ((seed >>> 0) / 4294967296) * 2 - 1
+            if ((hit & 2) && local < 0.1) x += noise * Math.exp(-38 * local) * 0.1 * mix.snare
+            if ((hit & 4) && local < 0.035) x += noise * Math.exp(-105 * local) * 0.014 * mix.hat
+            const y = x * mix.master
+            out[k] = y > 0.8 ? 0.8 : (y < -0.8 ? -0.8 : y)
         }
-        if ((hit & 1) && local < 0.11) x += Math.sin(2 * Math.PI * (115 * local - 310 * local * local)) * Math.exp(-28 * local) * 0.2 * mix.kick
-        seed = (Math.imul(seed, 1664525) + 1013904223) | 0 // the noise runs every sample, drum or not
-        const noise = ((seed >>> 0) / 4294967296) * 2 - 1
-        if ((hit & 2) && local < 0.1) x += noise * Math.exp(-38 * local) * 0.1 * mix.snare
-        if ((hit & 4) && local < 0.035) x += noise * Math.exp(-105 * local) * 0.014 * mix.hat
-        const y = x * mix.master
-        out[k] = y > 0.8 ? 0.8 : (y < -0.8 ? -0.8 : y)
+        w.done = k >= total
+        return w.done
     }
-    return { ok: true, samples: out, rate: r, seconds: total / r }
+    return w
 }

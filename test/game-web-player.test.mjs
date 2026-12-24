@@ -190,3 +190,32 @@ test("4a. an effect longer than 8 s is cut at 8 s with a fade, not dropped (W2)"
   assert.ok(b.length > 0.01 * 48000 && b.length < 0.2 * 48000, "length " + b.length)
 })
 
+
+test("4b. a song renders a slice per frame, starts once whole, and only the last two songs are kept (W3)", async () => {
+  const pl = await startPlayer({ files: site("ok").files })
+  await jumpOnce(pl) // sound starts: swamp-1's song (9.6 s) begins rendering
+  const loops = () => pl.log.sources.filter((x) => x.loop && !x.stopped).length
+  assert.equal(pl.game.sound().song.endsWith(":283"), true)
+  assert.equal(pl.game.sound().playing, false, "a 9.6 s song is not made in one frame (at most 48000 samples a frame)")
+  pl.frames(12)
+  assert.equal(pl.game.sound().playing, true)
+  assert.equal(loops(), 1)
+  const inputs = qmlScript().inputs
+  const at = async (n) => { await pl.game.replay(inputs.slice(0, n)); pl.frames(15) }
+  await at(700) // lab-1
+  assert.equal(pl.game.state().level, "lab-1")
+  assert.equal(pl.game.sound().playing, true)
+  assert.equal(loops(), 1, "one song at a time")
+  assert.equal(pl.game.sound().kept.length, 2)
+  await at(1300) // sewers-1
+  assert.equal(pl.game.state().level, "sewers-1")
+  assert.equal(pl.game.sound().playing, true)
+  assert.deepEqual(pl.game.sound().kept, ["1:283", "2:283"], "swamp-1's song was let go")
+  await pl.game.replay(inputs.slice(0, 400)) // back in swamp-1: rendered again
+  pl.frames(2)
+  assert.equal(pl.game.state().level, "swamp-1")
+  assert.equal(pl.game.sound().playing, false)
+  pl.frames(12)
+  assert.equal(pl.game.sound().playing, true)
+  assert.equal(pl.game.sound().kept.length, 2)
+})
