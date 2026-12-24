@@ -284,14 +284,14 @@ function continueGame(mode) {
     syncState()
     dirty = true
 }
-function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = true; musicUpdate() }
+function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = true; safely(musicUpdate) }
 
 // ------------------------------------------------------------------ music
 
 // songs: rendered a slice per frame (job), the last SONG_KEEP kept ({ key, buf }, newest last; buf null = cannot play)
 // effects: through their own volume control (sfxBus), the ones still sounding in `playing`; held: a step held for a
 // level still loading, whose effects play when it runs again ({ hold, s, frame, level, alive0 })
-const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, playing: [], held: null, log: [] }
+const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, broken: false, sfxPack: null, sfx: {}, pending: {}, playing: [], held: null, log: [] }
 const SONG_KEEP = 2, SONG_SLICE_MS = 4, SONG_SLICE_MAX = 48000 // a frame renders at most 4 ms, or 48000 samples, of a song
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
@@ -301,8 +301,25 @@ const SFX_MAX_SECONDS = 8
 // the original game starts its death sound at the second step (players of it know five notes, not six)
 const SFX_SKIP_STEPS = { sfx_player_death: 1 }
 try { music.on = localStorage.getItem("lns-game-music") !== "0" } catch (e) {}
+/** Sound must never stop the game or eat a key: an error in it turns sound off for this page, once, with a notice. */
+function safely(fn) {
+    if (music.broken) return
+    try { fn() } catch (e) {
+        music.broken = true
+        try { if (music.src) music.src.stop() } catch (x) {}
+        try { console.log("lns-game sound: " + (e && e.message ? e.message : e)) } catch (x) {}
+        p.soundNotice = "NO SOUND IN THIS BROWSER"; p.soundNoticeUntil = performance.now() + 4000; dirty = true
+    }
+}
+/** Samples as a one-channel AudioBuffer (getChannelData: Safari before 14.1 has no copyToChannel). */
+function audioBuffer(samples, rate) {
+    const buf = music.ctx.createBuffer(1, samples.length, rate)
+    buf.getChannelData(0).set(samples)
+    return buf
+}
 /** On a key or tap (a user gesture): make the audio context once, then play what should be playing. */
 function musicUnlock() {
+    if (music.broken) return
     if (!music.ctx && music.on) {
         const AC = window.AudioContext || window.webkitAudioContext
         if (!AC) return
@@ -350,9 +367,7 @@ function sfxPrepare() {
         while (end > start && Math.abs(r.samples[end - 1]) < 1e-4) end--
         if (end === start) continue
         end = Math.min(r.samples.length, end + Math.round(rate * 0.01))
-        const buf = music.ctx.createBuffer(1, end - start, rate)
-        buf.copyToChannel(r.samples.subarray(start, end), 0)
-        music.sfx[name] = buf
+        music.sfx[name] = audioBuffer(r.samples.subarray(start, end), rate)
     }
 }
 /** After a step: the events it raised, as effects to play this frame. alive0: the movers' alive flags before the step. */
@@ -401,7 +416,7 @@ function sfxFlush() {
         src.buffer = buf
         src.connect(gn); gn.connect(music.sfxBus)
         src.onended = function() { const k = music.playing.indexOf(src); if (k >= 0) music.playing.splice(k, 1) }
-        src.start()
+        src.start(0)
         music.playing.push(src)
         music.log.push(names[i]); if (music.log.length > 200) music.log.shift()
     }
@@ -437,8 +452,7 @@ function musicWork() {
     while (!job.w.done && made < SONG_SLICE_MAX && performance.now() - t0 < SONG_SLICE_MS) { job.w.render(8192); made += 8192 }
     if (!job.w.done) return
     music.job = null
-    const buf = music.ctx.createBuffer(1, job.w.samples.length, job.w.rate)
-    buf.copyToChannel(job.w.samples, 0)
+    const buf = audioBuffer(job.w.samples, job.w.rate)
     keepSong(job.key, buf)
     if (music.key === job.key && !music.src) startSong(buf)
 }
@@ -456,24 +470,24 @@ function startSong(buf) {
     src.buffer = buf
     src.loop = true
     src.connect(music.gain)
-    src.start()
+    src.start(0)
     music.src = src
 }
 /** M: sound off or on, remembered in this browser. While sound is on but not started yet (no key or tap so far), M
  *  starts it instead of turning it off. The notice has its own slot (game notices don't wipe it) and shows on the
  *  character screen too. */
 function toggleMusic() {
-    if (music.on && !music.ctx && (window.AudioContext || window.webkitAudioContext)) musicUnlock()
+    if (music.on && !music.ctx && !music.broken && (window.AudioContext || window.webkitAudioContext)) safely(musicUnlock)
     else {
         music.on = !music.on
         try { localStorage.setItem("lns-game-music", music.on ? "1" : "0") } catch (e) {}
-        if (music.on) musicUnlock(); else musicUpdate()
+        safely(music.on ? musicUnlock : musicUpdate)
     }
-    p.soundNotice = music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+    p.soundNotice = music.broken ? "NO SOUND IN THIS BROWSER" : music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
     p.soundNoticeUntil = performance.now() + 2500
     dirty = true
 }
-document.addEventListener("visibilitychange", musicUpdate)
+document.addEventListener("visibilitychange", function() { safely(musicUpdate) })
 
 // ------------------------------------------------------------------ input
 
@@ -520,7 +534,7 @@ function release(code) { delete keysDown[code] }
 window.addEventListener("keydown", function(e) {
     if (!isGameKey(e)) return
     e.preventDefault()
-    if (e.code !== "KeyM") musicUnlock()
+    if (e.code !== "KeyM") safely(musicUnlock)
     press(e.code, e.repeat)
 })
 window.addEventListener("keyup", function(e) {
@@ -534,8 +548,8 @@ window.addEventListener("blur", function() { keysDown = {} })
 for (const btn of document.querySelectorAll("[data-key]")) {
     const code = btn.dataset.key
     // M (its own button) starts or switches sound itself: unlocking first would start sound and switch it off at once
-    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); if (code !== "KeyM") musicUnlock(); press(code, false) }
-    const up = function(e) { e.preventDefault(); btn.classList.remove("down"); musicUnlock(); release(code) } // a touch counts as a gesture on release
+    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); if (code !== "KeyM") safely(musicUnlock); press(code, false) }
+    const up = function(e) { e.preventDefault(); btn.classList.remove("down"); safely(musicUnlock); release(code) } // a touch counts as a gesture on release
     btn.addEventListener("pointerdown", down)
     btn.addEventListener("pointerup", up)
     btn.addEventListener("pointercancel", up)
@@ -623,9 +637,9 @@ function running() {
 
 function frame(t) {
     requestAnimationFrame(frame)
-    musicUpdate()
-    musicWork()
-    sfxFlush()
+    safely(musicUpdate)
+    safely(musicWork)
+    safely(sfxFlush)
     const ms = lastT ? Math.max(0, t - lastT) : 0
     lastT = t
     if (g && running()) {

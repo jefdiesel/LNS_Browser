@@ -31,7 +31,7 @@ let loads = 0
  * A fresh player over a stand-in page. files: { "/path": bytes } served by path; pinned: data-files;
  * route(url, n) -> undefined (serve normally) | a status number | bytes, n counting requests for that url.
  */
-async function startPlayer({ files, pinned = null, route = null, rate = 48000, buttons = [] }) {
+async function startPlayer({ files, pinned = null, route = null, rate = 48000, buttons = [], oldSafari = false, brokenAudio = false }) {
   const log = { fetches: [], sources: [], gains: [], texts: [] }
   const listeners = {}, docListeners = {}, counts = {}
   const ctx2d = () => new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (s) => ({ width: String(s).length * 6 }), fillText: (s) => { log.texts.push(String(s)); if (log.texts.length > 400) log.texts.shift() } },
@@ -72,8 +72,13 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000, b
   class AudioCtx {
     constructor() { this.sampleRate = rate; this.state = "running"; this.destination = {}; this.currentTime = 0 }
     createGain() { const gn = { gain: { value: 1 }, connect() {}, disconnect() {} }; log.gains.push(gn); return gn }
-    createBuffer(ch, len, r) { if (!(len > 0)) throw new Error("createBuffer length " + len); const d = new Float32Array(len); return { numberOfChannels: ch, length: len, sampleRate: r, getChannelData: () => d, copyToChannel: (x) => d.set(x) } }
-    createBufferSource() { const s = { buffer: null, loop: false, connect() {}, disconnect() {}, addEventListener(n, f) { s["on" + n] = f }, start() { s.started = true; log.sources.push(s) }, stop() { s.stopped = true } }; return s }
+    createBuffer(ch, len, r) {
+      if (!(len > 0)) throw new Error("createBuffer length " + len)
+      const d = new Float32Array(len), b = { numberOfChannels: ch, length: len, sampleRate: r, getChannelData: () => d }
+      if (!oldSafari) b.copyToChannel = (x) => d.set(x) // Safari before 14.1 has no copyToChannel
+      return b
+    }
+    createBufferSource() { if (brokenAudio) throw new Error("audio broke"); const s = { buffer: null, loop: false, connect() {}, disconnect() {}, addEventListener(n, f) { s["on" + n] = f }, start() { s.started = true; log.sources.push(s) }, stop() { s.stopped = true } }; return s }
     resume() { this.state = "running"; return Promise.resolve() }
   }
   globalThis.AudioContext = AudioCtx
@@ -322,5 +327,25 @@ test("4e. M before any other key starts sound (not off), its notice has its own 
   assert.equal(b.game.sound().on, false)
   b.btns.KeyM.tap()
   assert.equal(b.game.sound().on, true)
+})
+
+test("4f. old Safari (no copyToChannel) plays sound and keeps its first key; a sound error never stops the game (W11)", async () => {
+  const files = soundSite([effect("sfx_jump", JUMP)])
+  const a = await startPlayer({ files, oldSafari: true })
+  assert.equal(a.game.state().selecting, true)
+  a.key("keydown", "Space"); a.key("keyup", "Space") // the first key: starts sound AND picks the character
+  assert.equal(a.game.state().selecting, false, "the first key was not lost")
+  a.frames(12)
+  assert.equal(a.game.sound().playing, true, "the song plays")
+  a.key("keydown", "Space"); a.frames(3); a.key("keyup", "Space"); a.frames(3)
+  assert.deepEqual(a.game.sound().effects, ["sfx_jump"])
+  // audio that throws: the game goes on, silent, and says so
+  const b = await startPlayer({ files, brokenAudio: true })
+  b.key("keydown", "Space"); b.key("keyup", "Space")
+  assert.equal(b.game.state().selecting, false)
+  b.frames(12)
+  assert.equal(b.game.state().soundNotice, "NO SOUND IN THIS BROWSER")
+  const r = await b.game.replay(qmlScript().inputs)
+  assert.deepEqual([r.level, r.status, r.score], [SPLIT_GOLDEN.key, SPLIT_GOLDEN.status, SPLIT_GOLDEN.score])
 })
 
