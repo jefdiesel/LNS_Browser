@@ -1451,7 +1451,8 @@ Item {
     function openFromMap(url) {
         var clean = String(url || "").trim()
         if (clean.indexOf("lns://") !== 0) return
-        for (var i = 0; i < tabs.length; i++) if (tabs[i] && tabs[i].kind !== "internal" && tabs[i].url === clean) { selectTab(i); return }
+        var bare = function(u) { return String(u || "").replace(/\/+$/, "") }
+        for (var i = 0; i < tabs.length; i++) if (tabs[i] && tabs[i].kind !== "internal" && bare(tabs[i].url) === bare(clean)) { selectTab(i); return }
         openNewTab(clean, false)
     }
 
