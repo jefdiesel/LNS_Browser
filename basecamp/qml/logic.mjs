@@ -9226,7 +9226,11 @@ export function gameFinishAnswer(a, b, c) {
   // a claim the provider has started (it may answer before the end, within Basecamp's time limit) is never offered
   // again, whatever its ok flag says: a second claim would pay a second run record
   if (obj && typeof obj.state === "string" && GAME_FINISH_STARTED_STATES.indexOf(obj.state) >= 0) {
-    return { ok: true, message: msg || "Logos Pioneers is working on your claim." };
+    // state goes back to the player: "landed" ends the claim (its number shown); working / verified / sent can be
+    // checked again with the same request (Logos Pioneers 0.7.2 answers a repeat with the claim's state, paying nothing)
+    const num = typeof obj.number === "string" || typeof obj.number === "number" ? String(obj.number).replace(/[^0-9]/g, "").slice(0, 12) : "";
+    const fallback = obj.state === "landed" ? (num ? "You hold Finisher NFT #" + num + ". It is in Logos Pioneers → Collections." : "Your Finisher NFT is in Logos Pioneers → Collections.") : "Logos Pioneers is working on your claim.";
+    return { ok: true, message: msg || fallback, state: obj.state, number: num };
   }
   if (res.ok) {
     const ok = !(obj && obj.ok === false);

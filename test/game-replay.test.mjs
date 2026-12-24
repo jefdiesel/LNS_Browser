@@ -394,8 +394,15 @@ test("lez.game.finish: string params, and the plain line for each answer", () =>
   assert.equal(A({ ok: false, error: "boom", data: { message: "Referee is down" } }).message, "Referee is down")
   // a claim under way is never offered again, even with ok false (Pioneers 0.7.2's first answer, live on 12-24)
   const working = "Logos Pioneers is still working on your claim. See Logos Pioneers → Collections for how it ends."
-  assert.deepEqual(A({ ok: false, error: "failed", data: { ok: false, state: "working", message: working } }), { ok: true, message: working })
-  assert.deepEqual(A({ ok: true, data: { ok: false, state: "verified", message: "" } }), { ok: true, message: "Logos Pioneers is working on your claim." })
+  assert.deepEqual(A({ ok: false, error: "failed", data: { ok: false, state: "working", message: working } }), { ok: true, message: working, state: "working", number: "" })
+  assert.deepEqual(A({ ok: true, data: { ok: false, state: "verified", message: "" } }), { ok: true, message: "Logos Pioneers is working on your claim.", state: "verified", number: "" })
+  // landed ends the claim with its number (Pioneers 0.7.2-b's answer to a repeat, live 12-24: number is a string)
+  assert.deepEqual(A({ ok: true, data: { ok: true, state: "landed", message: "You already have this game's Finisher NFT (#3).", replay_cid: "zz3", number: "3" } }),
+    { ok: true, message: "You already have this game's Finisher NFT (#3).", state: "landed", number: "3" })
+  assert.deepEqual(A({ ok: true, data: { ok: true, state: "landed", message: "", number: "12<b>" } }),
+    { ok: true, message: "You hold Finisher NFT #12. It is in Logos Pioneers → Collections.", state: "landed", number: "12" }, "digits only")
+  assert.equal(A({ ok: true, data: { ok: true, state: "landed", number: "" } }).message, "Your Finisher NFT is in Logos Pioneers → Collections.")
+  assert.equal(A({ ok: true, data: { ok: true, message: "Sent" } }).state, undefined, "no state from the provider: none passed on (not offered again)")
   for (const st of ["working", "verified", "sent", "landed"]) assert.equal(A({ ok: true, data: JSON.stringify({ ok: false, state: st }) }).ok, true, st)
   assert.equal(A({ ok: false, error: "cancelled", data: { ok: false, state: "cancelled" } }).ok, false, "other states stay as the ok flag says")
 })

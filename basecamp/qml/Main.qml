@@ -6462,8 +6462,8 @@ Item {
     /** Hands a won run to `lez.game.finish` (Logos Pioneers stores the replay and claims); the answer goes back to the
      *  player that asked, for the run that asked (a restart or a closed player drops it). */
     function claimGameFinish(player, serial, replay) {
-        var answer = function(ok, message) {
-            if (gameTestLoader.item === player && player) player.claimAnswered(serial, ok, message)
+        var answer = function(ok, message, state, number) {
+            if (gameTestLoader.item === player && player) player.claimAnswered(serial, ok, message, state || "", number || "")
         }
         if (!player || !player.finish) return
         var text = String(replay || "")
@@ -6473,7 +6473,7 @@ Item {
         try {
             logos.request(Logic.GAME_FINISH_INTENT, params, function(a, b, c) {
                 var r = Logic.gameFinishAnswer(a, b, c)
-                answer(r.ok, r.message)
+                answer(r.ok, r.message, r.state, r.number)
             })
         } catch (e) {
             answer(false, "Basecamp could not open Logos Pioneers: " + String(e && e.message ? e.message : e).slice(0, 200))

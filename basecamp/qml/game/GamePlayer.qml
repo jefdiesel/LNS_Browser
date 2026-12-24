@@ -142,10 +142,11 @@ Item {
     property int claimMaxBytes: Replay.MAX_BYTES // a longer replay is not sent ("Run too long to claim")
     property int runSerial: 0               // a new run (a game opening, restart()): an older claim's answer is dropped
     property var finish: null               // a won, claimable run: { steps, time, score, coins, lives, key, hash, gameId, title, replay ("" = not sendable) }
-    property string claimState: ""          // "" (can claim) | "sending" | "sent" | "failed" (can try again) | "blocked" (not sendable)
+    property string claimState: ""          // "" (can claim) | "sending" | "sent" | "pending" (under way: can be checked) | "landed" | "failed" (can try again) | "blocked" (not sendable)
+    property string claimNumber: ""         // the Finisher NFT's number once the claim has landed
     property string claimMessage: ""        // the plain line under the button
     // A claim that failed (no Logos Pioneers yet, a cancel, a refusal) can be tried again; only a sent claim ends it.
-    readonly property bool claimReady: finish !== null && (claimState === "" || claimState === "failed")
+    readonly property bool claimReady: finish !== null && (claimState === "" || claimState === "failed" || claimState === "pending")
     // "Leave this game?" (x or Esc while a run or an unclaimed win is at stake): quorum 2026-12-24, one tap lost the run
     property bool leaveAsking: false
     property int leaveChoice: 0             // the Leave dialog's chosen button: 0 RESUME (the default), 1 LEAVE
@@ -184,6 +185,7 @@ Item {
             replay: sendable ? text : ""
         }
         claimState = sendable ? "" : "blocked"
+        claimNumber = ""
         claimMessage = sendable ? "" : (g.rec.broken ? "This run can't be claimed" : "Run too long to claim")
     }
     /** The Claim button: until one claim of this run is sent. */
@@ -195,9 +197,15 @@ Item {
         return true
     }
     /** The browser's answer to claimRequested (dropped if it is for an older run). */
-    function claimAnswered(serial, ok, message) {
+    function claimAnswered(serial, ok, message, state, number) {
         if (serial !== runSerial || claimState !== "sending") return
-        claimState = ok ? "sent" : "failed"
+        var st = String(state || "")
+        // Logos Pioneers 0.7.2 says where the claim is: landed ends it; working / verified / sent can be checked again
+        // with the same request (a repeat answers with the claim's state and pays nothing). An answer without a state
+        // (an older provider) is not offered again: a second claim there could pay a second run record.
+        if (ok && st === "landed") { claimState = "landed"; claimNumber = String(number || "") }
+        else if (ok && (st === "working" || st === "verified" || st === "sent")) claimState = "pending"
+        else claimState = ok ? "sent" : "failed"
         claimMessage = String(message || (ok ? "Sent to Logos Pioneers" : "Logos Pioneers could not claim this run."))
     }
 
@@ -1167,10 +1175,17 @@ Item {
                     color: "#77ff77"; font.family: "Menlo"; font.pixelSize: 16
                 }
                 Item { width: 1; height: 2 }
-                Text { objectName: "lnsGameFinishTime"; textFormat: Text.PlainText; text: "TIME  " + (player.finish ? player.finish.time : ""); color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
-                Text { objectName: "lnsGameFinishChips"; textFormat: Text.PlainText; text: "CHIPS " + (player.finish ? player.finish.coins : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
-                Text { objectName: "lnsGameFinishScore"; textFormat: Text.PlainText; text: "SCORE " + (player.finish ? player.finish.score : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
-                Text { objectName: "lnsGameFinishLives"; textFormat: Text.PlainText; text: "LIVES " + (player.finish ? player.finish.lives : 0); color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
+                // two to a line: room for a four-line claim message above the key line
+                Row {
+                    spacing: 0
+                    Text { objectName: "lnsGameFinishTime"; width: 132; textFormat: Text.PlainText; text: "TIME  " + (player.finish ? player.finish.time : ""); color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
+                    Text { objectName: "lnsGameFinishChips"; textFormat: Text.PlainText; text: "CHIPS " + (player.finish ? player.finish.coins : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+                }
+                Row {
+                    spacing: 0
+                    Text { objectName: "lnsGameFinishScore"; width: 132; textFormat: Text.PlainText; text: "SCORE " + (player.finish ? player.finish.score : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+                    Text { objectName: "lnsGameFinishLives"; textFormat: Text.PlainText; text: "LIVES " + (player.finish ? player.finish.lives : 0); color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
+                }
                 Item { width: 1; height: 4 }
                 Rectangle {
                     id: claimButton
@@ -1199,7 +1214,9 @@ Item {
                         objectName: "lnsGameClaimLabel"
                         anchors.centerIn: parent
                         textFormat: Text.PlainText
-                        text: player.claimState === "sending" ? "Opening Logos Pioneers…" : player.claimState === "failed" ? "Try the claim again" : "Claim your Finisher NFT"
+                        text: player.claimState === "sending" ? "Opening Logos Pioneers…" : player.claimState === "failed" ? "Try the claim again"
+                            : player.claimState === "pending" ? "Check my claim" : player.claimState === "landed" ? ("Finisher NFT" + (player.claimNumber ? " #" + player.claimNumber : "") + " is yours")
+                            : player.claimState === "sent" ? "Sent to Logos Pioneers" : "Claim your Finisher NFT"
                         color: claimButton.canPress ? "#ffd25a" : "#888888"
                         font.family: "Menlo"; font.pixelSize: 8
                     }
@@ -1219,14 +1236,14 @@ Item {
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
                     text: player.claimMessage
-                    color: player.claimState === "sent" ? "#7fe08a" : (player.claimState === "failed" || player.claimState === "blocked") ? "#ff7777" : "#cccccc"
+                    color: (player.claimState === "sent" || player.claimState === "pending" || player.claimState === "landed") ? "#7fe08a" : (player.claimState === "failed" || player.claimState === "blocked") ? "#ff7777" : "#cccccc"
                     font.family: "Menlo"; font.pixelSize: 8
                 }
             }
             Text {
                 x: 12; y: parent.height - 16
                 textFormat: Text.PlainText
-                text: (claimButton.canPress ? "ENTER CLAIMS · " : "") + "R START OVER · ESC CLOSE"
+                text: (claimButton.canPress ? (player.claimState === "pending" ? "ENTER CHECKS · " : "ENTER CLAIMS · ") : "") + "R START OVER · ESC CLOSE"
                 color: "#888888"; font.family: "Menlo"; font.pixelSize: 8
             }
         }

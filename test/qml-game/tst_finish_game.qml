@@ -156,6 +156,36 @@ Item {
             p.destroy()
         }
 
+        function test_3b_a_claim_under_way_can_be_checked_and_landed_ends_it() {
+            var p = newPlayer({ gameRoot: top.root })
+            showcase(p)
+            claimSpy.clear()
+            verify(p.claim())
+            // Pioneers 0.7.2: the run record is stored but not in a block yet (the inclusion budget ran out)
+            p.claimAnswered(p.runSerial, true, "Your run record was sent but isn't in a block yet. Press Try again in a minute.", "sent", "")
+            compare(p.claimState, "pending")
+            var label = findByName(p, "lnsGameClaimLabel")
+            compare(label.text, "Check my claim", "the message says press again: the button can be pressed (12-24 claim #2 found it dimmed)")
+            verify(findByName(p, "lnsGameClaim").canPress)
+            verify(!p.runAtStake(), "the claim is in Logos Pioneers: leaving loses nothing")
+            verify(p.claim(), "checking sends the same request again")
+            compare(claimSpy.count, 2)
+            compare(claimSpy.signalArguments[1][1], claimSpy.signalArguments[0][1], "the same replay")
+            p.claimAnswered(p.runSerial, true, "You already have this game's Finisher NFT (#3).", "landed", "3")
+            compare(p.claimState, "landed")
+            compare(label.text, "Finisher NFT #3 is yours")
+            compare(findByName(p, "lnsGameClaimMessage").text, "You already have this game's Finisher NFT (#3).")
+            verify(!findByName(p, "lnsGameClaim").canPress)
+            verify(!p.claim(), "landed is the end")
+            // the stats sit two to a line, so a four-line message stays clear of the key line
+            var fin = findByName(p, "lnsGameFinish")
+            var msg = findByName(p, "lnsGameClaimMessage")
+            p.claimState = "pending"; p.claimMessage = "Your run record was sent but isn't in a block yet. Press Try again in a minute: what was stored is checked first, so nothing is paid twice. Go on from Logos Pioneers → Collections: nothing is paid twice."
+            var bottom = msg.mapToItem(fin, 0, msg.height).y
+            verify(bottom <= fin.height - 16, "message ends at " + bottom + ", key line at " + (fin.height - 16))
+            p.destroy()
+        }
+
         function test_4_tab_to_the_button_space_presses_it_and_game_keys_still_work() {
             var p = newPlayer({ gameRoot: top.root })
             showcase(p)
