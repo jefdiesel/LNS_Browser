@@ -257,6 +257,23 @@ Item {
             p.destroy()
         }
 
+        // A short area (a small window, Settings open beside it): the player clips to its area and the whole
+        // screen still shows, smaller; a big one keeps whole pixels.
+        function test_3d_the_player_stays_inside_a_small_area() {
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            var p = c.createObject(top, { width: 200, height: 130, autoRun: false, selectOnStart: false, levelLoader: top.loader })
+            verify(p.clip, "clipped to its area")
+            var sc = findByName(p, "lnsGameScreen")
+            verify(p.screenScale < 1)
+            verify(sc.x >= 0 && sc.y >= 0, "starts inside: " + sc.x + "," + sc.y)
+            verify(sc.x + Art.SCREEN_W * p.screenScale <= p.width + 0.5, "ends inside (width)")
+            verify(sc.y + Art.SCREEN_H * p.screenScale <= p.height + 0.5, "ends inside (height)")
+            p.width = 960; p.height = 720
+            compare(p.screenScale, 3)
+            compare(p.pixelScale, 3)
+            p.destroy()
+        }
+
         function test_4_bundled_pack_and_bad_art() {
             var c = Qt.createComponent("qml/game/GamePlayer.qml")
             var p = c.createObject(top, { width: 400, height: 300, autoRun: false, artBytes: TestSplit.levelBytes("lab-1"), levelLoader: top.loader })

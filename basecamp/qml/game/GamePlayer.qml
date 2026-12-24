@@ -37,6 +37,7 @@ import "replay.mjs" as Replay
 
 Item {
     id: player
+    clip: true // never draws outside its area (a short window, a panel beside it)
     objectName: "lnsGamePlayer"
     focus: true
     activeFocusOnTab: true
@@ -85,6 +86,9 @@ Item {
     property int paintCount: 0
     property var stats: ({ fps: 0, avgMs: 0, worstMs: 0, dropped: 0, mode: "A", level: 0, score: 0, status: 0, steps: 0, workMs: 0, worstWorkMs: 0, paintMs: 0, worstPaintMs: 0 })
     readonly property int pixelScale: Math.max(1, Math.floor(Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H)))
+    // the screen's drawn scale: whole pixels when it fits, otherwise smaller so all of it shows (never below a quarter)
+    readonly property real screenScale: (width >= Art.SCREEN_W && height >= Art.SCREEN_H) ? pixelScale
+        : Math.max(0.25, Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H))
 
     // HUD strings (the device's bottom 48 px)
     property string hudObjective: ""
@@ -861,12 +865,13 @@ Item {
     // The device screen, scaled by a whole number around its centre.
     Item {
         id: screen
+        objectName: "lnsGameScreen"
         width: Art.SCREEN_W
         height: Art.SCREEN_H
-        scale: player.pixelScale
+        scale: player.screenScale
         transformOrigin: Item.TopLeft
-        x: Math.floor((player.width - Art.SCREEN_W * player.pixelScale) / 2)
-        y: Math.floor((player.height - Art.SCREEN_H * player.pixelScale) / 2)
+        x: Math.floor((player.width - Art.SCREEN_W * player.screenScale) / 2)
+        y: Math.floor((player.height - Art.SCREEN_H * player.screenScale) / 2)
 
         Canvas {
             id: canvas
