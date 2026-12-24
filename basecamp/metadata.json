@@ -20,6 +20,11 @@
   "optional_dependencies": [
     "logos_map_core"
   ],
+  "dependency_overrides": {
+    "logos_map_core": {
+      "file": "lidl/logos_map_core.lidl"
+    }
+  },
   "provides": [
     {
       "intent": "lns.browse",

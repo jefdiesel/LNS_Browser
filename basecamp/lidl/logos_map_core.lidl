@@ -1,0 +1,8 @@
+module logos_map_core {
+  version "0.1.3"
+  method place(name: tstr) -> tstr description "The place a name is on the map, or null."
+  method posts(place: tstr) -> tstr description "What people wrote about a place, newest first."
+  method post_photo(file: tstr) -> tstr description "One posted photo by its hash: {src}."
+  method place_map(name: tstr) -> tstr description "A still picture of the map around a name: {busy} while it is made, then {map}, or null."
+  method place_photos(name: tstr) -> tstr description "Photos pinned around a name: {busy} as place_map, then {photos}."
+}
