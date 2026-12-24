@@ -1,10 +1,10 @@
 {
   "name": "lns_browser",
   "display_name": "LNS Browser",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "ui_qml",
   "category": "web",
-  "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser looks names up through the Names app, on the network chosen in Settings, and makes Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer (found by a DNS lookup of seed.lnsweb.online) unless turned off or replaced in Settings. With Logos Map installed, a name with no site that is a place on its map shows its place page, and the Map tab shows Logos Map's own screen: it downloads map blocks, and posting a comment, a photo or a pin asks Names Wallet for your approval like any other app.",
+  "description": "Native in-Basecamp browser for LNS sites. Pages cannot make internet requests, load trackers, or fetch arbitrary files; the browser looks names up through the Names app, on the network chosen in Settings, and makes Logos Storage fetches (your node does not advertise what it fetched), including from the built-in seed peer (found by a DNS lookup of seed.lnsweb.online) unless turned off or replaced in Settings. With Logos Map installed, a name with no site that is a place on its map shows its place page, and the Map tab shows Logos Map's own screen: it downloads map blocks, and posting a comment, a photo or a pin asks Names Wallet for your approval like any other app. With the game_audio module installed, games play their songs and sound effects on this computer.",
   "view": "qml/Main.qml",
   "icon": "src/icons/icon.png",
   "dependencies": [
@@ -18,11 +18,15 @@
     }
   ],
   "optional_dependencies": [
-    "logos_map_core"
+    "logos_map_core",
+    "game_audio"
   ],
   "dependency_overrides": {
     "logos_map_core": {
       "file": "lidl/logos_map_core.lidl"
+    },
+    "game_audio": {
+      "file": "lidl/game_audio.lidl"
     }
   },
   "provides": [
