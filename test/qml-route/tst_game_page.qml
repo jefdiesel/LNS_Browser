@@ -302,6 +302,31 @@ Item {
             p.autoRun = false
         }
 
+        function test_14b_the_game_pauses_when_another_basecamp_tab_is_in_front() {
+            // Basecamp's isActiveTab (main.hostTabActive here): a hidden tab keeps its focus and keeps drawing
+            pageTab(645)
+            var p = openGame()
+            p.autoRun = true
+            p.forceActiveFocus()
+            main.hostTabActive = true
+            tryCompare(main, "hostAway", false, 2000)
+            tryVerify(function() { return p.stepCount() > 30 }, 3000, "running in front")
+            main.hostTabActive = false // the Pioneers tab is clicked; the game keeps the focus
+            verify(p.activeFocus, "focus alone can't tell")
+            tryCompare(main, "hostAway", true, 2000)
+            verify(p.paused && p.pausedByHost, "paused by the host")
+            var n = p.stepCount()
+            wait(300)
+            compare(p.stepCount(), n, "no steps behind another tab")
+            main.hostTabActive = true // back to the Browser tab
+            tryCompare(main, "hostAway", false, 2000)
+            verify(p.paused, "it stays paused until the player says so")
+            compare(findByName(p, "lnsGamePaused").text, "PAUSED · P OR CLICK TO PLAY")
+            mouseClick(p, p.width / 2, p.height / 2)
+            verify(!p.paused, "a click plays on")
+            p.autoRun = false
+        }
+
         function test_15_find_on_a_game_page_says_there_is_no_text() {
             pageTab(650)
             openGame()

@@ -6668,6 +6668,15 @@ Item {
     // Each signal counts only once it has been seen in its "in front" state, so a host that never reports one
     // never pauses a game. Checked after a short settle, so focus passing between two items is not "away".
     property bool hostAway: false
+    // Basecamp (0.2.0+) sets the context property isActiveTab on each app: false while another app's tab is in front.
+    // A hidden tab keeps its focus item and keeps drawing (seen on Basecamp 0.4.2), so focus and window state alone
+    // can't tell; the timer re-reads it while a game is open, in case Basecamp added it after this binding ran.
+    property bool hostTabActive: typeof isActiveTab === "undefined" ? true : !!isActiveTab
+    onHostTabActiveChanged: hostAwayTimer.restart()
+    Timer {
+        interval: 500; repeat: true; running: root.gameTestOpen
+        onTriggered: if (typeof isActiveTab !== "undefined" && root.hostTabActive !== !!isActiveTab) root.hostTabActive = !!isActiveTab
+    }
     property bool hostFocusSeen: false
     property bool hostAppSeenActive: false
     property bool hostWindowSeenActive: false
@@ -6684,7 +6693,7 @@ Item {
         var winActive = !!(w && w.active)
         if (winActive) hostWindowSeenActive = true
         var vis = w ? w.visibility : Window.Windowed
-        hostAway = !root.visible || vis === Window.Hidden || vis === Window.Minimized
+        hostAway = !root.visible || !hostTabActive || vis === Window.Hidden || vis === Window.Minimized
             || (hostAppSeenActive && !appActive) || (hostWindowSeenActive && !winActive) || (hostFocusSeen && !inside)
     }
     onHostAwayChanged: if (hostAway && gameTestOpen && gameTestLoader.item) gameTestLoader.item.hostPause()
