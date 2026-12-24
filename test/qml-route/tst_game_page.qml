@@ -404,10 +404,23 @@ Item {
             main.width = 900
             verify(!main.narrowToolbar)
             tryVerify(function() { return reader.visible }, 1000, "wide: the Reader button shows")
-            main.width = 300 // a 390-point Basecamp window less its sidebar
+            main.width = 298 // a 390-point Basecamp window less its sidebar
             verify(main.narrowToolbar)
             tryVerify(function() { return !reader.visible }, 1000, "narrow: Reader is in the ⋯ menu only")
             tryVerify(function() { return bar.width >= main.px(120) }, 1000, "the address field keeps 120 px: " + bar.width)
+            // everything fits: nothing overlaps and the ⋯ menu stays inside (the 12-24 live check found it pushed off)
+            var reload = findByName(main, "lnsb.reloadBtn"), menu = findByName(main, "lnsb.menuBtn")
+            verify(!findByName(main, "lnsb.fwdBtn").visible && !findByName(main, "lnsb.homeBtn").visible)
+            var g = function() {
+                return { rEnd: reload.mapToItem(main, reload.width, 0).x, bStart: bar.mapToItem(main, 0, 0).x, bEnd: bar.mapToItem(main, bar.width, 0).x,
+                         mStart: menu.mapToItem(main, 0, 0).x, mEnd: menu.mapToItem(main, menu.width, 0).x }
+            }
+            // the row is laid out on the next frame: wait for the menu to come inside
+            tryVerify(function() { return g().mEnd <= main.width }, 2000, "menu inside the window: " + JSON.stringify(g()) + " / " + main.width)
+            var p = g()
+            verify(p.bStart >= p.rEnd, "address starts after Reload: " + JSON.stringify(p))
+            verify(p.mStart >= p.bEnd, "menu starts after the address: " + JSON.stringify(p))
+            verify(bar.clip, "a long address stays inside its field")
             main.anchors.fill = top
             tryCompare(main, "width", w0)
         }

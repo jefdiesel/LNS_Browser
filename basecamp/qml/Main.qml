@@ -31,8 +31,8 @@ Item {
     // Another browser tab is in front of the game's tab: the player is kept, paused and hidden, and shows again
     // (still paused) when its tab is back. Before 0.6.6 a tab switch closed it and the run was lost (quorum 2026-12-24).
     property bool gameOffTab: false
-    // a narrow window (quorum r2 at 390 px: the address field shrank to ~10 px): the Reader button goes (it is in the
-    // ⋯ menu too) and the verified badge shows only ✓ until hovered or focused
+    // a narrow window (quorum r2 at 390 px: the address field shrank to ~10 px): Reader (in the ⋯ menu too), Forward
+    // (Ctrl+] still works) and Home (a new tab opens Favorites) go, and the lez-chunk badge shows only ✓ until hovered
     readonly property bool narrowToolbar: width < px(560)
     property var heldGame: null // a game that arrived in one tab while another tab's run was under way: its card's Play opens it
     property var pendingGameLeave: null // what the player's LEAVE runs next (Back, a tab's x, ...): askBeforeLeavingGame
@@ -7159,8 +7159,8 @@ Item {
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: px(10)
-                    anchors.rightMargin: px(10)
+                    anchors.leftMargin: root.narrowToolbar ? px(6) : px(10)
+                    anchors.rightMargin: root.narrowToolbar ? px(6) : px(10)
                     spacing: px(6)
 
                     // Back (click goes back; press-and-hold, right-click, or Down arrow opens Back list)
@@ -7225,6 +7225,8 @@ Item {
                     // Forward (click goes forward; press-and-hold, right-click, or Down arrow opens Forward list)
                     Rectangle {
                         id: fwdBtn
+                        objectName: "lnsb.fwdBtn"
+                        visible: !root.narrowToolbar // narrow: Ctrl+] still goes forward
                         readonly property bool canFwd: Logic.canTabGoForward(root.activeTab)
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
@@ -7284,6 +7286,7 @@ Item {
                     // Reload / Stop
                     Rectangle {
                         id: reloadBtn
+                        objectName: "lnsb.reloadBtn"
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.raised; border.color: root.line
@@ -7314,6 +7317,8 @@ Item {
                     // Home (Favorites)
                     Rectangle {
                         id: homeBtn
+                        objectName: "lnsb.homeBtn"
+                        visible: !root.narrowToolbar // narrow: a new tab (+) opens Favorites
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.activeTabIsNewTab ? root.card : root.raised
@@ -7347,6 +7352,7 @@ Item {
                         objectName: "lnsb.addressBar"
                         Layout.fillWidth: true
                         Layout.minimumWidth: px(120)
+                        clip: true // a long address scrolls inside the field, never over the buttons
                         Layout.preferredHeight: px(34)
                         height: px(34)
                         radius: px(8)
@@ -7550,6 +7556,7 @@ Item {
                     // Single ⋯ Menu Button
                     Rectangle {
                         id: menuBtn
+                        objectName: "lnsb.menuBtn"
                         Layout.preferredWidth: px(32); Layout.preferredHeight: px(32)
                         width: px(32); height: px(32); radius: px(7)
                         color: root.menuOpen ? root.brass : root.raised
