@@ -1,0 +1,247 @@
+import QtQuick
+import QtTest
+import "qml/game"
+import "testsplit3.mjs" as T3
+import "testsplit.mjs" as TestSplit
+import "qml/game/sim.mjs" as Sim
+import "qml/game/world.mjs" as World
+import "qml/game/replay.mjs" as Replay
+import "scripts.mjs" as Scripts
+
+// The Finisher claim in GamePlayer (docs/GAME-REPLAY.md) under qmltestrunner, on the embedded split v3 fixture "ok"
+// (testsplit3.mjs, sync loaders): the recorder (what the engine ran, the automatic retry as 256, a start over by key as
+// 1024 on the next step), the finish screen on a win (time, chips, score, lives; only for a v3 game with a root list),
+// its one claim (Enter, a click, Tab then Space; R still starts over), the answer for the run that asked, and
+// "Run too long to claim". Every replay the player writes is replayed here with replay.mjs on a fresh game.
+Item {
+    id: top
+    width: 1000; height: 760
+    readonly property string root: "zz3MgqSM54y6SE7jgmRz8Dx3bAWbfHkGDFY3hK94ZXgtTRx8Pm2rD"
+
+    function files() { return T3.fixtureFiles("ok") }
+    function artLoader(sha, done) { var b = top.files()["art/" + sha.slice(0, 16) + ".hpk"]; done(b ? b : "no such file") }
+    function levelLoader(key, done) { var b = top.files()["levels/" + key + ".hpk"]; done(b ? b : "no such level") }
+
+    SignalSpy { id: claimSpy; signalName: "claimRequested" }
+
+    function findByName(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) { var f = findByName(kids[i], name); if (f) return f }
+        return null
+    }
+
+    TestCase {
+        name: "FinisherClaim"
+        when: windowShown
+
+        property var comp: null
+        function newPlayer(props) {
+            if (!comp) comp = Qt.createComponent("qml/game/GamePlayer.qml")
+            compare(comp.status, Component.Ready, comp.errorString())
+            var o = { width: 960, height: 720, autoRun: false, selectOnStart: false, levelLoader: top.levelLoader, artLoader: top.artLoader }
+            for (var k in props) o[k] = props[k]
+            var p = comp.createObject(top, o)
+            p.artBytes = top.files()["game.hpk"]
+            tryVerify(function() { return p.loaded && p.loadingKey === "" }, 5000, "the art and swamp-1")
+            claimSpy.target = p
+            claimSpy.clear()
+            return p
+        }
+        /** A fresh game (no player) replaying a replay's runs with the spec's definition; its "<key> <hash>". */
+        function replayEnd(text) {
+            var r = Replay.parseReplay(text)
+            verify(r.ok, r.why)
+            var f = top.files(), got = null
+            World.loadGame3(f["game.hpk"], function(h, done) { done(f["art/" + h.slice(0, 16) + ".hpk"]) }, function(x) { got = x })
+            var gm = World.createGame(got.art, function(key, done) { done(f["levels/" + key + ".hpk"]) }, {}).game
+            gm.start()
+            compare(gm.w.key, r.replay.start)
+            for (var i = 0; i < r.replay.runs.length; i++) for (var k = 0; k < r.replay.runs[i][1]; k++) verify(Replay.replayStep(gm, r.replay.runs[i][0]))
+            return gm.w.key + " " + Sim.hex8(Sim.simHash(gm.w.s))
+        }
+        function showcase(p) { compare(p.runInputs(Scripts.qmlScript().inputs), 1806); compare(p.statusText, "WON") }
+
+        function test_1_no_root_list_no_finish_screen() {
+            var p = newPlayer({})
+            showcase(p)
+            compare(p.finish, null, "a game opened without a root list offers no claim")
+            verify(!findByName(p, "lnsGameFinish").visible)
+            verify(findByName(p, "lnsGameEndLine").visible, "the old end line stays")
+            compare(p.g.rec.steps, 1806, "it still records")
+            p.destroy()
+        }
+
+        function test_2_finish_screen_claim_by_enter_once_and_the_answer() {
+            var p = newPlayer({ gameRoot: top.root, gameName: "manings", browserVersion: "0.6.4" })
+            p.pickLook(3)
+            showcase(p)
+            var fin = findByName(p, "lnsGameFinish")
+            verify(fin.visible, "the finish screen")
+            verify(!findByName(p, "lnsGameEndLine").visible, "instead of the old end line")
+            compare(findByName(p, "lnsGameFinishTime").text, "TIME  0:30.10")
+            compare(findByName(p, "lnsGameFinishChips").text, "CHIPS 69")
+            compare(findByName(p, "lnsGameFinishScore").text, "SCORE 940")
+            compare(findByName(p, "lnsGameFinishLives").text, "LIVES 4")
+            var label = findByName(p, "lnsGameClaimLabel")
+            compare(label.text, "Claim your Finisher NFT")
+            // the replay: the spec's fields, and it replays to what the player shows
+            var o = JSON.parse(p.finish.replay)
+            compare(o.format, "lns-game-replay/1"); compare(o.game_id, "ad0cb34934521ab9f8def04f77793ed9"); compare(o.root, top.root)
+            compare(o.name, "manings"); compare(o.look, 3); compare(o.engine, Sim.RULES); compare(o.browser, "0.6.4")
+            compare(o.start, "swamp-1"); compare(o.steps, 1806); compare(o.end.status, "WON"); compare(o.end.hash, p.worldHashText())
+            compare(o.end.score, 940); compare(o.end.coins, 69); compare(o.end.lives, 4)
+            compare(replayEnd(p.finish.replay), p.worldHashText())
+            // steps after the win are not part of the run
+            p.runInputs([2, 2, 2, 0, 0])
+            compare(JSON.parse(p.finish.replay).steps, 1806)
+            // Enter claims, at once, once
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Return)
+            compare(claimSpy.count, 1, "Enter presses the claim")
+            compare(claimSpy.signalArguments[0][0], p.runSerial)
+            compare(claimSpy.signalArguments[0][1], p.finish.replay)
+            compare(p.claimState, "sending")
+            compare(label.text, "Opening Logos Pioneers…")
+            keyClick(Qt.Key_Return); keyClick(Qt.Key_Enter)
+            compare(claimSpy.count, 1, "one claim per run")
+            verify(!p.claim())
+            // the provider's message, as plain text
+            p.claimAnswered(p.runSerial, true, "Stored as z7Fake. <b>The referee</b> checks your run.")
+            compare(p.claimState, "sent")
+            var msg = findByName(p, "lnsGameClaimMessage")
+            verify(msg.visible)
+            compare(msg.text, "Stored as z7Fake. <b>The referee</b> checks your run.")
+            compare(msg.textFormat, Text.PlainText)
+            keyClick(Qt.Key_Return)
+            compare(claimSpy.count, 1, "still one claim after the answer")
+            // R still starts over after a win: a new run, a new claim later
+            var serial = p.runSerial
+            keyClick(Qt.Key_R)
+            compare(p.status, Sim.ST_PLAYING)
+            compare(p.finish, null)
+            compare(p.claimState, ""); compare(p.claimMessage, "")
+            compare(p.g.rec.steps, 0, "the recorder starts again")
+            verify(p.runSerial !== serial)
+            verify(!fin.visible)
+            p.destroy()
+        }
+
+        function test_3_an_answer_for_an_older_run_is_dropped() {
+            var p = newPlayer({ gameRoot: top.root })
+            showcase(p)
+            verify(p.claim())
+            var old = claimSpy.signalArguments[0][0]
+            p.restart()
+            showcase(p)
+            compare(p.claimState, "")
+            p.claimAnswered(old, false, "Install Logos Pioneers to claim")
+            compare(p.claimState, "", "the old run's answer does nothing")
+            compare(p.claimMessage, "")
+            verify(p.claim())
+            p.claimAnswered(p.runSerial, false, "Install Logos Pioneers to claim")
+            compare(p.claimState, "failed")
+            compare(findByName(p, "lnsGameClaimMessage").text, "Install Logos Pioneers to claim")
+            verify(!p.claim(), "a failed claim is still the run's one claim")
+            p.destroy()
+        }
+
+        function test_4_tab_to_the_button_space_presses_it_and_game_keys_still_work() {
+            var p = newPlayer({ gameRoot: top.root })
+            showcase(p)
+            var btn = findByName(p, "lnsGameClaim")
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Tab)
+            verify(btn.activeFocus, "Tab reaches the Claim button")
+            keyClick(Qt.Key_Space)
+            compare(claimSpy.count, 1, "Space on the focused button")
+            // Esc and R are still the game's with the button focused
+            var closeSpy = Qt.createQmlObject("import QtTest; SignalSpy { signalName: 'closeRequested' }", top)
+            closeSpy.target = p
+            keyClick(Qt.Key_Escape)
+            compare(closeSpy.count, 1, "Esc closes")
+            keyClick(Qt.Key_R)
+            compare(p.status, Sim.ST_PLAYING, "R starts over")
+            verify(p.activeFocus, "focus goes back to the player")
+            closeSpy.destroy()
+            p.destroy()
+        }
+
+        function test_5_a_click_claims() {
+            var p = newPlayer({ gameRoot: top.root })
+            showcase(p)
+            var btn = findByName(p, "lnsGameClaim")
+            mouseClick(btn)
+            compare(claimSpy.count, 1)
+            mouseClick(btn)
+            compare(claimSpy.count, 1)
+            p.destroy()
+        }
+
+        function test_6_retries_and_a_start_over_by_key_are_recorded_and_replay() {
+            var p = newPlayer({ gameRoot: top.root })
+            // hold right: three deaths with the automatic retry, then GAME OVER
+            var n = 0
+            while (p.status !== Sim.ST_GAMEOVER && n < 2000) { p.runInputs([Sim.IN_RIGHT]); n++ }
+            compare(p.statusText, "GAME OVER")
+            p.runInputs([0, 1, 2]) // standing at game over
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Space) // jump at game over: start over (1024 on the next step)
+            compare(p.g.world.key, "swamp-1"); compare(p.status, Sim.ST_PLAYING)
+            showcase(p)
+            var r = Replay.parseReplay(p.finish.replay)
+            verify(r.ok, r.why)
+            var retries = 0, overs = 0
+            for (var i = 0; i < r.replay.runs.length; i++) {
+                if (r.replay.runs[i][0] & Sim.IN_RETRY) retries += r.replay.runs[i][1]
+                if (r.replay.runs[i][0] & Sim.IN_START_OVER) overs += r.replay.runs[i][1]
+            }
+            compare(retries, 3); compare(overs, 1)
+            compare(r.replay.end.hash, "sewers-1 92fb8ed8", "start over = the clean showcase's end")
+            compare(replayEnd(p.finish.replay), p.worldHashText())
+            p.destroy()
+        }
+
+        function test_7_a_win_from_an_objective_not_the_goal_tile() {
+            var p = newPlayer({ gameRoot: top.root })
+            var L = p.g.game.sims[0]
+            L.objective = Sim.OBJ.reach_score; L.scoreTarget = 10 // swamp-1 won by score (as "collect every chip" would be)
+            var n = 0
+            while (p.status === Sim.ST_PLAYING && n < 1806) n += p.runInputs(Scripts.qmlScript().inputs.slice(n, n + 1))
+            compare(p.statusText, "WON")
+            compare(p.g.world.key, "swamp-1", "won in the start level, no goal tile")
+            verify(p.finish !== null, "the claim follows the engine's WON")
+            verify(findByName(p, "lnsGameFinish").visible)
+            p.destroy()
+        }
+
+        function test_8_run_too_long_to_claim() {
+            var p = newPlayer({ gameRoot: top.root, claimMaxBytes: 200 })
+            showcase(p)
+            verify(findByName(p, "lnsGameFinish").visible)
+            compare(p.claimState, "blocked")
+            compare(findByName(p, "lnsGameClaimMessage").text, "Run too long to claim")
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Return)
+            compare(claimSpy.count, 0, "a replay over the cap is not sent")
+            verify(!p.claim())
+            p.destroy()
+        }
+
+        function test_9_a_v2_game_offers_no_claim() {
+            // the split v2 starter has no game id: never a claim, even with a root list
+            var c = Qt.createComponent("qml/game/GamePlayer.qml")
+            var p = c.createObject(top, { width: 400, height: 300, autoRun: false, selectOnStart: false, gameRoot: top.root,
+                levelLoader: function(key, done) { done(TestSplit.levelBytes(key)) } })
+            p.artBytes = TestSplit.artBytes()
+            verify(p.loaded)
+            showcase(p)
+            verify(!p.canClaim())
+            compare(p.finish, null)
+            verify(!findByName(p, "lnsGameFinish").visible)
+            verify(findByName(p, "lnsGameEndLine").visible)
+            p.destroy()
+        }
+    }
+}

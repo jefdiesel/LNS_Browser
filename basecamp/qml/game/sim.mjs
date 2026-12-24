@@ -6,6 +6,10 @@
 //
 // Plain ES2016 for Qt's V4 engine: no BigInt, no optional chaining, no `??`, no class fields.
 
+/** The version of these game rules, written into every replay (docs/GAME-REPLAY.md). test/game-replay.test.mjs pins
+ * this file's SHA-256 to it: any change to this file must bump RULES (a referee refuses rules it doesn't have). */
+export const RULES = "lns-sim/1"
+
 export const CELL_EMPTY = 0, CELL_SOLID = 1, CELL_ONEWAY = 2
 export const ENT = { player_spawn: 0, goal: 1, coin: 2, enemy: 3, moving_platform: 4, hazard: 5, collectible: 6, exit: 7, entry: 8, life: 9, grow: 10, power: 11 }
 export const OBJ = { reach_goal: 0, collect_all: 1, defeat_all: 2, reach_score: 3 }

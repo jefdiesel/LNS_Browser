@@ -9090,6 +9090,43 @@ export function intentErrorText(code, what) {
   }
 }
 
+// ── The Finisher claim: `lez.game.finish` v1 (docs/GAME-REPLAY.md §3) ─────────────────────
+export const GAME_FINISH_INTENT = "lez.game.finish";
+export const GAME_FINISH_NO_PROVIDER = "Install Logos Pioneers to claim";
+export const GAME_FINISH_TOO_LONG = "Run too long to claim";
+
+/** The intent's params, all strings (Basecamp refuses integers from QML). */
+export function gameFinishParams(gameRoot, gameId, name, title, replay) {
+  return { version: "1", game_root: String(gameRoot || ""), game_id: String(gameId || ""), name: String(name || ""), title: String(title || ""), replay: String(replay || "") };
+}
+
+/**
+ * The plain line for the person after a lez.game.finish answer: { ok, message }. The envelope (intentResult) says
+ * whether an app answered; the provider's own { ok, message, replay_cid } is in its data (an object or JSON text).
+ */
+export function gameFinishAnswer(a, b, c) {
+  const res = intentResult(a, b, c);
+  let d = res.data;
+  if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { d = null; } }
+  const obj = d && typeof d === "object" && !Array.isArray(d) ? d : null;
+  const msg = obj && typeof obj.message === "string" ? obj.message.trim().slice(0, 500) : "";
+  if (res.ok) {
+    const ok = !(obj && obj.ok === false);
+    return { ok: ok, message: msg || (ok ? "Sent to Logos Pioneers" : "Logos Pioneers could not claim this run.") };
+  }
+  switch (res.error) {
+    case "unavailable": return { ok: false, message: GAME_FINISH_NO_PROVIDER };
+    case "not_declared": return { ok: false, message: "This browser did not declare the claim, so Basecamp refused it. Update the LNS Browser." };
+    case "bad_request": return { ok: false, message: msg || "Logos Pioneers refused the claim as malformed." };
+    case "cancelled": return { ok: false, message: msg || "Cancelled in Logos Pioneers. Nothing was claimed." };
+    case "timeout": return { ok: false, message: "Logos Pioneers did not answer in time. Check Logos Pioneers before trying again." };
+    default: {
+      const why = res.error && res.error !== "failed" ? " (" + String(res.error).slice(0, 200) + ")" : "";
+      return { ok: false, message: msg || ("Logos Pioneers could not finish the claim" + why + ".") };
+    }
+  }
+}
+
 /** Why an on-chain page can't go to Names through an intent, or "" when it can. */
 export function onChainPageIntentProblem(html) {
   const n = String(html || "").length;

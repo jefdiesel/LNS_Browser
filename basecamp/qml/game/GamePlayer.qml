@@ -22,11 +22,18 @@
 // Recording (tests, video): film({ dir, every, scale, pre, inputs, tail }) steps in-process and saves each shot as a PNG.
 // Scripting (QML inspector): objectName "lnsGamePlayer", setHeld(mask), setMode("A"|"B"), restart(), retryLevel(),
 // setPaused(bool), and the `stats` object; a "lns-game-stats {json}" line is logged every 5 s.
+// Replays and the Finisher claim (docs/GAME-REPLAY.md, replay.mjs): every step the engine really takes is recorded,
+// with the markers it applied first (the automatic retry = 256 on its step; a start over by key = 1024 on the next
+// step). restart() and a new game start a new run at the game's start level; paused frames, the character select and a
+// step waiting for a level are not steps, and recording stops at the win. A won run of a v3 split game opened from a
+// root list (gameRoot) shows the finish screen; its Claim button (or Enter) emits claimRequested(serial, replay) once,
+// and the browser answers with claimAnswered(serial, ok, message).
 import QtQuick
 import "hpk.mjs" as Hpk
 import "sim.mjs" as Sim
 import "art.mjs" as Art
 import "world.mjs" as World
+import "replay.mjs" as Replay
 
 Item {
     id: player
@@ -108,6 +115,63 @@ Item {
     property int filmShots: 0
     property string filmError: ""
 
+    // The Finisher claim (docs/GAME-REPLAY.md §2-3). Set by the browser before the game loads.
+    property string gameRoot: ""            // CID of the lns-links/1 root list the game was opened from ("" = no claim)
+    property string gameName: ""            // the LNS name the game was opened by, or ""
+    property string browserVersion: ""      // written into the replay ("browser")
+    property int claimMaxBytes: Replay.MAX_BYTES // a longer replay is not sent ("Run too long to claim")
+    property int runSerial: 0               // a new run (a game opening, restart()): an older claim's answer is dropped
+    property var finish: null               // a won, claimable run: { steps, time, score, coins, lives, key, hash, gameId, title, replay ("" = not sendable) }
+    property string claimState: ""          // "" (can claim) | "sending" | "sent" | "failed" | "blocked" (not sendable)
+    property string claimMessage: ""        // the plain line under the button
+    readonly property bool claimReady: finish !== null && claimState === ""
+    signal claimRequested(int serial, string replay)
+    /** A claim may be offered: a split v3 game with a game id, opened from a root list. */
+    function canClaim() {
+        return !!(g && g.split && g.game.art && g.game.art.v3 && /^[0-9a-f]{32}$/.test(String(g.game.art.gameId)) && gameRoot !== "")
+    }
+    /** A new run: the recorder empty, no finish screen, no claim. */
+    function newRun() {
+        if (g && g.rec) { Replay.reset(g.rec); g.won = false }
+        runSerial++
+        finish = null
+        claimState = ""
+        claimMessage = ""
+    }
+    /** After the winning step: freeze the run's end and, for a claimable game, write its replay. */
+    function finishRun() {
+        g.won = true
+        if (!canClaim()) return
+        var s = g.world.s, art = g.game.art
+        var end = { status: statusName(s.status), key: g.world.key, score: s.score, coins: s.coins, lives: s.lives, hash: worldHashText() }
+        var text = Replay.replayJson(g.rec, {
+            gameId: art.gameId, gameSha256: art.sha256, root: gameRoot, name: gameName, look: look,
+            browser: browserVersion, start: g.game.startKey, end: end
+        })
+        var sendable = text !== "" && Replay.byteLength(text) <= claimMaxBytes
+        finish = {
+            steps: g.rec.steps, time: Replay.timeText(g.rec.steps), score: s.score, coins: s.coins, lives: s.lives,
+            key: end.key, hash: end.hash, gameId: String(art.gameId), title: art.meta && art.meta.name ? String(art.meta.name).slice(0, 200) : "",
+            replay: sendable ? text : ""
+        }
+        claimState = sendable ? "" : "blocked"
+        claimMessage = sendable ? "" : (g.rec.broken ? "This run can't be claimed" : "Run too long to claim")
+    }
+    /** The Claim button: once per run. */
+    function claim() {
+        if (!claimReady || !finish.replay) return false
+        claimState = "sending"
+        claimMessage = ""
+        claimRequested(runSerial, finish.replay)
+        return true
+    }
+    /** The browser's answer to claimRequested (dropped if it is for an older run). */
+    function claimAnswered(serial, ok, message) {
+        if (serial !== runSerial || claimState !== "sending") return
+        claimState = ok ? "sent" : "failed"
+        claimMessage = String(message || (ok ? "Sent to Logos Pioneers" : "Logos Pioneers could not claim this run."))
+    }
+
     /** After a load: the game's characters, its id, and the remembered pick (or the pack's default). */
     function setupLooks() {
         var P = g && g.pack ? g.pack.looks : null
@@ -169,6 +233,9 @@ Item {
     // ------------------------------------------------------------------ loading
 
     function load() {
+        var refocus = claimButton.activeFocus
+        newRun()
+        if (refocus) player.forceActiveFocus()
         loaded = false
         loadError = ""
         loadingKey = ""
@@ -185,7 +252,7 @@ Item {
         var levels = Sim.worldFromPack(r.pack)
         g = {
             pack: r.pack, art: art, levels: levels, world: Sim.worldInit(levels, 0),
-            acc: 0, steps: 0, dropped: 0, ended: false,
+            acc: 0, steps: 0, dropped: 0, ended: false, rec: Replay.newRecorder(), won: false,
             atlas: null, fb: new Uint32Array(Art.SCREEN_W * Art.PLAY_H), prev: new Uint32Array(Art.SCREEN_W * Art.PLAY_H),
             img: null, sinkB: null, fresh: true, lastChanged: 0,
             w1: newWindow(), w5: newWindow()
@@ -226,7 +293,7 @@ Item {
         if (!r.ok) { loadError = "Refused game: " + r.why; console.log("lns-game refused game: " + r.why); return }
         g = {
             split: true, game: r.game, pack: r.game.pack, art: art, levels: r.game.sims, world: r.game.w,
-            acc: 0, steps: 0, dropped: 0, ended: false,
+            acc: 0, steps: 0, dropped: 0, ended: false, rec: Replay.newRecorder(), won: false,
             atlas: null, fb: new Uint32Array(Art.SCREEN_W * Art.PLAY_H), prev: new Uint32Array(Art.SCREEN_W * Art.PLAY_H),
             img: null, sinkB: null, fresh: true, lastChanged: 0,
             w1: newWindow(), w5: newWindow()
@@ -280,35 +347,45 @@ Item {
     }
     function toggleMode() { setMode(renderMode === "A" ? "B" : "A") }
     function setPaused(p) { paused = !!p; if (g) g.acc = 0 }
+    /** A new run at the game's start level (R after a win, scripts); the recorder starts again. */
     function restart() {
         if (!g) return
+        var refocus = claimButton.activeFocus
         if (g.split) { g.game.restart(); g.world = g.game.w } else g.world = Sim.worldInit(g.levels, 0)
         g.ended = false; g.acc = 0; g.downFor = 0; retries = 0
         newBest = false
         keysTapped = ({})
+        newRun()
+        if (refocus) player.forceActiveFocus()
         syncState()
         canvas.requestPaint()
     }
-    /** Spend a life: a new life in the current level (arrival point; score, coins, collected items kept), or GAME OVER on the last one. */
-    function retryLevel() {
-        if (!g || holdingNow()) return
-        if (g.split) { if (!g.game.retry()) return; g.world = g.game.w } else Sim.worldRetry(g.levels, g.world)
+    /** Spend a life: a new life in the current level (arrival point; score, coins, collected items kept), or GAME OVER on the last one.
+     * True when it happened. Outside a step (inStep not true) it is recorded as 256 on the next step. */
+    function retryLevel(inStep) {
+        if (!g || holdingNow()) return false
+        if (g.split) { if (!g.game.retry()) return false; g.world = g.game.w } else Sim.worldRetry(g.levels, g.world)
+        if (inStep !== true) Replay.markNext(g.rec, Sim.IN_RETRY)
         g.ended = false; g.acc = 0; g.downFor = 0
         retries = g.world.retries
         keysTapped = ({})
         syncState()
         canvas.requestPaint()
+        return true
     }
-    /** Game over only: start again from level 1 (Sim.worldContinue 'start', the game's choice) or, for replays, in this level. */
-    function continueGame(mode) {
-        if (!g || holdingNow() || !g.world.s || g.world.s.status !== Sim.ST_GAMEOVER) return
-        if (g.split) { if (!g.game.continueGame(mode)) return; g.world = g.game.w } else Sim.worldContinue(g.levels, g.world, mode)
+    /** Game over only: start again from level 1 (Sim.worldContinue 'start', the game's choice) or, for replays, in this level.
+     * True when it happened. Outside a step (a key, a script) it is recorded as 1024 / 512 on the next step. */
+    function continueGame(mode, inStep) {
+        if (!g || holdingNow() || !g.world.s || g.world.s.status !== Sim.ST_GAMEOVER) return false
+        if (g.split) { if (!g.game.continueGame(mode)) return false; g.world = g.game.w } else Sim.worldContinue(g.levels, g.world, mode)
+        if (inStep !== true) Replay.markNext(g.rec, mode === "start" ? Sim.IN_START_OVER : Sim.IN_CONTINUE)
         g.ended = false; g.acc = 0; g.downFor = 0
         retries = g.world.retries
         if (mode === "start") newBest = false
         keysTapped = ({})
         syncState()
         canvas.requestPaint()
+        return true
     }
     function stepCount() { return g ? g.steps : 0 }
     /** "<level index> <worldHash>" (bundled pack) or "<level key> <simHash>" (split game). */
@@ -379,6 +456,7 @@ Item {
         else if (k === Qt.Key_P) setPaused(!paused)
         else if (k === Qt.Key_M) toggleMode()
         else if (k === Qt.Key_Escape) closeRequested()
+        else if ((k === Qt.Key_Return || k === Qt.Key_Enter) && finishView.visible) claim() // the finish screen's button
     }
     Keys.onReleased: function(event) {
         if (!isGameKey(event)) return
@@ -393,18 +471,25 @@ Item {
     function stepWith(input) {
         // retry before the next input, after retryFrames frames of showing DEAD / TIME UP (playtest.ts)
         // replay markers first (sim.ts): 512 / 1024 continue at game over, then 256 or DEAD / TIME UP spends a life
-        if ((input & Sim.IN_CONTINUE) && !holdingNow()) continueGame("level")
-        if ((input & Sim.IN_START_OVER) && !holdingNow()) continueGame("start")
+        var applied = 0 // the markers this step really applied: recorded with it (the automatic retry is a 256)
+        if ((input & Sim.IN_CONTINUE) && !holdingNow() && continueGame("level", true)) applied |= Sim.IN_CONTINUE
+        if ((input & Sim.IN_START_OVER) && !holdingNow() && continueGame("start", true)) applied |= Sim.IN_START_OVER
         var ws = g.world.s
-        if ((input & Sim.IN_RETRY) && !holdingNow()) retryLevel()
+        if ((input & Sim.IN_RETRY) && !holdingNow()) { if (retryLevel(true)) applied |= Sim.IN_RETRY }
         else if (autoRetry && ws && (ws.status === Sim.ST_DEAD || ws.status === Sim.ST_TIMEOUT) && !holdingNow()) {
             g.downFor = (g.downFor || 0) + 1
-            if (g.downFor >= retryFrames) retryLevel()
+            if (g.downFor >= retryFrames && retryLevel(true)) applied |= Sim.IN_RETRY
         }
         input = input & 255
-        if (g.split) { if (g.game.step(input)) g.steps++; return }
-        Sim.worldStep(g.levels, g.world, input)
-        g.steps++
+        if (g.split) { if (!g.game.step(input)) return; g.steps++ }
+        else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
+        recordStep(input | applied)
+    }
+    /** A step the engine took (split: g.game.step said yes): into the replay, until the run is won. */
+    function recordStep(v) {
+        if (g.won) return // after the win: steps change nothing and are not part of the run
+        Replay.record(g.rec, v)
+        if (g.world.s && g.world.s.status === Sim.ST_WON) finishRun()
     }
     function stepOnce() {
         if (!g || holdingNow()) return
@@ -834,9 +919,9 @@ Item {
             Text { anchors.horizontalCenter: parent.horizontalCenter; y: 222; text: player.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
-        // End of a run (playtest.ts): over the playfield
+        // End of a run (playtest.ts): over the playfield (a claimable win shows the finish screen instead)
         Rectangle {
-            visible: player.loaded && player.status !== 0
+            visible: player.loaded && player.status !== 0 && !finishView.visible
             y: 70; width: Art.SCREEN_W; height: 50
             color: Qt.rgba(0, 0, 0, 0.55)
             Text {
@@ -856,6 +941,90 @@ Item {
                                         : "LAST LIFE LOST")
                     : player.status === 5 ? ("SCORE " + player.score + " · JUMP OR R TO START AGAIN")
                     : ("SCORE " + player.score + " · BEST " + player.best + " · R start over · Esc close")
+            }
+        }
+
+        // The finish screen (docs/GAME-REPLAY.md §2): a won run of a v3 game opened from a root list. Time, chips,
+        // score and lives of the run, and the one claim it gets (Enter, a click, or Tab then Enter / Space).
+        Rectangle {
+            id: finishView
+            objectName: "lnsGameFinish"
+            visible: player.loaded && player.finish !== null && player.status === Sim.ST_WON && !player.selecting
+            x: 8; y: 12; width: Art.SCREEN_W - 16; height: Art.PLAY_H - 24
+            color: Qt.rgba(0, 0, 0, 0.75)
+            Accessible.role: Accessible.Pane
+            Accessible.name: "Game complete"
+            Column {
+                x: 12; y: 8
+                width: parent.width - 24
+                spacing: 3
+                Text {
+                    textFormat: Text.PlainText
+                    text: player.newBest ? "NEW BEST!" : "GAME COMPLETE"
+                    color: "#77ff77"; font.family: "Menlo"; font.pixelSize: 16
+                }
+                Item { width: 1; height: 2 }
+                Text { objectName: "lnsGameFinishTime"; textFormat: Text.PlainText; text: "TIME  " + (player.finish ? player.finish.time : ""); color: "#dddddd"; font.family: "Menlo"; font.pixelSize: 8 }
+                Text { objectName: "lnsGameFinishChips"; textFormat: Text.PlainText; text: "CHIPS " + (player.finish ? player.finish.coins : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+                Text { objectName: "lnsGameFinishScore"; textFormat: Text.PlainText; text: "SCORE " + (player.finish ? player.finish.score : 0); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+                Text { objectName: "lnsGameFinishLives"; textFormat: Text.PlainText; text: "LIVES " + (player.finish ? player.finish.lives : 0); color: "#7fe08a"; font.family: "Menlo"; font.pixelSize: 8 }
+                Item { width: 1; height: 4 }
+                Rectangle {
+                    id: claimButton
+                    objectName: "lnsGameClaim"
+                    readonly property bool canPress: player.claimReady && player.finish !== null && player.finish.replay !== ""
+                    width: claimLabel.implicitWidth + 16; height: 18
+                    color: "#2a2a44"
+                    border.width: 1
+                    border.color: activeFocus ? "#ffffff" : (canPress ? "#ffd25a" : "#333333")
+                    activeFocusOnTab: finishView.visible
+                    Accessible.role: Accessible.Button
+                    Accessible.name: claimLabel.text
+                    Accessible.description: player.claimMessage
+                    Accessible.focusable: finishView.visible
+                    Accessible.focused: activeFocus
+                    Accessible.onPressAction: player.claim()
+                    // game keys stay the player's (R start over, Esc close, ...): only Enter and Space press the button
+                    Keys.onShortcutOverride: function(event) { if (player.isGameKey(event)) event.accepted = true }
+                    Keys.onPressed: function(event) {
+                        if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Space) return
+                        event.accepted = true
+                        if (!event.isAutoRepeat) player.claim()
+                    }
+                    Text {
+                        id: claimLabel
+                        objectName: "lnsGameClaimLabel"
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: player.claimState === "sending" ? "Opening Logos Pioneers…" : "Claim your Finisher NFT"
+                        color: claimButton.canPress ? "#ffd25a" : "#888888"
+                        font.family: "Menlo"; font.pixelSize: 8
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: claimButton.canPress
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: player.claim()
+                    }
+                }
+                Text {
+                    objectName: "lnsGameClaimMessage"
+                    visible: player.claimMessage !== ""
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 4
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: player.claimMessage
+                    color: player.claimState === "sent" ? "#7fe08a" : (player.claimState === "failed" || player.claimState === "blocked") ? "#ff7777" : "#cccccc"
+                    font.family: "Menlo"; font.pixelSize: 8
+                }
+            }
+            Text {
+                x: 12; y: parent.height - 16
+                textFormat: Text.PlainText
+                text: (claimButton.canPress ? "ENTER CLAIMS · " : "") + "R START OVER · ESC CLOSE"
+                color: "#888888"; font.family: "Menlo"; font.pixelSize: 8
             }
         }
 

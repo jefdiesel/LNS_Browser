@@ -12,6 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
+    readonly property string browserVersion: "0.6.4" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []
@@ -29,7 +30,7 @@ Item {
     property bool gameTestOpen: false // the built-in game player is showing (a game opened as a page)
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
     property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
-    property var gamePage: null // { split, bytes, loader, title } of a game opened as a page
+    property var gamePage: null // { split, bytes, loader, artLoader, title, root, name } of a game opened as a page
 
     // Docked panels, drawers & popovers inside the Basecamp tab
     property bool findOpen: false
@@ -1382,13 +1383,28 @@ Item {
         if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
         // pinned now: levels and art resolve against the listing this page came from, never a newer one
         var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
+        var claimFrom = gameClaimSource(dl)
         showGamePlayer({
             split: kind === 1,
             bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), // downloads arrive as plain arrays
             title: name + " · " + (kind === 1 ? "levels fetched by name" : "one file"),
             loader: kind === 1 ? gameLevelLoaderFor(gameCtx) : null,
             artLoader: kind === 1 ? gameArtLoaderFor(gameCtx) : null, // split v3: art/<sha16>.hpk bundles
+            root: kind === 1 ? claimFrom.root : "",
+            name: kind === 1 ? claimFrom.name : "",
         })
+    }
+    /**
+     * What a Finisher claim names (docs/GAME-REPLAY.md): the CID of the lns-links/1 root list the game was opened from,
+     * and the LNS name of the tab. No CID ("" = no claim) for a manifest site or a root list that is the name's
+     * on-chain page: startBasecampDownload then fills rootCid with the file's own CID, or the manifest's.
+     */
+    function gameClaimSource(dl) {
+        var rootCid = (dl.fromLinks && activeRootList && dl.rootCid && dl.rootCid !== dl.cid) ? String(dl.rootCid) : ""
+        var t = null
+        for (var i = 0; i < tabs.length; i++) if (tabs[i].id === dl.tabId) { t = tabs[i]; break }
+        var name = (t && t.kind === "lns" && Logic.isValidName(String(t.host || ""))) ? String(t.host) : ""
+        return { root: rootCid, name: name }
     }
     /** A game opened as a page belongs to its navigation: a new one (reload, back, Home, a newer verified
      *  version) closes it, so a step never waits for a level whose fetch that navigation dropped. */
@@ -6224,6 +6240,28 @@ Item {
         }
     }
 
+    // ── The Finisher claim (docs/GAME-REPLAY.md §3) ───────────────────────────────────────
+    /** Hands a won run to `lez.game.finish` (Logos Pioneers stores the replay and claims); the answer goes back to the
+     *  player that asked, for the run that asked (a restart or a closed player drops it). */
+    function claimGameFinish(player, serial, replay) {
+        var answer = function(ok, message) {
+            if (gameTestLoader.item === player && player) player.claimAnswered(serial, ok, message)
+        }
+        if (!player || !player.finish) return
+        var text = String(replay || "")
+        if (text === "" || text.length > Logic.INTENT_MAX_STRING_CHARS) { answer(false, Logic.GAME_FINISH_TOO_LONG); return }
+        if (!bridgeReady || !logos.request) { answer(false, Logic.GAME_FINISH_NO_PROVIDER); return }
+        var params = Logic.gameFinishParams(player.gameRoot, player.finish.gameId, player.gameName, player.finish.title, text)
+        try {
+            logos.request(Logic.GAME_FINISH_INTENT, params, function(a, b, c) {
+                var r = Logic.gameFinishAnswer(a, b, c)
+                answer(r.ok, r.message)
+            })
+        } catch (e) {
+            answer(false, "Basecamp could not open Logos Pioneers: " + String(e && e.message ? e.message : e).slice(0, 200))
+        }
+    }
+
     // ── Publish & Settings ───────────────────────────────────────────────
     function handoffToNames(intentParams, summaryLabel) {
         lastDeepLink = Logic.buildPublishDeepLink(intentParams)
@@ -10072,6 +10110,12 @@ Item {
                             var gp = root.gamePage
                             if (root.gameTestRoute === "page" && gp) { // a game opened as a page
                                 item.title = gp.title
+                                // the Finisher claim: the pinned root list and name; Basecamp hands at most
+                                // INTENT_MAX_STRING_CHARS of one string to another app, under the spec's 256 KiB
+                                item.gameRoot = gp.root || ""
+                                item.gameName = gp.name || ""
+                                item.browserVersion = root.browserVersion
+                                item.claimMaxBytes = Math.min(item.claimMaxBytes, Logic.INTENT_MAX_STRING_CHARS)
                                 if (gp.split) { item.levelLoader = gp.loader; item.artLoader = gp.artLoader; item.artBytes = gp.bytes }
                                 else item.packBytes = gp.bytes
                             }
@@ -10083,6 +10127,8 @@ Item {
                         target: gameTestLoader.item
                         ignoreUnknownSignals: true
                         function onCloseRequested() { root.closeGameTest() }
+                        // a won run's Finisher claim: hand it to the app that provides lez.game.finish (Logos Pioneers)
+                        function onClaimRequested(serial, replay) { root.claimGameFinish(gameTestLoader.item, serial, replay) }
                         // remember the character picked in this game (cosmetic; core browser_state game_look)
                         function onLookPicked(key, look) {
                             var list = []
