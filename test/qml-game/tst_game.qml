@@ -336,6 +336,24 @@ Item {
             tryVerify(function() { return gp.loaded }, 5000)
             compare(gp.look, 9)
             compare(gp.selectIndex, 9)
+            // a click on a character chooses it, a second click (or one on the big figure) plays as it
+            verify(gp.selecting)
+            gp.selectClick(5 * 32 + 16, 170)
+            compare(gp.selectIndex, 5)
+            verify(gp.selecting, "one click chooses")
+            gp.selectClick(5 * 32 + 16, 170)
+            verify(!gp.selecting, "a second click plays")
+            compare(gp.look, 5)
+            gp.openSelect()
+            gp.selectClick(1 * 32 + 16, 170)
+            compare(gp.selectIndex, 1)
+            gp.selectClick(160, 90) // the big figure
+            verify(!gp.selecting)
+            compare(gp.look, 1)
+            gp.openSelect()
+            gp.selectClick(160, 230) // the hint line: nothing
+            verify(gp.selecting)
+            gp.pickLook(1)
             gp.selectOnStart = false
         }
 }

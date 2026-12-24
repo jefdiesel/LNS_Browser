@@ -290,5 +290,58 @@ Item {
             verify(findByName(p, "lnsGameEndLine").visible)
             p.destroy()
         }
+
+        function test_11_leaving_a_run_or_an_unclaimed_win_asks_first() {
+            var p = newPlayer({ gameRoot: top.root, gameName: "manings" })
+            var closes = 0
+            var cb = function() { closes++ }
+            p.closeRequested.connect(cb)
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Escape)
+            compare(closes, 1, "nothing played yet: Esc closes at once")
+            p.runInputs([2, 2, 2, 2, 2, 2])
+            keyClick(Qt.Key_Escape)
+            compare(closes, 1, "a run under way: not closed")
+            verify(p.leaveAsking && p.paused, "asks, paused")
+            verify(findByName(p, "lnsGameLeave").visible)
+            compare(findByName(p, "lnsGameLeaveWhy").text, "THIS RUN ENDS HERE")
+            var n = p.stepCount()
+            keyClick(Qt.Key_P)
+            verify(!p.leaveAsking && !p.paused, "P resumes")
+            compare(p.stepCount(), n, "the same run")
+            p.askLeave() // the x button
+            verify(p.leaveAsking)
+            mouseClick(findByName(p, "lnsGameLeaveResume"))
+            verify(!p.leaveAsking && !p.paused, "RESUME")
+            p.askLeave()
+            mouseClick(findByName(p, "lnsGameLeaveYes"))
+            compare(closes, 2, "LEAVE closes")
+            // an unclaimed win asks too, and says the win is lost
+            p.restart()
+            p.pickLook(0)
+            showcase(p)
+            verify(p.finish !== null)
+            p.forceActiveFocus()
+            keyClick(Qt.Key_Escape)
+            verify(p.leaveAsking)
+            compare(findByName(p, "lnsGameLeaveWhy").text, "THIS WIN CAN'T BE CLAIMED LATER")
+            keyClick(Qt.Key_Escape)
+            compare(closes, 3, "a second Esc leaves")
+            p.closeRequested.disconnect(cb)
+            p.destroy()
+        }
+
+        function test_12_the_select_says_a_finisher_can_be_claimed() {
+            var p = newPlayer({ gameRoot: top.root, selectOnStart: true })
+            if (!p.selecting) p.openSelect()
+            if (p.lookNames.length >= 2) {
+                verify(findByName(p, "lnsGameSelectFinisher").visible, "opened by name: the Finisher line")
+                compare(findByName(p, "lnsGameSelectFinisher").text, "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE")
+            }
+            p.destroy()
+            var q = newPlayer({ gameRoot: "", selectOnStart: true })
+            verify(!findByName(q, "lnsGameSelectFinisher").visible, "no root list: no line")
+            q.destroy()
+        }
     }
 }

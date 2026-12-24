@@ -670,10 +670,21 @@ function frame(t) {
 
 // ------------------------------------------------------------------ drawing
 
+/** The height the page's other rows take (status, key line, touch buttons) and main's 8 px gaps, in CSS px. */
+function controlsHeight() {
+    let h = 0
+    for (const el of main.children) {
+        if (el === view) continue
+        const r = el.getBoundingClientRect()
+        if (r.height > 0) h += r.height + 8
+    }
+    return h
+}
 function fit() {
     const dpr = window.devicePixelRatio || 1
     const box = main.getBoundingClientRect()
-    const avW = Math.max(1, box.width) * dpr, avH = Math.max(1, window.innerHeight - 8) * dpr
+    // the canvas leaves room for the touch row and key line (a landscape phone scrolled to reach the buttons)
+    const avW = Math.max(1, box.width) * dpr, avH = Math.max(1, window.innerHeight - 8 - controlsHeight()) * dpr
     const k = Math.max(1, Math.floor(Math.min(avW / W, avH / H)))
     if (k !== p.k || view.width !== W * k) {
         p.k = k
@@ -730,7 +741,7 @@ function draw() {
         else text("LOADING…", W / 2, 110, 10, "#dddddd", { align: "center" })
         return
     }
-    if (p.selecting && p.loaded) { drawSelect(); return }
+    if (p.selecting && p.loaded) { drawSelect(); if (framedAndBlurred()) drawClickToPlay(); return }
     if (g.world.s) ctx.drawImage(pf, 0, 0, W * k, PH * k)
     drawHud()
     if (!p.loaded) { text("LOADING…", W / 2, 90, 10, "#dddddd", { align: "center" }); return }
@@ -767,7 +778,21 @@ function draw() {
         box(4, 4, W - 8, 14, "rgba(0,0,0,0.7)")
         text(p.soundNotice, W / 2, 7, 7, "#ffffff", { align: "center" })
     }
+    if (framedAndBlurred()) drawClickToPlay()
 }
+/** In another page's frame (nameswallet.app) the keys go to that page until the game is clicked: say so. */
+function framedAndBlurred() {
+    let framed = false
+    try { framed = window.self !== window.top } catch (e) { framed = true }
+    return framed && !document.hasFocus()
+}
+function drawClickToPlay() {
+    box(W / 2 - 70, H - 34, 140, 20, "rgba(0,0,0,0.85)")
+    text(matchMedia("(pointer: coarse)").matches ? "TAP TO PLAY" : "CLICK TO PLAY", W / 2, H - 29, 10, "#ffd25a", { align: "center", bold: true })
+}
+window.addEventListener("focus", function() { dirty = true })
+window.addEventListener("blur", function() { dirty = true })
+view.addEventListener("pointerdown", function() { if (!document.hasFocus()) window.focus() })
 
 function drawHud() {
     box(0, PH, W, HH, "#111111")

@@ -9204,6 +9204,9 @@ export function intentErrorText(code, what) {
 // ── The Finisher claim: `lez.game.finish` v1 (docs/GAME-REPLAY.md §3) ─────────────────────
 export const GAME_FINISH_INTENT = "lez.game.finish";
 export const GAME_FINISH_NO_PROVIDER = "To claim, install or update Logos Pioneers (0.7.2 or later)";
+/** The game card's line before a run: a game opened by its LNS name can end in a Finisher claim (quorum 2026-12-24:
+ *  no one knew of it before winning). "if this game offers one": the referee keeps its own list of games. */
+export const GAME_FINISHER_CARD_LINE = "Win every level to claim a Finisher NFT, if this game offers one. Claiming needs Logos Pioneers 0.7.2 or later.";
 export const GAME_FINISH_TOO_LONG = "Run too long to claim";
 
 /** The intent's params, all strings (Basecamp refuses integers from QML). */

@@ -43,16 +43,16 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000, b
     btns[code] = { dataset: { key: code }, classList: { add() {}, remove() {} }, setPointerCapture() {}, addEventListener: (n, f) => { on[n] = f },
       tap: () => { for (const n of ["pointerdown", "pointerup"]) on[n]({ pointerId: 1, preventDefault() {} }) } }
   }
-  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d })
+  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d, addEventListener() {} })
   const dataset = { art: "/game.hpk" }
   if (pinned) dataset.files = JSON.stringify(pinned)
-  const els = { "lns-game": { dataset, getBoundingClientRect: () => ({ width: 960 }) }, "lns-game-screen": canvas(), "lns-game-status": { textContent: "" } }
+  const els = { "lns-game": { dataset, children: [], getBoundingClientRect: () => ({ width: 960 }) }, "lns-game-screen": canvas(), "lns-game-status": { textContent: "" } }
   const store = {}
   globalThis.window = globalThis
   globalThis.devicePixelRatio = 1
   globalThis.innerHeight = 800
   globalThis.addEventListener = (n, f) => { (listeners[n] = listeners[n] || []).push(f) }
-  globalThis.document = { getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => Object.values(btns), addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
+  globalThis.document = { hasFocus: () => true, getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => Object.values(btns), addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
   globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v) } }
   globalThis.__raf = []
   globalThis.requestAnimationFrame = (cb) => { globalThis.__raf.push(cb) }

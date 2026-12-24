@@ -8,7 +8,8 @@ main { min-height: 100%; display: flex; flex-direction: column; align-items: cen
 .lns-game-keys { margin: 0; color: #888; font-size: 12px; text-align: center; padding: 0 12px; }
 .lns-game-keys a { color: #bbb; }
 .lns-game-touch { display: none; width: 100%; max-width: 640px; justify-content: space-between; padding: 0 12px 12px; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
-.lns-game-touch div { display: flex; gap: 12px; }
-.lns-game-touch button { width: 72px; height: 72px; border-radius: 36px; border: 2px solid #555; background: #1b1b1b; color: #eee; font: bold 18px Menlo, monospace; touch-action: none; }
+.lns-game-touch div { display: flex; gap: 8px; }
+/* five buttons fit a 320 px phone (72 px each needed 420 px: Jump fell off the right edge) */
+.lns-game-touch button { width: clamp(48px, 16vw, 72px); height: clamp(48px, 16vw, 72px); border-radius: 50%; border: 2px solid #555; background: #1b1b1b; color: #eee; font: bold 18px Menlo, monospace; touch-action: none; }
 .lns-game-touch button.down { background: #3a3a3a; border-color: #999; }
 @media (pointer: coarse) { .lns-game-touch { display: flex; } .lns-game-keys .kb { display: none; } }

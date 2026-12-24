@@ -135,6 +135,8 @@ Item {
     property string claimMessage: ""        // the plain line under the button
     // A claim that failed (no Logos Pioneers yet, a cancel, a refusal) can be tried again; only a sent claim ends it.
     readonly property bool claimReady: finish !== null && (claimState === "" || claimState === "failed")
+    // "Leave this game?" (x or Esc while a run or an unclaimed win is at stake): quorum 2026-12-24, one tap lost the run
+    property bool leaveAsking: false
     signal claimRequested(int serial, string replay)
     /** A claim may be offered: a split v3 game with a game id, opened from a root list. */
     function canClaim() {
@@ -146,6 +148,7 @@ Item {
         if (g && g.split) g.diverged0 = g.game.stats.divergedSteps
         runSerial++
         pickupTitle = ""; pickupSub = ""
+        leaveAsking = false
         finish = null
         claimState = ""
         claimMessage = ""
@@ -216,6 +219,46 @@ Item {
         selectCanvas.requestPaint()
     }
     function closeSelect() { if (selecting && selectMidRun) { selecting = false; if (g) g.fresh = true } }
+    /** A click on the character select (screen coordinates): a character chooses it, the chosen one (or the big
+     *  figure above) plays as it. */
+    function selectClick(x, y) {
+        if (!selecting || !g || !g.pack || !g.pack.looks) return
+        forceActiveFocus()
+        var n = g.pack.looks.list.length
+        if (!n) return
+        if (y >= 146 && y < 200) {
+            var cell = Math.floor(Art.SCREEN_W / n), x0 = Math.floor((Art.SCREEN_W - cell * n) / 2)
+            var i = Math.floor((x - x0) / cell)
+            if (i < 0 || i >= n) return
+            if (i === selectIndex) pickLook(i)
+            else { selectIndex = i; selectCanvas.requestPaint() }
+            return
+        }
+        if (y >= 30 && y < 140) pickLook(selectIndex)
+    }
+    /** Something is lost if the player closes now: a run under way, or a win not yet claimed. */
+    function runAtStake() {
+        if (!loaded || !g) return false
+        // a claim handed to Logos Pioneers ("sending") goes on without the player
+        if (finish !== null && status === Sim.ST_WON) return claimState === "" || claimState === "failed"
+        if (selecting && !selectMidRun) return false
+        var s = g.world && g.world.s
+        var played = !!s && ((s.frame | 0) > 0 || (levelIndex | 0) > 0) // a fresh start (or R) has nothing to lose
+        return played && (status === Sim.ST_PLAYING || status === Sim.ST_DEAD || status === Sim.ST_TIMEOUT)
+    }
+    /** x or Esc: closes at once when nothing is at stake, else pauses and asks. */
+    function askLeave() {
+        if (leaveAsking) { answerLeave(true); return }
+        if (!runAtStake()) { closeRequested(); return }
+        if (!paused) setPaused(true)
+        leaveAsking = true
+    }
+    function answerLeave(leave) {
+        if (!leaveAsking) return
+        leaveAsking = false
+        if (leave) closeRequested()
+        else { setPaused(false); forceActiveFocus() }
+    }
     function moveSelect(d) {
         var n = lookNames.length
         if (!n) return
@@ -463,13 +506,19 @@ Item {
         if (!isGameKey(event)) return
         event.accepted = true
         var k = event.key
+        if (leaveAsking) {
+            if (event.isAutoRepeat) return
+            if (k === Qt.Key_Escape || k === Qt.Key_Return || k === Qt.Key_Enter) answerLeave(true)
+            else if (k === Qt.Key_P || k === Qt.Key_C) answerLeave(false)
+            return
+        }
         if (selecting) {
             if (k === Qt.Key_Left || k === Qt.Key_A) moveSelect(-1)
             else if (k === Qt.Key_Right || k === Qt.Key_D) moveSelect(1)
             else if (event.isAutoRepeat) return
             else if ((keyBit(k) & Sim.IN_JUMP) || k === Qt.Key_Return || k === Qt.Key_Enter) pickLook(selectIndex)
             else if (k === Qt.Key_C) closeSelect()
-            else if (k === Qt.Key_Escape) { if (selectMidRun) closeSelect(); else closeRequested() }
+            else if (k === Qt.Key_Escape) { if (selectMidRun) closeSelect(); else askLeave() }
             return
         }
         if (event.isAutoRepeat) return
@@ -484,7 +533,7 @@ Item {
         }
         else if (k === Qt.Key_P) setPaused(!paused)
         else if (k === Qt.Key_M) toggleMode()
-        else if (k === Qt.Key_Escape) closeRequested()
+        else if (k === Qt.Key_Escape) askLeave()
         else if ((k === Qt.Key_Return || k === Qt.Key_Enter) && finishView.visible) claim() // the finish screen's button
     }
     Keys.onReleased: function(event) {
@@ -866,7 +915,8 @@ Item {
 
     MouseArea {
         anchors.fill: parent
-        onPressed: { player.forceActiveFocus(); if (player.pausedByHost) player.setPaused(false) }
+        // a click plays on after any pause (P, or Basecamp / another tab in front), as the banner says
+        onPressed: { player.forceActiveFocus(); if (player.paused && !player.leaveAsking && !player.selecting) player.setPaused(false) }
     }
 
     // The device screen, scaled by a whole number around its centre.
@@ -943,6 +993,7 @@ Item {
                 renderTarget: Canvas.Image; renderStrategy: Canvas.Cooperative
                 onPaint: player.paintSelect()
             }
+            MouseArea { objectName: "lnsGameSelectArea"; anchors.fill: parent; onClicked: function(mouse) { player.selectClick(mouse.x, mouse.y) } }
             Text { anchors.horizontalCenter: parent.horizontalCenter; y: 12; text: "PICK YOUR CHARACTER"; color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 12; font.bold: true }
             Text {
                 objectName: "lnsGameSelectName"
@@ -952,8 +1003,13 @@ Item {
             }
             // the real keys (Space, Up, W, Z or X jump; Enter too): "jump" alone did not say which key that is
             Text { objectName: "lnsGameSelectHint"; anchors.horizontalCenter: parent.horizontalCenter; y: 222; textFormat: Text.PlainText
-                text: player.selectMidRun ? "← → CHOOSE · SPACE OR ENTER PICKS · C BACK" : "← → CHOOSE · SPACE OR ENTER TO PLAY"
+                text: player.selectMidRun ? "← → OR CLICK · SPACE, ENTER OR CLICK AGAIN PICKS · C BACK" : "← → OR CLICK TO CHOOSE · SPACE, ENTER OR CLICK AGAIN TO PLAY"
                 color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
+            // a game opened by its LNS name can end in a Finisher claim (the finish screen): say so before the run
+            Text { objectName: "lnsGameSelectFinisher"; anchors.horizontalCenter: parent.horizontalCenter; y: 206; textFormat: Text.PlainText
+                visible: player.gameRoot !== "" && !player.selectMidRun
+                text: "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE"
+                color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
         // End of a run (playtest.ts): over the playfield (a claimable win shows the finish screen instead)
@@ -1095,15 +1151,50 @@ Item {
             objectName: "lnsGamePausedBox"
             visible: player.paused && player.loaded && (player.status === Sim.ST_PLAYING || player.status === Sim.ST_DEAD || player.status === Sim.ST_TIMEOUT)
             anchors.centerIn: parent
-            width: Math.max(80, pausedText.implicitWidth + 16); height: 20; color: Qt.rgba(0, 0, 0, 0.6)
+            width: Math.max(80, pausedText.implicitWidth + 16); height: 20; color: Qt.rgba(0, 0, 0, 0.88)
             Text {
                 id: pausedText
                 objectName: "lnsGamePaused"
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: player.pausedByHost ? "PAUSED · P OR CLICK TO PLAY" : "PAUSED"
+                text: "PAUSED · P OR CLICK TO PLAY"
                 color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10
             }
+        }
+
+        // "Leave this game?" (askLeave): over everything on the screen, paused
+        Rectangle {
+            objectName: "lnsGameLeave"
+            visible: player.leaveAsking
+            anchors.centerIn: parent
+            width: 220; height: 92; radius: 2
+            color: "#0d0d18"; border.color: "#ffd25a"; border.width: 1
+            MouseArea { anchors.fill: parent } // clicks here never reach the game
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 8; text: "LEAVE THIS GAME?"; color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 12; font.bold: true }
+            Text {
+                objectName: "lnsGameLeaveWhy"
+                anchors.horizontalCenter: parent.horizontalCenter; y: 26; textFormat: Text.PlainText
+                text: player.finish !== null ? "THIS WIN CAN'T BE CLAIMED LATER" : "THIS RUN ENDS HERE"
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 8
+            }
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter; y: 44; spacing: 10
+                Rectangle {
+                    objectName: "lnsGameLeaveResume"
+                    width: 90; height: 22; radius: 2; color: resumeArea.containsMouse ? "#3a3a5a" : "#2a2a44"; border.color: "#9a9ab0"; border.width: 1
+                    Accessible.role: Accessible.Button; Accessible.name: "Resume the game"
+                    Text { anchors.centerIn: parent; text: "RESUME"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9; font.bold: true }
+                    MouseArea { id: resumeArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.answerLeave(false) }
+                }
+                Rectangle {
+                    objectName: "lnsGameLeaveYes"
+                    width: 90; height: 22; radius: 2; color: leaveArea.containsMouse ? "#6a2a2a" : "#4a1f1f"; border.color: "#ff7777"; border.width: 1
+                    Accessible.role: Accessible.Button; Accessible.name: "Leave the game"
+                    Text { anchors.centerIn: parent; text: "LEAVE"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9; font.bold: true }
+                    MouseArea { id: leaveArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.answerLeave(true) }
+                }
+            }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 74; text: "ESC OR ENTER LEAVES · P RESUMES"; color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
         // Split game: a step is waiting for the level an exit leads to (nothing steps, the frame stays).
@@ -1188,7 +1279,7 @@ Item {
         Accessible.role: Accessible.Button
         Accessible.name: "Close game"
         Text { anchors.centerIn: parent; text: "✕"; color: "#ffffff"; font.pixelSize: 14 }
-        MouseArea { id: closeArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.closeRequested() }
+        MouseArea { id: closeArea; anchors.fill: parent; hoverEnabled: true; onClicked: player.askLeave() }
     }
 
     // Load error

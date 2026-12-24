@@ -28,6 +28,9 @@ Item {
     property string notice: ""
     property var downloadBanner: null
     property bool gameTestOpen: false // the built-in game player is showing (a game opened as a page)
+    // Another browser tab is in front of the game's tab: the player is kept, paused and hidden, and shows again
+    // (still paused) when its tab is back. Before 0.6.6 a tab switch closed it and the run was lost (quorum 2026-12-24).
+    property bool gameOffTab: false
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
     property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
     property var gamePage: null // { split, bytes, loader, artLoader, title, root, name } of a game opened as a page
@@ -386,7 +389,12 @@ Item {
         return Logic.hasActiveDownloadsInRegistry(activeDownloads)
     }
 
+    property var gameFetches: ({}) // game files being fetched: id -> answer once (fetchGameFile)
+    property int gameFetchSeq: 0
     function resetActiveNavigationState() {
+        var dropped = gameFetches
+        gameFetches = ({})
+        Qt.callLater(function() { for (var k in dropped) dropped[k]("another page started loading; the file is fetched again when needed") })
         downloadSweepTimer.stop()
         cssWaitTimer.stop()
         storageRetryTimer.stop()
@@ -975,6 +983,13 @@ Item {
         tabs = copy
     }
 
+    /** A download or asset task is still wanted: it belongs to the navigation in progress, or (game files, `game`)
+     *  to the game that still plays over its tab's page, also while another tab is in front (gameOffTab). */
+    function navLive(o) {
+        if (!o) return false
+        if (o.tabId === activeNavTabId && o.navSeq === activeNavSeq) return true
+        return !!(o.game && gameTestOpen && gamePage && gamePage.tabId === o.tabId && gamePage.navSeq === o.navSeq)
+    }
     function findTabIndexById(tabId) {
         for (var i = 0; i < tabs.length; i++) {
             if (tabs[i] && tabs[i].id === tabId) return i
@@ -1000,7 +1015,7 @@ Item {
     }
 
     function focusActiveViewport() {
-        if (gameTestOpen && gameTestLoader.item) { gameTestLoader.item.forceActiveFocus(); return }
+        if (gameTestOpen && !gameOffTab && gameTestLoader.item) { gameTestLoader.item.forceActiveFocus(); return }
         if (readingPageView && readingPageView.visible) {
             readingPageView.focusViewport()
         } else if (staticPageView && staticPageView.visible) {
@@ -1217,7 +1232,7 @@ Item {
     }
 
     function showHomeInActiveTab(recordHistory) {
-        gameTestOpen = false
+        closeGameOn(activeTab ? activeTab.id : null)
         closeAllPopups()
         historyClearConfirm = false
         if (!activeTab) {
@@ -1284,14 +1299,14 @@ Item {
             resolveRetryTimer.stop()
             pendingResolve = null
             resetActiveNavigationState()
-            closePageGame()
+            closePageGame(t.id)
             activeNavSeq = nextSeq
         }
         return nextSeq
     }
 
     function showHistoryPageInActiveTab(recordHistory) {
-        gameTestOpen = false
+        closeGameOn(activeTab ? activeTab.id : null)
         closeAllPopups()
         historyClearConfirm = false
         settingsOpen = false
@@ -1386,16 +1401,16 @@ Item {
         var unlisted = kind === 1 && current && !activeManifest && !activeRootList
         var playable = kind === 0 || (kind === 1 && !unlisted)
         var folderTitle = Logic.sanitizeDisplayText(String(dl.folderTitle || ""), 200)
+        var claimFrom = gameClaimSource(dl)
         attachFallbackCardPage(dl.tabId, dl.navSeq, {
             cid: dl.cid, sha256: sha, filename: name, mime: "application/octet-stream",
             source: source, path: dl.path || "/", size: bytes.length,
             reason: unlisted ? "A game, opened by its own CID: its levels and art can't be found from here. Open the game's own address to play it." : gameCardReason(kind),
-            title: folderTitle, game: { kind: kind, playable: playable },
+            title: folderTitle, game: { kind: kind, playable: playable, claimable: playable && kind === 1 && claimFrom.root !== "" },
         }, Object.assign({}, meta, { title: folderTitle || name }), siteInfoObj)
         if (!playable || !current) return
         // pinned now: levels and art resolve against the listing this page came from, never a newer one
         var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
-        var claimFrom = gameClaimSource(dl)
         showGamePlayer({
             tabId: dl.tabId, navSeq: dl.navSeq,
             split: kind === 1,
@@ -1441,7 +1456,7 @@ Item {
         navigateInActiveTab(t.url, false)
         return true
     }
-    onGameTestOpenChanged: if (gameTestOpen) gamePlayOpening = false
+    onGameTestOpenChanged: { if (gameTestOpen) gamePlayOpening = false; else gameOffTab = false }
     /**
      * What a Finisher claim names (docs/GAME-REPLAY.md): the CID of the lns-links/1 root list the game was opened from,
      * and the LNS name of the tab. No CID ("" = no claim) for a manifest site or a root list that is the name's
@@ -1456,13 +1471,26 @@ Item {
     }
     /** A game opened as a page belongs to its navigation: a new one (reload, back, Home, a newer verified
      *  version) closes it, so a step never waits for a level whose fetch that navigation dropped. */
-    function closePageGame() {
-        if (gameTestOpen && gameTestRoute === "page") gameTestOpen = false
+    function closePageGame(tabId) {
+        if (gameTestOpen && gameTestRoute === "page" && (tabId === undefined || !gamePage || gamePage.tabId === tabId)) gameTestOpen = false
     }
-    /** The game plays over its own tab only: once another tab is in front (switched to, or the game's tab closed), it closes. */
+    /** A navigation in tab `tabId` (null: unknown) closes the game only if it plays over that tab: a game kept behind
+     *  another tab (gameOffTab) stays. */
+    function closeGameOn(tabId) {
+        if (!gameTestOpen) return
+        if (tabId !== null && tabId !== undefined && gamePage && gameTestRoute === "page" && gamePage.tabId !== tabId) return
+        gameTestOpen = false
+    }
+    /** The game plays over its own tab. Another tab in front: kept, paused (as when Basecamp goes to the back) and
+     *  hidden; its tab in front again: shown, still paused. Its tab closed: it closes. */
     function closeGameOffItsTab() {
         if (!gameTestOpen || !gamePage) return
-        if (!activeTab || activeTab.id !== gamePage.tabId) gameTestOpen = false
+        if (findTabIndexById(gamePage.tabId) === -1) { gameTestOpen = false; return }
+        var off = !activeTab || activeTab.id !== gamePage.tabId
+        if (off === gameOffTab) return
+        if (off && gameTestLoader.item) gameTestLoader.item.hostPause()
+        gameOffTab = off
+        Qt.callLater(focusActiveViewport)
     }
     function showGamePlayer(spec) {
         closeAllPopups()
@@ -1498,24 +1526,32 @@ Item {
         }
     }
     function fetchGameFile(ctx, relName, kind, taskKey, done) {
-        if (ctx.tabId !== root.activeNavTabId || ctx.navSeq !== root.activeNavSeq) { done("the page has changed"); return }
+        // the game's own page, also while another tab is in front (navLive): its tab navigating closes the game
+        var live = (ctx.tabId === root.activeNavTabId && ctx.navSeq === root.activeNavSeq)
+            || navLive({ game: true, tabId: ctx.tabId, navSeq: ctx.navSeq })
+        if (!live) { done("the page has changed"); return }
+        // answered once; a navigation in another tab drops the downloads in flight (resetActiveNavigationState), so
+        // it answers these with a failure and the player fetches the file again when it is needed
+        var fid = ++gameFetchSeq, answered = false
+        var finish = function(r) { if (answered) return; answered = true; delete gameFetches[fid]; done(r) }
+        gameFetches[fid] = finish
         var rel = Logic.resolveRelativeSitePath(relName, ctx.path)
-        if (!rel) { done("no path for " + relName); return }
+        if (!rel) { finish("no path for " + relName); return }
         var task = {
-            kind: kind, key: taskKey, srcCid: "", srcPath: rel, tabId: ctx.tabId, navSeq: ctx.navSeq,
-            onBytes: function(b) { done(b) },
-            onFail: function(why) { done(why) }
+            kind: kind, key: taskKey, srcCid: "", srcPath: rel, tabId: ctx.tabId, navSeq: ctx.navSeq, game: true,
+            onBytes: function(b) { finish(b) },
+            onFail: function(why) { finish(why) }
         }
         if (ctx.manifest && ctx.manifest.files) {
             var e = Logic.safeMapGet(ctx.manifest.files, rel)
-            if (!e || !e.cid) { done(rel + " is not in this site's manifest"); return }
-            if (!Logic.isEntryPinOk(e.cid, e.sha256)) { done(rel + " has no pinned SHA-256 hash"); return }
+            if (!e || !e.cid) { finish(rel + " is not in this site's manifest"); return }
+            if (!Logic.isEntryPinOk(e.cid, e.sha256)) { finish(rel + " has no pinned SHA-256 hash"); return }
             startAssetCidDownload(task, e.cid, e.sha256 || "")
             return
         }
         if (ctx.rootList) {
             var norm = Logic.normalizePath(rel)
-            if (!norm.ok) { done("no path for " + relName); return }
+            if (!norm.ok) { finish("no path for " + relName); return }
             task.segments = norm.segments
             task.trailingSlash = false
             task.stepIndex = 0
@@ -1523,7 +1559,7 @@ Item {
             stepAssetResolveTask(task, ctx.rootList)
             return
         }
-        done("this game was opened without its site listing, so its files cannot be found")
+        finish("this game was opened without its site listing, so its files cannot be found")
     }
 
     function navigateInActiveTab(rawUrl, recordHistory) {
@@ -1540,8 +1576,8 @@ Item {
             problem = parsed.error // a refused address: the page and its running game stay
             return
         }
-        gameTestOpen = false // the navigation really starts: it closes the game
         var t = activeTab
+        closeGameOn(t.id) // the navigation really starts: it closes this tab's game (one kept behind another tab stays)
         var nextSeq = t.navSeq + 1
         var initialTitle = parsed.kind === "lns" ? parsed.name : Logic.shortHash(parsed.cid, 10, 6)
         var initialName = parsed.kind === "lns" ? parsed.name : ""
@@ -1647,7 +1683,7 @@ Item {
     function runFind() {
         var q = findQuery.trim()
         // a game, a file card, a PDF or a new tab: say so plainly instead of nothing
-        var noText = Logic.findStatusWithoutText(activeTab, q, gameTestOpen && gameTestRoute === "page")
+        var noText = Logic.findStatusWithoutText(activeTab, q, gameTestOpen && !gameOffTab && gameTestRoute === "page")
         if (noText !== null) {
             findStatus = noText
             return
@@ -3015,7 +3051,7 @@ Item {
         resolveRetryTimer.stop()
         pendingResolve = null
         resetActiveNavigationState()
-        closePageGame()
+        closePageGame(tabId)
         activeNavTabId = tabId
         activeNavSeq = navSeq
         readerSiteBase = parsed.siteBase
@@ -3903,7 +3939,7 @@ Item {
         replaceTabAt(idx, updated)
         if (activeNavTabId === tabId) {
             resetActiveNavigationState()
-            closePageGame()
+            closePageGame(tabId)
             activeNavSeq = updated.navSeq
         }
         return updated.navSeq
@@ -3952,7 +3988,7 @@ Item {
 
     function handleStorageFetchFailure(dl, rawErrorDetail) {
         if (!dl) return
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (!navLive(dl)) return
         var detail = String(rawErrorDetail || "Storage fetch failed")
         if (dl.bgUpdate) {
             handleBackgroundUpdateFailure(dl, detail, false)
@@ -4421,7 +4457,7 @@ Item {
     // the page itself (already labelled DIRECT); never while Mix works or Only fetch privately is on.
     function runPendingPrewarm() {
         var pw = pendingPrewarm
-        if (!pw || pw.tabId !== root.activeNavTabId || pw.navSeq !== root.activeNavSeq) return
+        if (!pw || !navLive(pw)) return
         if (!Logic.shouldPrewarm(mixRouteState, Date.now(), privateOnlyFetch, storageBackend)) return
         pendingPrewarm = null
         for (var i = 0; i < pw.lists.length; i++) {
@@ -4546,7 +4582,7 @@ Item {
         // Security (Finding 11): never advertised; private (Mix) unless the route fell back to direct.
         var isPriv = dl.route === "private" ? "true" : "false"
         callCore("lns_browser_core", "storage_download_chunks", [dl.cid, "false", "65536", isPriv, "false"], function() {}, function(err) {
-            if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+            if (!navLive(dl)) return
             var failedDl = Logic.removeActiveDownload(activeDownloads, dlId) || dl
             if (!hasActiveDownloads()) downloadSweepTimer.stop()
             if (fallBackToDirect(failedDl, err, false)) return
@@ -4566,7 +4602,7 @@ Item {
     function fallBackToDirect(dl, detail, inFlight) {
         if (!dl || dl.route !== "private" || privateOnlyFetch) return false
         if (!Logic.isRouteFailureDetail(detail)) return false
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return false
+        if (!navLive(dl)) return false
         markMixDown(String(detail || ""))
         if (inFlight) {
             var sid = String(dl.sessionId || dl.cid)
@@ -4634,6 +4670,7 @@ Item {
         var dl = {
             tabId: tabId,
             navSeq: navSeq,
+            game: !!(extra.game || (extra.task && extra.task.game)), // a game file: kept while its game plays (navLive)
             cid: cid,
             isLezCid: isLezCid,
             source: isLezCid ? "LEZ" : "Logos Storage",
@@ -4868,7 +4905,7 @@ Item {
     }
 
     function finishVerifiedBinaryAssetViaCore(dl) {
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (!navLive(dl)) return
         var expSha = String(dl.expectedSha256 || "").trim().toLowerCase()
         var rawWaiters = (dl.waiters && dl.waiters.length > 0)
             ? dl.waiters
@@ -4890,7 +4927,7 @@ Item {
         // image dimension check, and font SFNT name-table isolation to Rust so large binary
         // assets never block the Qt GUI thread in pure JS.
         callCore("lns_browser_core", "cache_put_verified_chunks", [JSON.stringify(dl.chunks), expSha, dl.assetKind], function(res) {
-            if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+            if (!navLive(dl)) return
             if (!res || !res.file_url || String(res.file_url).indexOf("file://") !== 0 || String(res.sha256 || "").toLowerCase() !== expSha) {
                 noteSkippedUnverifiedAsset(dl.tabId, dl.navSeq)
                 failAssetDownloadWaiters(dl)
@@ -4929,7 +4966,7 @@ Item {
     }
 
     function finishBasecampDownload(dl) {
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (!navLive(dl)) return
         if (dl.route) {
             if (dl.bgUpdate) dl.bgUpdate.fetchRoute = Logic.mergeFetchRoute(dl.bgUpdate.fetchRoute, dl.route)
             else noteFetchRoute(dl.tabId, dl.navSeq, dl.route)
@@ -4976,7 +5013,7 @@ Item {
     }
 
     function finishBasecampDownloadBytes(dl, allBytes, fromDiskCache) {
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+        if (!navLive(dl)) return
         if (dl.bgUpdate && dl.bgUpdate !== root.activeBgUpdate) return
         if (!allBytes || allBytes.length === 0) {
             if (dl.purpose === "asset") {
@@ -5165,7 +5202,7 @@ Item {
             var imgWrapHtml = "<!doctype html><html><head><title>" + escImgTitle + "</title><style>body{margin:0;padding:24px;text-align:center;}img{max-width:100%;height:auto;}</style></head><body><img src=\"cid://" + dl.cid + "\" alt=\"" + escImgTitle + "\"></body></html>"
             var imgB64 = Logic.bytesToBase64(allBytes)
             callCore("lns_browser_core", "cache_put_verified", ["", imgB64, actualHash, "image"], function(cRes) {
-                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                if (!navLive(dl)) return
                 var imgMap = Logic.createSafeMap()
                 if (cRes && cRes.file_url && String(cRes.file_url).indexOf("file://") === 0) {
                     Logic.safeMapSet(imgMap, "cid://" + dl.cid, {
@@ -5179,7 +5216,7 @@ Item {
                     imageDataMap: imgMap,
                 }), readerSiteInfo)
             }, function(errMsg) {
-                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                if (!navLive(dl)) return
                 dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", errMsg || "Could not cache image", isLezCid ? { isLezChunk: true } : null)
             }, 15000)
             return
@@ -5194,7 +5231,7 @@ Item {
             var escSvgTitle = Logic.escapeHtml(svgTitle)
             var svgWrapHtml = "<!doctype html><html><head><title>" + escSvgTitle + "</title><style>body{margin:0;padding:24px;text-align:center;}</style></head><body><img src=\"cid://" + dl.cid + "\" alt=\"" + escSvgTitle + "\"></body></html>"
             var finishSvg = function(svgPatch) {
-                if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+                if (!navLive(dl)) return
                 if (!svgPatch || svgPatch.kind !== "svg" || Logic.toArray(svgPatch.ops).length === 0) {
                     dispatchStorageError(dl.tabId, dl.navSeq, dl.cid, dl.path || "/", "SVG contains unsafe or unsupported content", isLezCid ? { isLezChunk: true } : null)
                     return
@@ -5538,7 +5575,7 @@ Item {
     }
 
     function startPrefetchTask(task) {
-        if (!task || task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+        if (!task || !navLive(task)) {
             completePrefetchTask(task)
             return
         }
@@ -5580,7 +5617,7 @@ Item {
     }
 
     function stepAssetResolveTask(task, list) {
-        if (!task || task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+        if (!task || !navLive(task)) {
             completePrefetchTask(task)
             return
         }
@@ -5623,6 +5660,7 @@ Item {
             startBasecampDownload(task.tabId, task.navSeq, step.cid, step.sha256 || "", readerSiteBase, "/" + task.segments.join("/"), null, false, {
                 purpose: "asset_dir",
                 dirWaitKey: waitKey,
+                game: !!task.game
             })
             return
         }
@@ -6082,7 +6120,7 @@ Item {
     }
 
     function startAssetCidDownload(task, cid, expectedSha) {
-        if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+        if (!navLive(task)) {
             completePrefetchTask(task)
             return
         }
@@ -6134,7 +6172,7 @@ Item {
         }
 
         var fetchFromStorage = function() {
-            if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+            if (!navLive(task)) {
                 completePrefetchTask(task)
                 return
             }
@@ -6152,7 +6190,7 @@ Item {
             var isSvg = task.kind === "image" && Logic.isSvgPath(task.srcPath)
             var diskKind = task.kind === "font" ? "font" : (task.kind === "image" && !isSvg ? "image" : "blob")
             callCore("lns_browser_core", "cache_get_verified", ["", expSha, diskKind], function(res) {
-                if (task.tabId !== root.activeNavTabId || task.navSeq !== root.activeNavSeq) {
+                if (!navLive(task)) {
                     completePrefetchTask(task)
                     return
                 }
@@ -9093,7 +9131,9 @@ Item {
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
                                     text: fallbackCardView.fb
-                                        ? ("Verified file from " + fallbackCardView.fb.source + ". This MIME type (" + fallbackCardView.fb.mime + ") is not rendered inline; you can save the verified file to your Downloads folder.")
+                                        ? (fallbackCardView.fb.game
+                                            ? ("A game, checked as it downloaded from " + fallbackCardView.fb.source + ". Save to Downloads keeps a copy of this file.")
+                                            : ("Verified file from " + fallbackCardView.fb.source + ". This MIME type (" + fallbackCardView.fb.mime + ") is not rendered inline; you can save the verified file to your Downloads folder."))
                                         : ""
                                     color: root.ink
                                     font.family: root.sans
@@ -9116,6 +9156,20 @@ Item {
                                 }
 
                                 Text {
+                                    objectName: "lnsb.fallback.finisher"
+                                    visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.game && fallbackCardView.fb.game.claimable)
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    text: Logic.GAME_FINISHER_CARD_LINE
+                                    color: root.ink
+                                    font.family: root.sans
+                                    font.pixelSize: px(13)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: text
+                                }
+
+                                Text {
                                     visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.size > 0)
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
@@ -9123,7 +9177,7 @@ Item {
                                     text: fallbackCardView.fb ? ("Size: " + fallbackCardView.fb.size + " bytes") : ""
                                     color: root.dim
                                     font.family: root.mono
-                                    font.pixelSize: px(12)
+                                    font.pixelSize: px(fallbackCardView.fb && fallbackCardView.fb.game ? 10 : 12)
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -9136,7 +9190,7 @@ Item {
                                     text: fallbackCardView.fb ? ("CID: " + fallbackCardView.fb.cid) : ""
                                     color: root.dim
                                     font.family: root.mono
-                                    font.pixelSize: px(12)
+                                    font.pixelSize: px(fallbackCardView.fb && fallbackCardView.fb.game ? 10 : 12)
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -9149,7 +9203,7 @@ Item {
                                     text: fallbackCardView.fb ? ("SHA-256: " + fallbackCardView.fb.sha256) : ""
                                     color: root.dim
                                     font.family: root.mono
-                                    font.pixelSize: px(12)
+                                    font.pixelSize: px(fallbackCardView.fb && fallbackCardView.fb.game ? 10 : 12)
                                     Accessible.role: Accessible.StaticText
                                     Accessible.name: text
                                 }
@@ -9203,9 +9257,10 @@ Item {
                                         width: fbSaveLabel.implicitWidth + px(28)
                                         height: px(36)
                                         radius: px(6)
-                                        color: "#1e66f5"
-                                        border.width: fbSaveBtn.activeFocus ? 2 : 0
-                                        border.color: root.focusRing
+                                        // one filled button: with Play showing, Save is an outline button
+                                        color: fbPlayBtn.visible ? "transparent" : "#1e66f5"
+                                        border.width: fbSaveBtn.activeFocus ? 2 : (fbPlayBtn.visible ? 1 : 0)
+                                        border.color: fbSaveBtn.activeFocus ? root.focusRing : root.line
                                         activeFocusOnTab: true
                                         function triggerSave() {
                                             if (fallbackCardView.fb) {
@@ -9231,7 +9286,7 @@ Item {
                                             anchors.centerIn: parent
                                             textFormat: Text.PlainText
                                             text: "Save to Downloads"
-                                            color: "#ffffff"
+                                            color: fbPlayBtn.visible ? root.ink : "#ffffff"
                                             font.family: root.sans
                                             font.pixelSize: px(13)
                                             font.weight: Font.DemiBold
@@ -10324,6 +10379,7 @@ Item {
                         anchors.fill: parent
                         z: 60
                         active: root.gameTestOpen
+                        visible: !root.gameOffTab // kept behind another tab: hidden (and so not stepping), paused
                         source: "game/GamePlayer.qml"
                         onLoaded: {
                             var gp = root.gamePage

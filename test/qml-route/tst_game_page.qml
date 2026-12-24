@@ -293,12 +293,12 @@ Item {
             p.forceActiveFocus()
             keyClick(Qt.Key_P)
             verify(!p.paused)
-            // a P-pause is not lifted by a click on the game (only a host pause is)
+            // one banner for every pause, and a click lifts a P-pause too (quorum 2026-12-24: two rules confused)
             keyClick(Qt.Key_P)
             verify(p.paused && !p.pausedByHost)
-            compare(findByName(p, "lnsGamePaused").text, "PAUSED")
+            compare(findByName(p, "lnsGamePaused").text, "PAUSED · P OR CLICK TO PLAY")
             mouseClick(p, p.width / 2, p.height / 2)
-            verify(p.paused)
+            verify(!p.paused, "a click plays on")
             p.autoRun = false
         }
 
@@ -349,12 +349,40 @@ Item {
             verify(bar.text.indexOf("SHA-256 verified") > 0, "a verified file: " + bar.text)
         }
 
-        function test_3_switching_tabs_closes_the_game() {
+        function test_3_switching_tabs_keeps_the_game_paused_and_hidden() {
             main.openNewTab("", false)
             main.selectTab(0)
-            pageTab(530)
-            openGame()
+            var gameTab = pageTab(530)
+            var p = openGame()
+            p.runInputs([2, 2, 2, 2])
+            var n = p.stepCount()
             main.selectTab(1)
+            verify(main.gameTestOpen, "kept (before 0.6.6 the run was lost)")
+            verify(main.gameOffTab)
+            verify(p.paused && p.pausedByHost, "paused")
+            verify(!findByName(main, "lnsGameTestLoader").visible, "hidden behind the other tab")
+            // a page loads in the other tab: the game stays
+            var otherTab = main.tabs[1].id
+            main.activeNavTabId = otherTab
+            main.activeNavSeq = 1
+            main.navigateInActiveTab("lns://another", true)
+            verify(main.gameTestOpen, "another tab's navigation leaves it")
+            verify(top.loaderItem() === p)
+            // its files still load while it is behind (not "the page has changed")
+            var why = null
+            main.fetchGameFile({ tabId: gameTab, navSeq: 530, path: "/", rootList: null, manifest: null }, "levels/x.hpk", "game_level", "game-level:x", function(r) { why = r })
+            verify(String(why).indexOf("site listing") !== -1, String(why))
+            main.showHomeInActiveTab(true)
+            verify(main.gameTestOpen, "Home in the other tab leaves it")
+            main.selectTab(0)
+            verify(!main.gameOffTab)
+            verify(findByName(main, "lnsGameTestLoader").visible, "shown again")
+            verify(p.paused, "still paused: a click or P plays on")
+            compare(p.stepCount(), n, "the same run")
+            p.setPaused(false)
+            // its own tab navigating closes it
+            main.activeNavTabId = gameTab
+            main.navigateInActiveTab("lns://another", true)
             verify(!main.gameTestOpen)
         }
     }
