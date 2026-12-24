@@ -312,6 +312,24 @@ test("three deaths, game over, a start over by key (1024 on the next step), then
   assert.deepEqual(replayOn(newGame(), r.replay), SHOWCASE_END)
 })
 
+test("a win from the level's objective (not a goal tile) ends the run the same way, and replays", () => {
+  // swamp-1 made a "reach a score" level (as "collect every chip within N s" would be): the engine's WON is the end
+  const byScore = (g) => { g.sims[0].objective = Sim.OBJ.reach_score; g.sims[0].scoreTarget = 10; return g }
+  const p = player(byScore(newGame()))
+  const inputs = qmlScript().inputs
+  let n = 0
+  while (!p.won && n < inputs.length) p.stepWith(inputs[n++])
+  assert.equal(p.won, true)
+  const live = endOf(p.game)
+  assert.equal(live.status, "WON")
+  assert.equal(live.key, "swamp-1", "won in the start level, before any exit")
+  assert.ok(live.score >= 10)
+  assert.equal(p.rec.steps, n)
+  const r = Replay.parseReplay(p.json())
+  assert.equal(r.ok, true, r.why)
+  assert.deepEqual(replayOn(byScore(newGame()), r.replay), live)
+})
+
 test("a retry by script between steps is a 256 on the next step and replays the same", () => {
   const p = player(newGame())
   const inputs = qmlScript().inputs

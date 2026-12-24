@@ -152,9 +152,9 @@ Item {
             showcase(p)
             var btn = findByName(p, "lnsGameClaim")
             p.forceActiveFocus()
-            keyClick(Qt.Key_Tab)
-            verify(btn.activeFocus, "Tab reaches the Claim button")
-            keyClick(Qt.Key_Space)
+            keyClick(Qt.Key_Tab); wait(30)
+            verify(btn.activeFocus, "Tab reaches the Claim button (focus: " + (top.Window.activeFocusItem ? top.Window.activeFocusItem.objectName : "none") + ")")
+            keyClick(Qt.Key_Space); wait(30)
             compare(claimSpy.count, 1, "Space on the focused button")
             // Esc and R are still the game's with the button focused
             var closeSpy = Qt.createQmlObject("import QtTest; SignalSpy { signalName: 'closeRequested' }", top)
