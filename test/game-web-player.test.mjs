@@ -31,11 +31,18 @@ let loads = 0
  * A fresh player over a stand-in page. files: { "/path": bytes } served by path; pinned: data-files;
  * route(url, n) -> undefined (serve normally) | a status number | bytes, n counting requests for that url.
  */
-async function startPlayer({ files, pinned = null, route = null, rate = 48000 }) {
-  const log = { fetches: [], sources: [], gains: [] }
+async function startPlayer({ files, pinned = null, route = null, rate = 48000, buttons = [] }) {
+  const log = { fetches: [], sources: [], gains: [], texts: [] }
   const listeners = {}, docListeners = {}, counts = {}
-  const ctx2d = () => new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (s) => ({ width: String(s).length * 6 }) },
+  const ctx2d = () => new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (s) => ({ width: String(s).length * 6 }), fillText: (s) => { log.texts.push(String(s)); if (log.texts.length > 400) log.texts.shift() } },
     { get: (t, k) => (k in t ? t[k] : () => {}), set: (t, k, v) => { t[k] = v; return true } })
+  // the page's touch buttons (data-key), each with its pointer listeners
+  const btns = {}
+  for (const code of buttons) {
+    const on = {}
+    btns[code] = { dataset: { key: code }, classList: { add() {}, remove() {} }, setPointerCapture() {}, addEventListener: (n, f) => { on[n] = f },
+      tap: () => { for (const n of ["pointerdown", "pointerup"]) on[n]({ pointerId: 1, preventDefault() {} }) } }
+  }
   const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d })
   const dataset = { art: "/game.hpk" }
   if (pinned) dataset.files = JSON.stringify(pinned)
@@ -45,7 +52,7 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000 })
   globalThis.devicePixelRatio = 1
   globalThis.innerHeight = 800
   globalThis.addEventListener = (n, f) => { (listeners[n] = listeners[n] || []).push(f) }
-  globalThis.document = { getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => [], addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
+  globalThis.document = { getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => Object.values(btns), addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
   globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v) } }
   globalThis.__raf = []
   globalThis.requestAnimationFrame = (cb) => { globalThis.__raf.push(cb) }
@@ -77,7 +84,7 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000 })
   const game = globalThis.lnsGame
   // until it has loaded or failed
   for (let i = 0; i < 400 && !game.state().loaded && !game.state().error; i++) { await new Promise((r) => realSetTimeout(r, 2)); frames(1) }
-  return { game, log, frames, key, els, store, docListeners }
+  return { game, log, frames, key, els, store, docListeners, btns }
 }
 
 /** The fixture's files by path ("/game.hpk", ...), and the page's pinned map for them (`/_imm/<sha256>/<name>`). */
@@ -285,5 +292,35 @@ test("4d. a step held at an exit plays its teleport when the crossing happens, a
       assert.match(pl.game.state().notice, /Could not load lab-1/)
     }
   }
+})
+
+test("4e. M before any other key starts sound (not off), its notice has its own slot, on the character screen too (W10, W12, W5)", async () => {
+  const files = soundSite([effect("sfx_jump", JUMP)])
+  const a = await startPlayer({ files })
+  assert.deepEqual([a.game.sound().on, a.game.sound().started], [true, false], "on, not started")
+  a.key("keydown", "KeyM"); a.key("keyup", "KeyM")
+  assert.deepEqual([a.game.sound().on, a.game.sound().started], [true, true], "M started it")
+  assert.notEqual(a.store["lns-game-music"], "0", "and did not remember it as off")
+  assert.equal(a.game.state().soundNotice, "SOUND ON · M TURNS IT OFF")
+  assert.equal(a.game.state().selecting, true, "the fixture starts on the character screen")
+  {
+    a.log.texts.length = 0
+    a.frames(2)
+    assert.ok(a.log.texts.includes("SOUND ON · M TURNS IT OFF"), "shown on the character screen")
+  }
+  a.key("keydown", "KeyM"); a.key("keyup", "KeyM")
+  assert.deepEqual([a.game.sound().on, a.store["lns-game-music"], a.game.state().soundNotice], [false, "0", "SOUND OFF · M TURNS IT ON"])
+  // a game change (here, crossing into lab-1) leaves the sound notice alone
+  await a.game.replay(qmlScript().inputs.slice(0, 545))
+  assert.equal(a.game.state().level, "lab-1")
+  assert.equal(a.game.state().soundNotice, "SOUND OFF · M TURNS IT ON")
+  // the touch row's M button: the same, first tap starts sound, the next turns it off
+  const b = await startPlayer({ files, buttons: ["ArrowLeft", "ArrowRight", "KeyM", "KeyC", "Space"] })
+  b.btns.KeyM.tap()
+  assert.deepEqual([b.game.sound().on, b.game.sound().started], [true, true])
+  b.btns.KeyM.tap()
+  assert.equal(b.game.sound().on, false)
+  b.btns.KeyM.tap()
+  assert.equal(b.game.sound().on, true)
 })
 

@@ -45,7 +45,7 @@ const pctx = pf.getContext("2d")
 // ---- state (one plain object, like the QML player's `g`, plus what QML keeps in properties)
 let g = null
 const p = {
-    loaded: false, loadError: "", loadingKey: "", notice: "", noticeUntil: 0,
+    loaded: false, loadError: "", loadingKey: "", notice: "", noticeUntil: 0, soundNotice: "", soundNoticeUntil: 0,
     levelIndex: 0, levelName: "", levelKey: "", score: 0, coins: 0, lives: 3, best: 0, newBest: false,
     status: 0, paused: false, hudObjective: "", hudTime: "", boostList: [],
     look: -1, lookNames: [], selecting: false, selectMidRun: false, selectIndex: 0, selectTick: 0, lookChosen: false,
@@ -459,12 +459,18 @@ function startSong(buf) {
     src.start()
     music.src = src
 }
+/** M: sound off or on, remembered in this browser. While sound is on but not started yet (no key or tap so far), M
+ *  starts it instead of turning it off. The notice has its own slot (game notices don't wipe it) and shows on the
+ *  character screen too. */
 function toggleMusic() {
-    music.on = !music.on
-    try { localStorage.setItem("lns-game-music", music.on ? "1" : "0") } catch (e) {}
-    if (music.on) musicUnlock(); else musicUpdate()
-    p.notice = music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
-    p.noticeUntil = performance.now() + 2500
+    if (music.on && !music.ctx && (window.AudioContext || window.webkitAudioContext)) musicUnlock()
+    else {
+        music.on = !music.on
+        try { localStorage.setItem("lns-game-music", music.on ? "1" : "0") } catch (e) {}
+        if (music.on) musicUnlock(); else musicUpdate()
+    }
+    p.soundNotice = music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+    p.soundNoticeUntil = performance.now() + 2500
     dirty = true
 }
 document.addEventListener("visibilitychange", musicUpdate)
@@ -527,7 +533,8 @@ window.addEventListener("blur", function() { keysDown = {} })
 // Touch buttons (shown on touch screens): hold to move, tap to jump; on the character select ◀ ▶ choose, jump picks.
 for (const btn of document.querySelectorAll("[data-key]")) {
     const code = btn.dataset.key
-    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); musicUnlock(); press(code, false) }
+    // M (its own button) starts or switches sound itself: unlocking first would start sound and switch it off at once
+    const down = function(e) { e.preventDefault(); try { btn.setPointerCapture(e.pointerId) } catch (x) {} btn.classList.add("down"); if (code !== "KeyM") musicUnlock(); press(code, false) }
     const up = function(e) { e.preventDefault(); btn.classList.remove("down"); musicUnlock(); release(code) } // a touch counts as a gesture on release
     btn.addEventListener("pointerdown", down)
     btn.addEventListener("pointerup", up)
@@ -636,6 +643,7 @@ function frame(t) {
         if (tick !== p.selectTick) { p.selectTick = tick; dirty = true }
     }
     if (p.notice && performance.now() > p.noticeUntil) { p.notice = ""; dirty = true }
+    if (p.soundNotice && performance.now() > p.soundNoticeUntil) { p.soundNotice = ""; dirty = true }
     if (dirty) { dirty = false; draw() }
 }
 
@@ -729,6 +737,10 @@ function draw() {
         box(4, PH - 18, W - 8, 14, "rgba(89,0,0,0.75)")
         text(p.notice.slice(0, 70), 8, PH - 15, 7, "#ffdddd")
     }
+    if (p.soundNotice) {
+        box(4, 4, W - 8, 14, "rgba(0,0,0,0.7)")
+        text(p.soundNotice, W / 2, 7, 7, "#ffffff", { align: "center" })
+    }
 }
 
 function drawHud() {
@@ -777,7 +789,8 @@ function drawSelect() {
     text("PICK YOUR CHARACTER", W / 2, 12, 12, "#ffd25a", { align: "center", bold: true })
     const nm = p.lookNames.length ? String(p.lookNames[Math.max(0, Math.min(p.lookNames.length - 1, p.selectIndex))]).toUpperCase() : ""
     text(nm, W / 2, 126, 10, "#ffffff", { align: "center" })
-    text(p.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY", W / 2, 222, 8, "#9a9ab0", { align: "center" })
+    if (p.soundNotice) text(p.soundNotice, W / 2, 222, 8, "#ffd25a", { align: "center" })
+    else text(p.selectMidRun ? "← → CHOOSE · JUMP PICKS · C BACK" : "← → CHOOSE · JUMP TO PLAY", W / 2, 222, 8, "#9a9ab0", { align: "center" })
 }
 
 // ------------------------------------------------------------------ checks (a replay, run in-page)
@@ -816,7 +829,7 @@ async function replay(inputs) {
         hash: g.split ? Sim.hex8(Sim.simHash(s)) : Sim.hex8(Sim.worldHash(g.world)) }
 }
 window.lnsGame = {
-    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, loading: p.loadingKey, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
+    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, soundNotice: p.soundNotice, loading: p.loadingKey, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
     resume: function() { p.autoRun = true; fresh = true },
     /** Sound, for checks: on, started (the audio context exists), the song for now and whether it plays, the songs
