@@ -1046,7 +1046,8 @@ Item {
     onPendingExternalUrlChanged: if (pendingExternalUrl === "") Qt.callLater(rescueFocus)
     onDownloadBannerChanged: if (downloadBanner === null) Qt.callLater(rescueFocus)
     onHistoryClearConfirmChanged: if (!historyClearConfirm) Qt.callLater(rescueFocus)
-    onActiveTabIndexChanged: { gameTestOpen = false; Qt.callLater(rescueFocus) }
+    // The game belongs to its tab by id (closeGameOffItsTab): closing a tab to its left moves the index, not the tab.
+    onActiveTabIndexChanged: Qt.callLater(rescueFocus)
     onActiveTabReadingModeChanged: Qt.callLater(rescueFocus)
 
     // A keyboard action that destroys the focused control (closing a tab, removing a History
@@ -1152,6 +1153,7 @@ Item {
         copy.push(tab)
         tabs = copy
         activeTabIndex = copy.length - 1
+        closeGameOffItsTab()
         urlInput = initialUrl ? String(initialUrl) : ""
         pendingExternalUrl = ""
         problem = ""
@@ -1184,6 +1186,7 @@ Item {
         closeAllPopups()
         historyClearConfirm = false
         activeTabIndex = idx
+        closeGameOffItsTab()
         var t = tabs[idx]
         urlInput = (t && t.kind !== "internal") ? t.url : ""
         pendingExternalUrl = ""
@@ -1201,6 +1204,8 @@ Item {
         var res = Logic.closeTabState(tabs, activeTabIndex, idx)
         tabs = res.tabs
         activeTabIndex = res.activeIndex
+        // checked once both are set: in between, the old index points at another tab
+        closeGameOffItsTab()
         if (res.shouldCloseWindow) {
             openNewTab("", false)
             return
@@ -1385,6 +1390,7 @@ Item {
         var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
         var claimFrom = gameClaimSource(dl)
         showGamePlayer({
+            tabId: dl.tabId, navSeq: dl.navSeq,
             split: kind === 1,
             bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), // downloads arrive as plain arrays
             title: name + " · " + (kind === 1 ? "levels fetched by name" : "one file"),
@@ -1411,9 +1417,16 @@ Item {
     function closePageGame() {
         if (gameTestOpen && gameTestRoute === "page") gameTestOpen = false
     }
+    /** The game plays over its own tab only: once another tab is in front (switched to, or the game's tab closed), it closes. */
+    function closeGameOffItsTab() {
+        if (!gameTestOpen || !gamePage) return
+        if (!activeTab || activeTab.id !== gamePage.tabId) gameTestOpen = false
+    }
     function showGamePlayer(spec) {
         closeAllPopups()
-        gamePage = spec
+        var s = Object.assign({}, spec)
+        if (s.tabId === undefined || s.tabId === null) s.tabId = activeTab ? activeTab.id : -1 // the tab it plays over
+        gamePage = s
         gameTestRoute = "page"
         gameTestOpen = false // a new game replaces an open one
         gameTestOpen = true

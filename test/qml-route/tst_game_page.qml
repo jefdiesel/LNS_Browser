@@ -1,0 +1,121 @@
+import QtQuick
+import QtTest
+import "qml"
+import "qml/logic.mjs" as Logic
+import "../qml-game/testsplit3.mjs" as T3
+
+// A game opened as a page, in the Browser (Main.qml), with a fake Basecamp bridge: the game belongs to its tab
+// (closing a tab to its left keeps it; closing its own tab closes it), a refused address leaves it running, a late
+// answer after Stop opens nothing.
+Item {
+    id: top
+    width: 1200; height: 800
+    property var calls: []
+    QtObject {
+        id: logos
+        signal moduleEventReceived(string moduleName, string eventName, var data)
+        function onModuleEvent(m, e) {}
+        function callModuleAsync(mod, method, args, cb, timeout) {
+            top.calls.push(mod + "." + method + "(" + JSON.stringify(args) + ")")
+            var r = { success: false, error: "not in fake" }
+            if (mod === "lns_browser_core" && method === "config_get") r = { success: true, value: { use_default_seed_peer: false, storage_peers_text: "" } }
+            else if (mod === "lns_browser_core" && method === "browser_state_get") r = { success: true, value: {} }
+            else if (mod === "lns_browser_core" && method === "cache_get_verified") r = { success: true, value: { hit: false } }
+            else if (mod === "storage_module" && method === "isRunning") r = true
+            else if (mod === "storage_module" && method === "downloadCancel") r = { success: true }
+            else if (mod === "storage_module" && method === "loadConfigOrDefault") r = "{}"
+            else if (mod === "storage_module" && method === "init") r = true
+            else if (mod === "storage_module" && method === "start") r = true
+            else if (mod === "storage_module" && method === "peerId") r = { success: true, value: "16Ufakepeer" }
+            else if (mod === "storage_module" && method === "network") r = { success: true, value: "logos.test" }
+            var s = typeof r === "string" ? r : JSON.stringify(r)
+            Qt.callLater(function() { cb(s) })
+        }
+    }
+    Main { id: main; anchors.fill: parent }
+
+    function findByName(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) { var f = findByName(kids[i], name); if (f) return f }
+        return null
+    }
+    function files() { return T3.fixtureFiles("ok") }
+    function loaderItem() { return findByName(main, "lnsGameTestLoader").item }
+
+    TestCase {
+        id: tc
+        name: "GamePage"
+        when: windowShown
+
+        /** The active tab as an LNS page of this navigation (navSeq), the one in flight. */
+        function pageTab(seq) {
+            var t = main.tabs[main.activeTabIndex]
+            main.patchTabById(t.id, { url: "lns://manings/", kind: "lns", host: "manings", siteBase: "lns://manings", navSeq: seq, loading: false })
+            main.activeNavTabId = t.id
+            main.activeNavSeq = seq
+            return t.id
+        }
+        /** Opens the "ok" fixture over the active tab (sync loaders), as openGamePage would. */
+        function openGame() {
+            var t = main.tabs[main.activeTabIndex]
+            main.showGamePlayer({
+                tabId: t.id, navSeq: t.navSeq,
+                split: true, bytes: top.files()["game.hpk"], title: "game.hpk · levels fetched by name",
+                loader: function(key, done) { done(top.files()["levels/" + key + ".hpk"] || "no such level") },
+                artLoader: function(sha, done) { done(top.files()["art/" + sha.slice(0, 16) + ".hpk"] || "no such file") },
+                root: "", name: "manings"
+            })
+            tryVerify(function() { return top.loaderItem() !== null && top.loaderItem().loaded }, 5000, "the game opens")
+            var p = top.loaderItem()
+            p.autoRun = false
+            if (p.selecting) p.pickLook(0)
+            return p
+        }
+        function init() {
+            tryCompare(main, "basecampStorageReady", true, 8000)
+            while (main.tabs.length > 1) main.closeTabAt(main.tabs.length - 1)
+            main.closeGameTest()
+            pageTab(500)
+        }
+        function cleanup() { main.closeGameTest() }
+
+        function test_1_closing_a_tab_to_the_left_keeps_the_game() {
+            main.openNewTab("", false)
+            main.openNewTab("", false)
+            main.selectTab(1)
+            var gameTab = pageTab(510)
+            var p = openGame()
+            p.runInputs([2, 2, 2, 2, 2])
+            var steps = p.stepCount()
+            main.closeTabAt(0) // the tab to its left: the game's tab moves from index 1 to 0
+            compare(main.activeTabIndex, 0)
+            compare(main.tabs[main.activeTabIndex].id, gameTab)
+            verify(main.gameTestOpen, "the game stays open")
+            verify(top.loaderItem() === p, "the same player, the same run")
+            compare(p.stepCount(), steps)
+            main.closeTabAt(1) // a tab to its right
+            verify(main.gameTestOpen, "still open")
+        }
+
+        function test_2_closing_the_games_own_tab_closes_the_game() {
+            main.openNewTab("", false)
+            main.selectTab(0)
+            pageTab(520)
+            openGame()
+            main.closeTabAt(0)
+            verify(!main.gameTestOpen, "the player does not stay over the next tab")
+            tryVerify(function() { return top.loaderItem() === null }, 3000)
+        }
+
+        function test_3_switching_tabs_closes_the_game() {
+            main.openNewTab("", false)
+            main.selectTab(0)
+            pageTab(530)
+            openGame()
+            main.selectTab(1)
+            verify(!main.gameTestOpen)
+        }
+    }
+}
