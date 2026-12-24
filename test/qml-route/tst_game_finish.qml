@@ -132,7 +132,7 @@ Item {
             top.answerMode = "unavailable"
             verify(p.claim())
             tryCompare(p, "claimState", "failed", 3000)
-            compare(p.claimMessage, "Install Logos Pioneers to claim")
+            compare(p.claimMessage, "To claim, install or update Logos Pioneers (0.7.2 or later)")
             main.closeGameTest()
             p = openGame(top.rootCid, "")
             win(p)

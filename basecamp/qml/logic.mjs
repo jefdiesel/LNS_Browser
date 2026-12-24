@@ -9183,7 +9183,7 @@ export function intentErrorText(code, what) {
 
 // ── The Finisher claim: `lez.game.finish` v1 (docs/GAME-REPLAY.md §3) ─────────────────────
 export const GAME_FINISH_INTENT = "lez.game.finish";
-export const GAME_FINISH_NO_PROVIDER = "Install Logos Pioneers to claim";
+export const GAME_FINISH_NO_PROVIDER = "To claim, install or update Logos Pioneers (0.7.2 or later)";
 export const GAME_FINISH_TOO_LONG = "Run too long to claim";
 
 /** The intent's params, all strings (Basecamp refuses integers from QML). */

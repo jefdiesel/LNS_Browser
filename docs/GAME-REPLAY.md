@@ -85,6 +85,6 @@ refuses integers from QML):
 The provider stores the replay (ChunkTech), picks the player's account (main account pre-ticked), and submits
 `{game root, game id, replay CID, player account}` to the referee, all under one Names approval. Result object:
 `{ "ok": true|false, "message": "<plain text for the person>", "replay_cid": "<cid or empty>" }`. The Browser shows
-`message` under the button. If no app provides the intent, the Browser says "Install Logos Pioneers to claim".
+`message` under the button. If no app provides the intent, the Browser says "To claim, install or update Logos Pioneers (0.7.2 or later)".
 
 Size: about 8–10 bytes of JSON per run of equal inputs; a 10-level world is expected at 10–30 KB.
