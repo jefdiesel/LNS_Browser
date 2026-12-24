@@ -1,0 +1,159 @@
+// The web game player (web-game/player.mjs, served by the gateway) in node, over a stand-in page, canvas and
+// Web Audio. The player files are staged flat in a temp folder, as the gateway serves them, and play the
+// embedded v3 fixtures (test/qml-game/testsplit3.mjs):
+//   1. the golden run replays the same through the player, over the page's pinned file addresses;
+//   2. a republish never mixes versions: a file whose pinned address is gone is read by path and must match;
+//   3. a passing gateway error (502/503/504, no answer) is tried again; when it stays, the game "could not load".
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { pathToFileURL, fileURLToPath } from "node:url"
+import * as T3 from "./qml-game/testsplit3.mjs"
+import { qmlScript } from "./qml-game/scripts.mjs"
+import { SPLIT_GOLDEN } from "./qml-game/golden-split.mjs"
+
+const here = fileURLToPath(new URL(".", import.meta.url))
+const sha = (b) => createHash("sha256").update(b).digest("hex")
+const stage = mkdtempSync(join(tmpdir(), "lns-web-player-"))
+copyFileSync(join(here, "..", "web-game", "player.mjs"), join(stage, "player.mjs"))
+for (const f of ["sim", "hpk", "art", "world", "score"]) copyFileSync(join(here, "..", "basecamp", "qml", "game", f + ".mjs"), join(stage, f + ".mjs"))
+process.on("exit", () => rmSync(stage, { recursive: true, force: true }))
+
+const realSetTimeout = globalThis.setTimeout
+let loads = 0
+
+/**
+ * A fresh player over a stand-in page. files: { "/path": bytes } served by path; pinned: data-files;
+ * route(url, n) -> undefined (serve normally) | a status number | bytes, n counting requests for that url.
+ */
+async function startPlayer({ files, pinned = null, route = null, rate = 48000 }) {
+  const log = { fetches: [], sources: [], gains: [] }
+  const listeners = {}, docListeners = {}, counts = {}
+  const ctx2d = () => new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (s) => ({ width: String(s).length * 6 }) },
+    { get: (t, k) => (k in t ? t[k] : () => {}), set: (t, k, v) => { t[k] = v; return true } })
+  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d })
+  const dataset = { art: "/game.hpk" }
+  if (pinned) dataset.files = JSON.stringify(pinned)
+  const els = { "lns-game": { dataset, getBoundingClientRect: () => ({ width: 960 }) }, "lns-game-screen": canvas(), "lns-game-status": { textContent: "" } }
+  const store = {}
+  globalThis.window = globalThis
+  globalThis.devicePixelRatio = 1
+  globalThis.innerHeight = 800
+  globalThis.addEventListener = (n, f) => { (listeners[n] = listeners[n] || []).push(f) }
+  globalThis.document = { getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => [], addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
+  globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v) } }
+  globalThis.__raf = []
+  globalThis.requestAnimationFrame = (cb) => { globalThis.__raf.push(cb) }
+  globalThis.setTimeout = (f, ms) => realSetTimeout(f, Math.min(ms || 0, 2)) // retries without the wait
+  const reply = (b) => ({ ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) })
+  globalThis.fetch = async (url) => {
+    log.fetches.push(url)
+    counts[url] = (counts[url] || 0) + 1
+    const r = route ? route(url, counts[url]) : undefined
+    if (r === "throw") throw new TypeError("Failed to fetch")
+    if (typeof r === "number") return { ok: false, status: r, arrayBuffer: async () => new ArrayBuffer(0) }
+    if (r instanceof Uint8Array) return reply(r)
+    if (Object.prototype.hasOwnProperty.call(files, url)) return reply(files[url])
+    return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+  }
+  class AudioCtx {
+    constructor() { this.sampleRate = rate; this.state = "running"; this.destination = {}; this.currentTime = 0 }
+    createGain() { const gn = { gain: { value: 1 }, connect() {}, disconnect() {} }; log.gains.push(gn); return gn }
+    createBuffer(ch, len, r) { if (!(len > 0)) throw new Error("createBuffer length " + len); const d = new Float32Array(len); return { numberOfChannels: ch, length: len, sampleRate: r, getChannelData: () => d, copyToChannel: (x) => d.set(x) } }
+    createBufferSource() { const s = { buffer: null, loop: false, connect() {}, disconnect() {}, addEventListener(n, f) { s["on" + n] = f }, start() { s.started = true; log.sources.push(s) }, stop() { s.stopped = true } }; return s }
+    resume() { this.state = "running"; return Promise.resolve() }
+  }
+  globalThis.AudioContext = AudioCtx
+  await import(pathToFileURL(join(stage, "player.mjs")).href + "?load=" + (++loads))
+  let t = 0
+  const frames = (n) => { for (let i = 0; i < n; i++) { t += 1000 / 60; const q = globalThis.__raf; globalThis.__raf = []; for (const cb of q) cb(t) } }
+  const key = (type, code) => { for (const f of listeners[type] || []) f({ code, repeat: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} }) }
+  const game = globalThis.lnsGame
+  // until it has loaded or failed
+  for (let i = 0; i < 400 && !game.state().loaded && !game.state().error; i++) { await new Promise((r) => realSetTimeout(r, 2)); frames(1) }
+  return { game, log, frames, key, els, store, docListeners }
+}
+
+/** The fixture's files by path ("/game.hpk", ...), and the page's pinned map for them (`/_imm/<sha256>/<name>`). */
+function site(fixture) {
+  const f = T3.fixtureFiles(fixture), files = {}, pinned = {}, imm = {}
+  for (const rel of Object.keys(f)) {
+    files["/" + rel] = f[rel]
+    const h = sha(f[rel]), url = "/_imm/" + h + "/" + rel.slice(rel.lastIndexOf("/") + 1)
+    pinned[rel] = { url, sha256: h }
+    imm[url] = f[rel]
+  }
+  return { files, pinned, imm, all: Object.assign({}, files, imm) }
+}
+
+test("1. the golden run replays the same through the web player, every file read by its pinned address", async () => {
+  const s = site("ok")
+  const { game, log } = await startPlayer({ files: s.all, pinned: s.pinned })
+  assert.equal(game.state().error, "")
+  const r = await game.replay(qmlScript().inputs)
+  const last = SPLIT_GOLDEN.checkpoints[SPLIT_GOLDEN.checkpoints.length - 1]
+  assert.equal(r.level + " " + r.hash, last.hash)
+  assert.deepEqual([r.level, r.status, r.score], [SPLIT_GOLDEN.key, SPLIT_GOLDEN.status, SPLIT_GOLDEN.score])
+  assert.ok(log.fetches.length >= 5)
+  assert.ok(log.fetches.every((u) => u.startsWith("/_imm/")), "nothing by path: " + log.fetches.join(" "))
+  game.resume()
+})
+
+test("1b. a page without pinned files (an older gateway) reads by path, as before", async () => {
+  const s = site("ok")
+  const { game, log } = await startPlayer({ files: s.files })
+  const r = await game.replay(qmlScript().inputs)
+  assert.deepEqual([r.level, r.status, r.score], [SPLIT_GOLDEN.key, SPLIT_GOLDEN.status, SPLIT_GOLDEN.score])
+  assert.ok(log.fetches.every((u) => !u.startsWith("/_imm/")))
+})
+
+test("2. a republish: a file whose pinned address is gone is read by path, and only the same bytes are taken", async () => {
+  const s = site("ok")
+  // the pinned address of swamp-1 is gone (past the gateway's grace window); its path still has the same file
+  const gone = s.pinned["levels/swamp-1.hpk"].url
+  const a = await startPlayer({ files: s.all, pinned: s.pinned, route: (u) => (u === gone ? 404 : undefined) })
+  assert.equal(a.game.state().error, "")
+  assert.ok(a.log.fetches.includes("/levels/swamp-1.hpk"), "fell back to the path")
+  // now the path holds a NEW swamp-1 (another version of the game): it is not mixed in
+  const other = s.files["/levels/swamp-1.hpk"].slice()
+  other[other.length - 1] ^= 1
+  const b = await startPlayer({ files: Object.assign({}, s.all, { "/levels/swamp-1.hpk": other }), pinned: s.pinned, route: (u) => (u === gone ? 404 : undefined) })
+  assert.match(b.game.state().error, /could not start/)
+  assert.match(b.game.state().error, /published again since this page loaded: reload the page/)
+  assert.doesNotMatch(b.game.state().error, /refused/)
+  // a pinned address that answers with other bytes is refused the same way
+  const c = await startPlayer({ files: s.all, pinned: s.pinned, route: (u) => (u === s.pinned["game.hpk"].url ? other : undefined) })
+  assert.match(c.game.state().error, /^The game file could not load: the game was published again/)
+})
+
+test("3. a passing gateway error is tried again; one that stays says 'could not load', not 'refused'", async () => {
+  const s = site("ok")
+  const art = s.pinned["art/5949f7c5c5b45e1d.hpk"].url
+  // 503, 504, no answer, then the bundle: the game plays
+  const seq = [503, 504, "throw"]
+  const a = await startPlayer({ files: s.all, pinned: s.pinned, route: (u, n) => (u === art && n <= seq.length ? seq[n - 1] : undefined) })
+  assert.equal(a.game.state().error, "")
+  assert.equal(a.game.state().loaded, true)
+  assert.equal(a.log.fetches.filter((u) => u === art).length, 4)
+  // a bundle that keeps answering 502: four tries, then "could not load"
+  const b = await startPlayer({ files: s.all, pinned: s.pinned, route: (u) => (u === art ? 502 : undefined) })
+  assert.equal(b.log.fetches.filter((u) => u === art).length, 4)
+  assert.match(b.game.state().error, /^This game could not load: art\/5949f7c5c5b45e1d\.hpk could not load: the gateway answered 502 \(tried 4 times\)/)
+  // a refusal that is not passing (403) is not tried again
+  const c = await startPlayer({ files: s.all, pinned: s.pinned, route: (u) => (u === art ? 403 : undefined) })
+  assert.equal(c.log.fetches.filter((u) => u === art).length, 1)
+  assert.match(c.game.state().error, /^This game could not load: .*403/)
+  // a level: retried too, then the exit to it goes inert with a notice
+  const lab = s.pinned["levels/lab-1.hpk"].url
+  const d = await startPlayer({ files: s.all, pinned: s.pinned, route: (u, n) => (u === lab && n <= 2 ? 503 : undefined) })
+  const r = await d.game.replay(qmlScript().inputs)
+  assert.deepEqual([r.level, r.status, r.score], [SPLIT_GOLDEN.key, SPLIT_GOLDEN.status, SPLIT_GOLDEN.score], "the level arrived on the third try")
+  // a bad bundle (wrong bytes for its listed hash) is still refused
+  const bad = s.files["/art/5949f7c5c5b45e1d.hpk"].slice()
+  bad[100] ^= 1
+  const e = await startPlayer({ files: Object.assign({}, s.files, { "/art/5949f7c5c5b45e1d.hpk": bad }) })
+  assert.match(e.game.state().error, /^This game was refused: /)
+})

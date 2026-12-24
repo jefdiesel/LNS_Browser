@@ -7,6 +7,11 @@
 // level arrives). A split v3 game (PACK_FORMAT.md "Split packs v3") also has art/<sha16>.hpk bundles, all
 // fetched before the start level and checked against the full sha256 its game file lists. The gateway checks
 // every file against the SHA-256 pinned in the name's listing.
+// Pinned files: the page's data-files maps each file (path relative to the game file's folder) to
+// { url, sha256 }, the address of the version the page was made from, so a republish while someone plays
+// never mixes versions. Every file is checked against that sha256; a file the map does not name, or whose
+// pinned address is gone (404), is fetched by path and must still match. A passing gateway error (502, 503,
+// 504, or no answer) is tried again a few times before the game says it could not load.
 //
 // Fixed 60 steps/s from a requestAnimationFrame accumulator, catch-up capped at 4 steps a frame.
 // The playfield is composed in JS into one RGBA buffer (Art.drawWorld + bufferSink, "mode B"), put into a
@@ -31,6 +36,7 @@ const view = document.getElementById("lns-game-screen")
 const statusLine = document.getElementById("lns-game-status")
 const artPath = main.dataset.art || "/game.hpk"
 const folder = artPath.slice(0, artPath.lastIndexOf("/") + 1)
+const pinned = readPinned(main.dataset.files)
 const ctx = view.getContext("2d", { alpha: false })
 const pf = document.createElement("canvas")
 pf.width = W; pf.height = PH
@@ -52,21 +58,77 @@ function say(text) { if (statusLine.textContent !== text) statusLine.textContent
 
 // ------------------------------------------------------------------ loading
 
+/** The page's pinned files ({ rel: { url, sha256 } }), keeping only same-site URLs and well-formed hashes. */
+function readPinned(text) {
+    const out = {}
+    let j = null
+    try { j = JSON.parse(text || "{}") } catch (e) { j = null }
+    if (!j || typeof j !== "object" || Array.isArray(j)) return out
+    for (const rel in j) {
+        const v = j[rel]
+        if (!Object.prototype.hasOwnProperty.call(j, rel) || !v || typeof v.url !== "string" || typeof v.sha256 !== "string") continue
+        if (!/^\/(?!\/)/.test(v.url) || !/^[0-9a-f]{64}$/.test(v.sha256)) continue
+        out[rel] = { url: v.url, sha256: v.sha256 }
+    }
+    return out
+}
+
+const FETCH_RETRIES = [500, 1500, 3000] // ms before each new try of a passing gateway error
+const RETRY_STATUS = { 502: true, 503: true, 504: true }
+
+/** One URL's bytes: done({ bytes }) or done({ status, why }); a passing error (502/503/504, no answer) is tried again. */
+function fetchUrl(url, done, attempt) {
+    const n = attempt || 0
+    const again = function(why, status) {
+        if (n < FETCH_RETRIES.length) { setTimeout(function() { fetchUrl(url, done, n + 1) }, FETCH_RETRIES[n]); return }
+        done({ status: status, why: why + (n ? " (tried " + (n + 1) + " times)" : "") })
+    }
+    fetch(url, { credentials: "omit" }).then(function(r) {
+        if (r.ok) return r.arrayBuffer().then(function(b) { done({ bytes: new Uint8Array(b) }) })
+        if (RETRY_STATUS[r.status]) { again("the gateway answered " + r.status, r.status); return }
+        done({ status: r.status, why: "the gateway answered " + r.status })
+    }).catch(function(e) { again("no answer from the gateway" + (e && e.message ? " (" + e.message + ")" : ""), 0) })
+}
+
+/**
+ * A file of the game by its path relative to the game file's folder: the pinned address when the page names
+ * one (then the path if that address is gone), checked against its pinned sha256. done(bytes) or
+ * done({ why }) when it could not load (never a refusal: the bytes were not read).
+ */
+function fetchFile(rel, done) {
+    const pin = Object.prototype.hasOwnProperty.call(pinned, rel) ? pinned[rel] : null
+    const checked = function(bytes) {
+        if (pin && Hpk.sha256Hex(bytes) !== pin.sha256) { done({ why: "the game was published again since this page loaded: reload the page" }); return }
+        done(bytes)
+    }
+    const byPath = function() {
+        fetchUrl(folder + rel, function(r) { if (r.bytes) checked(r.bytes); else done({ why: r.why }) })
+    }
+    if (!pin) { byPath(); return }
+    fetchUrl(pin.url, function(r) {
+        if (r.bytes) checked(r.bytes)
+        else if (r.status === 404) byPath()
+        else done({ why: r.why })
+    })
+}
+
+let artLoadFailed = false // a v3 art bundle could not load (then the game "could not load", it was not refused)
+
 function levelLoader(key, done) {
     const k = String(key)
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(k)) { done("not a level key"); return }
-    fetch(folder + "levels/" + k + ".hpk", { credentials: "omit" })
-        .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
-        .then(function(b) { done(new Uint8Array(b)) }, function(e) { done("levels/" + k + ".hpk could not load: " + (e && e.message ? e.message : e)) })
+    fetchFile("levels/" + k + ".hpk", function(r) { done(r instanceof Uint8Array ? r : "levels/" + k + ".hpk could not load: " + r.why) })
 }
 
 /** Split v3: an art bundle by the sha256 its game file lists (art/<first 16 hex>.hpk next to the game file). */
 function artLoader(sha, done) {
     const h = String(sha)
     if (!/^[0-9a-f]{64}$/.test(h)) { done("not a bundle hash"); return }
-    fetch(folder + "art/" + h.slice(0, 16) + ".hpk", { credentials: "omit" })
-        .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
-        .then(function(b) { done(new Uint8Array(b)) }, function(e) { done(e && e.message ? e.message : String(e)) })
+    fetchFile("art/" + h.slice(0, 16) + ".hpk", function(r) {
+        if (r instanceof Uint8Array) { done(r); return }
+        artLoadFailed = true
+        done(r.why)
+    })
 }
 
 function newG(extra) {
@@ -85,9 +147,10 @@ function loadBytes(bytes) {
     if (Hpk.fileVersion(bytes) === Hpk.HPK_VERSION_V3) { // split v3: fetch and check the art bundles first
         p.loadingKey = "the game's art"
         say("Loading the game's art…")
+        artLoadFailed = false
         World.loadGame3(bytes, artLoader, function(r3) {
             p.loadingKey = ""
-            if (!r3.ok) { fail("This game was refused: " + r3.why); return }
+            if (!r3.ok) { fail((artLoadFailed ? "This game could not load: " : "This game was refused: ") + r3.why); return }
             say("")
             startSplit(r3.art, null)
         })
@@ -682,7 +745,7 @@ async function replay(inputs) {
         hash: g.split ? Sim.hex8(Sim.simHash(s)) : Sim.hex8(Sim.worldHash(g.world)) }
 }
 window.lnsGame = {
-    state: function() { return { loaded: p.loaded, error: p.loadError, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
+    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
     resume: function() { p.autoRun = true; fresh = true }
 }
@@ -692,6 +755,7 @@ window.lnsGame = {
 fit()
 requestAnimationFrame(frame)
 say("Loading the game…")
-fetch(artPath, { credentials: "omit" })
-    .then(function(r) { if (!r.ok) throw new Error("the gateway answered " + r.status); return r.arrayBuffer() })
-    .then(function(b) { loadBytes(new Uint8Array(b)) }, function(e) { fail("The game file could not load: " + (e && e.message ? e.message : e)) })
+fetchFile(artPath.slice(folder.length), function(r) {
+    if (r instanceof Uint8Array) loadBytes(r)
+    else fail("The game file could not load: " + r.why)
+})
