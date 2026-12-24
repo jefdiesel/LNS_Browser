@@ -258,6 +258,7 @@ function moveSelect(d) {
 function restart() {
     if (!g) return
     music.held = null
+    g.pickup = null
     if (g.split) { g.game.restart(); g.world = g.game.w } else g.world = Sim.worldInit(g.levels, 0)
     g.ended = false; g.acc = 0; g.downFor = 0
     p.newBest = false
@@ -575,9 +576,15 @@ function stepWith(input) {
     // only a step taken while playing raises events (a finished state keeps its last ones)
     const live0 = !!(s0 && s0.status === Sim.ST_PLAYING && music.ctx && music.on)
     const alive0 = live0 ? s0.movers.map(function(m) { return m.alive }) : null
+    const before = Art.pickupBefore(s0)
     let took = true
     if (g.split) { took = g.game.step(input); if (took) g.steps++ }
     else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
+    if (took) { // a pickup's banner for 2 s (display only)
+        const pb = Art.pickupBanner(before, (g.split ? g.game.w : g.world).s)
+        if (pb) { g.pickup = pb; g.pickupEnd = g.steps + Art.BANNER_FRAMES }
+        else if (g.pickup && g.steps >= g.pickupEnd) g.pickup = null
+    }
     if (!live0 || !took) return
     const h = g.split ? g.game.holding : null
     if (h && !h.start && h.snapshot) {
@@ -738,6 +745,11 @@ function draw() {
             : st === 5 ? ("SCORE " + p.score + " · JUMP OR R TO START AGAIN")
             : ("SCORE " + p.score + " · BEST " + p.best + " · R TO START OVER")
         text(line, W / 2, 102, 8, "#cccccc", { align: "center" })
+    }
+    if (g.pickup && p.status === 0) {
+        box(0, 22, W, 38, "rgba(0,0,0,0.55)")
+        text(g.pickup.title, W / 2, 25, 16, "#ffd25a", { align: "center", bold: true })
+        text(g.pickup.sub, W / 2, 46, 9, "#ffffff", { align: "center" })
     }
     if (p.paused) { box(W / 2 - 40, H / 2 - 10, 80, 20, "rgba(0,0,0,0.6)"); text("PAUSED", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) }
     if (p.loadingKey) {

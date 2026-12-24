@@ -118,6 +118,8 @@ Item {
     property bool lookChosen: false         // picked in this session (a late lookMemory must not override it)
     property var lookNames: []
     property var boostList: []              // HUD: running power-ups [{ kind, x, secs, red }]
+    property string pickupTitle: ""         // a pickup's banner for 2 s (Art.pickupBanner): "DOUBLE JUMP · 20 S"
+    property string pickupSub: ""           // and what it does: "JUMP AGAIN IN THE AIR"
     property bool filming: false
     property int filmShots: 0
     property string filmError: ""
@@ -143,6 +145,7 @@ Item {
         if (g && g.rec) { Replay.reset(g.rec); g.won = false }
         if (g && g.split) g.diverged0 = g.game.stats.divergedSteps
         runSerial++
+        pickupTitle = ""; pickupSub = ""
         finish = null
         claimState = ""
         claimMessage = ""
@@ -507,8 +510,12 @@ Item {
             if (g.downFor >= retryFrames && retryLevel(true)) applied |= Sim.IN_RETRY
         }
         input = input & 255
+        var before = Art.pickupBefore(g.world.s)
         if (g.split) { if (!g.game.step(input)) return; g.steps++ }
         else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
+        var pb = Art.pickupBanner(before, g.world.s)
+        if (pb) { pickupTitle = pb.title; pickupSub = pb.sub; g.pickupEnd = g.steps + Art.BANNER_FRAMES }
+        else if (pickupTitle !== "" && g.steps >= (g.pickupEnd | 0)) { pickupTitle = ""; pickupSub = "" }
         recordStep(input | applied)
     }
     /** A step the engine took (split: g.game.step said yes): into the replay, until the run is won. */
@@ -1055,6 +1062,30 @@ Item {
                 textFormat: Text.PlainText
                 text: (claimButton.canPress ? "ENTER CLAIMS · " : "") + "R START OVER · ESC CLOSE"
                 color: "#888888"; font.family: "Menlo"; font.pixelSize: 8
+            }
+        }
+
+        // A pickup's name, how long it lasts and what it does, big for 2 s (display only).
+        Column {
+            objectName: "lnsGamePickup"
+            visible: player.pickupTitle !== "" && player.loaded && !player.selecting && player.finish === null
+            x: 0; y: 26; width: Art.SCREEN_W
+            spacing: 2
+            Text {
+                objectName: "lnsGamePickupTitle"
+                width: parent.width; horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                text: player.pickupTitle
+                color: "#ffd25a"; style: Text.Outline; styleColor: "#000000"
+                font.family: "Menlo"; font.pixelSize: 16; font.bold: true
+            }
+            Text {
+                objectName: "lnsGamePickupSub"
+                width: parent.width; horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                text: player.pickupSub
+                color: "#ffffff"; style: Text.Outline; styleColor: "#000000"
+                font.family: "Menlo"; font.pixelSize: 9
             }
         }
 

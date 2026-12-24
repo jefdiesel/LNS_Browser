@@ -15,6 +15,42 @@ import * as Sim from "./sim.mjs"
 
 export const SCREEN_W = 320, SCREEN_H = 240, HUD_H = 48, PLAY_H = 192
 
+// ---------------------------------------------------------------- pickup banner (display only, not game rules)
+
+/** What each power-up is called and does, by boost kind (sim.mjs BOOST_*), for the banner a pickup shows. */
+export const BOOST_LABELS = [null,
+    { name: "SUPER JUMP", how: "JUMP HIGHER" },
+    { name: "SPEED", how: "RUN FASTER" },
+    { name: "FLOATY", how: "FALL SLOWLY" },
+    { name: "DOUBLE JUMP", how: "JUMP AGAIN IN THE AIR" },
+    { name: "MAGNET", how: "COINS COME TO YOU" },
+    { name: "FREEZE", how: "ENEMIES STOP" },
+    { name: "SHIELD", how: "BLOCKS THE NEXT HIT" }]
+/** Steps (60 a second) a pickup banner stays up. */
+export const BANNER_FRAMES = 120
+/** The player's power-ups before a step, for pickupBanner. */
+export function pickupBefore(s) {
+    if (!s) return null
+    return { boost: s.boost ? s.boost.slice() : [], power: s.power | 0 }
+}
+/**
+ * The banner for what a step picked up: { title, sub, kind } ("DOUBLE JUMP · 20 S" / "JUMP AGAIN IN THE AIR"), or null.
+ * A power-up whose timer went up was picked up (timers only count down otherwise); growing big is kind 0.
+ */
+export function pickupBanner(before, s) {
+    if (!before || !s || !s.boost) return null
+    for (let k = 1; k < BOOST_LABELS.length; k++) {
+        const now = s.boost[k] | 0, was = before.boost[k] | 0
+        if (now > was) {
+            const L = BOOST_LABELS[k]
+            const dur = k === Sim.BOOST_SHIELD ? "ONE HIT" : Math.max(1, Math.round(now / 60)) + " S"
+            return { title: L.name + " · " + dur, sub: L.how, kind: k }
+        }
+    }
+    if (before.power === Sim.POWER_SMALL && (s.power | 0) >= Sim.POWER_BIG) return { title: "BIG · ONE FREE HIT", sub: "A HIT MAKES YOU SMALL AGAIN", kind: 0 }
+    return null
+}
+
 /**
  * Decode everything the levels draw. opts.maxPixels caps the decoded pixels (mirrored copies count).
  * Returns { ok: true, sprites: { [si]: {...} }, tilesets: { [ti]: {...} }, pixels } or { ok: false, why }.
