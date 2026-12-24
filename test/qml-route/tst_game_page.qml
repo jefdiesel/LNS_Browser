@@ -55,7 +55,8 @@ Item {
         function pageTab(seq) {
             var t = main.tabs[main.activeTabIndex]
             main.patchTabById(t.id, { url: "lns://manings/", kind: "lns", host: "manings", siteBase: "lns://manings", navSeq: seq, loading: false,
-                fallbackCardState: null, notFoundState: null, staticDoc: null, storageError: null, title: "" })
+                fallbackCardState: null, notFoundState: null, staticDoc: null, storageError: null, title: "",
+                history: ["lns://manings/"], historyIdx: 0, historyMeta: [{ url: "lns://manings/", title: "", name: "manings" }] })
             main.activeNavTabId = t.id
             main.activeNavSeq = seq
             return t.id
@@ -197,7 +198,7 @@ Item {
             pageTab(590)
             var t = gameCard(590, true, "Manings: Swamp, Lab, Sewers")
             compare(t.title, "Manings: Swamp, Lab, Sewers", "not game.hpk")
-            compare(t.historyMeta.title, "Manings: Swamp, Lab, Sewers")
+            compare(t.historyMeta[t.historyIdx].title, "Manings: Swamp, Lab, Sewers", "Back/Forward list title (historyMeta is one entry per history step)")
             compare(main.browsingHistory[0].title, "Manings: Swamp, Lab, Sewers")
             compare(t.fallbackCardState.filename, "game.hpk", "Save keeps the file name")
             main.openAddFavoriteDialog()
@@ -241,7 +242,7 @@ Item {
             compare(findByName(main, "lnsb.fallback.playLabel").text, "Opening…", "the button changes at once")
             var t = main.tabs[main.activeTabIndex]
             verify(t.navSeq > 620, "the address loads again")
-            compare(t.url, "lns://manings/")
+            verify(t.url === "lns://manings" || t.url === "lns://manings/", "the same address (the browser drops the trailing slash): " + t.url)
         }
 
         function test_13_esc_closes_an_open_panel_before_the_game() {
