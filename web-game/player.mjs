@@ -425,7 +425,7 @@ function sfxNote(ws, level, alive0) {
     }
 }
 /** Sound can be heard now: on, not paused, the page shown (a song also stops after a win or game over; effects don't). */
-function soundLive() { return music.on && !p.paused && document.visibilityState === "visible" }
+function soundLive() { return music.on && !p.paused && inView && document.visibilityState === "visible" }
 /** Off, paused or hidden: effects still sounding stop, and the ones queued for the next frame are dropped. */
 function sfxSilence() {
     music.pending = {}
@@ -519,6 +519,23 @@ function toggleMusic() {
     dirty = true
 }
 document.addEventListener("visibilitychange", function() { safely(musicUpdate) })
+// The canvas out of sight (a framing page hid this game's panel, or scrolled far away): a run pauses and the sound
+// stops, so a game switched away from never plays under the next one. Back in sight it stays paused: a tap or P.
+let inView = true
+if (typeof IntersectionObserver === "function") {
+    try {
+        new IntersectionObserver(function(entries) {
+            const e = entries[entries.length - 1]
+            const v = !!(e && e.isIntersecting)
+            if (v === inView) return
+            inView = v
+            if (!v && p.loaded && p.status === Sim.ST_PLAYING && !p.paused && !p.selecting && !p.titling) setPaused(true)
+            keysDown = {}
+            safely(musicUpdate)
+            dirty = true
+        }).observe(view)
+    } catch (e) {}
+}
 
 // ------------------------------------------------------------------ input
 
@@ -673,7 +690,7 @@ function syncState() {
 }
 
 function running() {
-    return p.autoRun && p.loaded && !p.paused && !p.selecting && !p.titling && document.visibilityState === "visible"
+    return p.autoRun && p.loaded && !p.paused && !p.selecting && !p.titling && inView && document.visibilityState === "visible"
 }
 
 function frame(t) {
@@ -797,7 +814,7 @@ function draw() {
         text(g.pickup.title, W / 2, 25, 16, "#ffd25a", { align: "center", bold: true })
         text(g.pickup.sub, W / 2, 46, 9, "#ffffff", { align: "center" })
     }
-    if (p.paused && (p.status === 0 || p.status === 2 || p.status === 3)) { box(W / 2 - 40, H / 2 - 10, 80, 20, "rgba(0,0,0,0.6)"); text("PAUSED", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) } // only while a run is going, never over an end panel
+    if (p.paused && (p.status === 0 || p.status === 2 || p.status === 3)) { box(W / 2 - 80, H / 2 - 10, 160, 20, "rgba(0,0,0,0.88)"); text("PAUSED · P OR TAP TO PLAY", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) } // one banner, as in LNS Browser
     if (p.loadingKey) {
         const label = "Loading " + p.loadingKey + "…"
         ctx.font = (10 * k) + "px " + FONT
@@ -822,14 +839,16 @@ function framedAndBlurred() {
     return framed && !document.hasFocus()
 }
 function drawClickToPlay() {
-    box(W / 2 - 70, H - 34, 140, 20, "rgba(0,0,0,0.85)")
-    text(matchMedia("(pointer: coarse)").matches ? "TAP TO PLAY" : "CLICK TO PLAY", W / 2, H - 29, 10, "#ffd25a", { align: "center", bold: true })
+    const y = p.titling ? 194 : H - 34 // on the title: between the start line and the credit
+    box(W / 2 - 70, y, 140, 20, "rgba(0,0,0,0.85)")
+    text(matchMedia("(pointer: coarse)").matches ? "TAP TO PLAY" : "CLICK TO PLAY", W / 2, y + 5, 10, "#ffd25a", { align: "center", bold: true })
 }
 window.addEventListener("focus", function() { dirty = true })
 window.addEventListener("blur", function() { dirty = true })
 view.addEventListener("pointerdown", function() {
     if (!document.hasFocus()) window.focus()
     if (p.titling) { safely(musicUnlock); leaveTitle() } // a tap on the title starts (and unlocks sound)
+    else if (p.paused && !p.selecting) { safely(musicUnlock); setPaused(false) } // the banner says a tap plays on
 })
 
 function drawHud() {
@@ -854,7 +873,8 @@ function drawHud() {
 
 /** The title screen: the first level dimmed, the game's name, the default character idle, how to start. */
 function drawTitle() {
-    if (g.world.s) ctx.drawImage(pf, 0, 0, W * p.k, PH * p.k)
+    // the first level as it stands before the first step (nothing has composed it yet)
+    if (g.world.s) { if (!g.titleBg) { g.prev.fill(1); composePlayfield(); g.titleBg = true } ctx.drawImage(pf, 0, 0, W * p.k, PH * p.k) }
     box(0, 0, W, H, "rgba(13,13,23,0.72)")
     const P = g.pack.looks
     if (P && g.art) {
@@ -867,7 +887,7 @@ function drawTitle() {
     text(tp[0].toUpperCase().slice(0, 24), W / 2, 34, 22, "#ffd25a", { align: "center", bold: true })
     if (tp[1]) text(tp[1].toUpperCase().slice(0, 48), W / 2, 64, 9, "#ffffff", { align: "center" })
     const touch = matchMedia("(pointer: coarse)").matches
-    if ((p.selectTick % 10) < 7) text(touch ? "TAP TO START" : "SPACE, ENTER OR TAP TO START", W / 2, 178, 10, "#ffffff", { align: "center", bold: true })
+    text(touch ? "TAP TO START" : "SPACE, ENTER OR TAP TO START", W / 2, 178, 10, (p.selectTick % 10) < 7 ? "#ffffff" : "#8a8aa0", { align: "center", bold: true })
     if (p.soundNotice) text(p.soundNotice, W / 2, 200, 8, "#ffd25a", { align: "center" })
     const name = String(main.dataset.name || "")
     const credit = artCredit()
