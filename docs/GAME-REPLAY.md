@@ -17,7 +17,7 @@ UTF-8 JSON, one object:
   "name": "gauntletrun",
   "look": 3,
   "engine": "lns-sim/2",
-  "browser": "0.6.4",
+  "browser": "0.6.5",
   "rate": 60,
   "start": "<level key the run began in: the game's own start level>",
   "steps": 15234,
