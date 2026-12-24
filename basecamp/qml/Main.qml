@@ -6660,6 +6660,10 @@ Item {
             else if (root.activeTab) root.setZoom(100)
         }
     }
+    // Something the Escape shortcut below closes is open: the game (which takes Esc to close itself) lets it go first.
+    readonly property bool escapeClosesPanel: addFavoriteOpen || renameFavoriteTarget !== null || menuOpen || navDropdownMode !== ""
+        || tileMenuTarget !== null || historyClearConfirm || findOpen || pendingDownload !== null || pendingExternalUrl !== ""
+        || downloadsDrawerOpen || settingsOpen || publishOpen || verifiedDrawerOpen || filesDrawerOpen
     Shortcut {
         sequences: ["Escape"]
         onActivated: {
@@ -6691,10 +6695,13 @@ Item {
                 root.pendingExternalUrl = ""
             } else if (root.downloadsDrawerOpen) {
                 root.downloadsDrawerOpen = false
+                if (root.gameTestOpen) root.focusActiveViewport() // back to the game, which stays
             } else if (root.settingsOpen) {
                 root.settingsOpen = false
+                if (root.gameTestOpen) root.focusActiveViewport()
             } else if (root.publishOpen) {
                 root.publishOpen = false
+                if (root.gameTestOpen) root.focusActiveViewport()
             } else if (root.verifiedDrawerOpen) {
                 root.verifiedDrawerOpen = false
                 if (verBadge && verBadge.visible) verBadge.forceActiveFocus()
@@ -10276,6 +10283,8 @@ Item {
                             root.gameTitleFromPlayer(item) // a game loaded at once (later: onLoadedChanged)
                         }
                     }
+                    // Esc closes an open panel first (Settings, Downloads, Publish, a popup), then the game
+                    Binding { target: gameTestLoader.item; property: "escapeYields"; value: root.escapeClosesPanel; when: gameTestLoader.item !== null }
                     Connections {
                         target: gameTestLoader.item
                         ignoreUnknownSignals: true

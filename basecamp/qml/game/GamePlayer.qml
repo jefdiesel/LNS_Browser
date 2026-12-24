@@ -91,6 +91,9 @@ Item {
     property string hudTime: ""
 
     signal closeRequested()
+    // Set by the host while it has a panel or popup open that Esc closes: Esc then goes to the host (closes the panel)
+    // and the game stays; the close button still closes the game.
+    property bool escapeYields: false
     // Character select (cosmetic only: no effect on the sim, hashes or replays). lookMemory = [{key, look}] from the
     // browser (core browser_state game_looks); lookPicked asks it to remember a pick for this game.
     property var lookMemory: []
@@ -428,6 +431,7 @@ Item {
     function isGameKey(event) {
         if (event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) return false
         var k = event.key
+        if (k === Qt.Key_Escape && escapeYields) return false // the host's open panel takes Esc first
         return keyBit(k) !== 0 || k === Qt.Key_R || k === Qt.Key_P || k === Qt.Key_M || k === Qt.Key_Escape || k === Qt.Key_C || k === Qt.Key_Return || k === Qt.Key_Enter
     }
     function keyMask() {

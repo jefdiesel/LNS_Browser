@@ -242,6 +242,24 @@ Item {
             compare(t.url, "lns://manings/")
         }
 
+        function test_13_esc_closes_an_open_panel_before_the_game() {
+            pageTab(630)
+            var panels = ["settingsOpen", "downloadsDrawerOpen", "publishOpen"]
+            for (var i = 0; i < panels.length; i++) {
+                var p = openGame()
+                main[panels[i]] = true
+                verify(p.escapeYields, "the player lets Esc go while " + panels[i])
+                p.forceActiveFocus()
+                keyClick(Qt.Key_Escape)
+                verify(!main[panels[i]], "Esc closed " + panels[i])
+                verify(main.gameTestOpen, "and not the game")
+                verify(!p.escapeYields)
+                tryVerify(function() { return p.activeFocus }, 2000, "the game has the keys again")
+                keyClick(Qt.Key_Escape)
+                verify(!main.gameTestOpen, "the next Esc closes the game")
+            }
+        }
+
         function test_3_switching_tabs_closes_the_game() {
             main.openNewTab("", false)
             main.selectTab(0)
