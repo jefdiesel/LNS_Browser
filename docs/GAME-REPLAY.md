@@ -56,9 +56,11 @@ take (a level still loading) is never recorded, so every recorded step is a real
   "collect every chip within 160 s". An exit to another level is a crossing, not a win. The run started at the game's
   own start level in this sitting. Pausing is fine (paused frames are not steps).
 - The replay JSON is at most 256 KiB. A longer run is not sent: the screen says "Run too long to claim".
+  Inside Basecamp the limit is lower: Basecamp hands at most 65,536 characters of one string to another app, so the
+  Browser sends a replay of at most 65,536 bytes (a 10-level world is expected at 10–30 KB).
 - The finish screen shows: time (m:ss.cc from steps / 60), chips, score, lives, and a **Claim your Finisher NFT**
   button. The button turns to "Opening Logos Pioneers…" and disables at once, then shows the plain result
-  ("Sent to Logos Pioneers" / the reason it failed). One claim per run.
+  ("Sent to Logos Pioneers" / the reason it failed). A failed claim (no Logos Pioneers yet, a cancel, a refusal) can be tried again; once one is sent, the run is done.
 
 ## 3. The handoff intent `lez.game.finish` v1
 

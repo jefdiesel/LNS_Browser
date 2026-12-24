@@ -122,9 +122,10 @@ Item {
     property int claimMaxBytes: Replay.MAX_BYTES // a longer replay is not sent ("Run too long to claim")
     property int runSerial: 0               // a new run (a game opening, restart()): an older claim's answer is dropped
     property var finish: null               // a won, claimable run: { steps, time, score, coins, lives, key, hash, gameId, title, replay ("" = not sendable) }
-    property string claimState: ""          // "" (can claim) | "sending" | "sent" | "failed" | "blocked" (not sendable)
+    property string claimState: ""          // "" (can claim) | "sending" | "sent" | "failed" (can try again) | "blocked" (not sendable)
     property string claimMessage: ""        // the plain line under the button
-    readonly property bool claimReady: finish !== null && claimState === ""
+    // A claim that failed (no Logos Pioneers yet, a cancel, a refusal) can be tried again; only a sent claim ends it.
+    readonly property bool claimReady: finish !== null && (claimState === "" || claimState === "failed")
     signal claimRequested(int serial, string replay)
     /** A claim may be offered: a split v3 game with a game id, opened from a root list. */
     function canClaim() {
@@ -157,7 +158,7 @@ Item {
         claimState = sendable ? "" : "blocked"
         claimMessage = sendable ? "" : (g.rec.broken ? "This run can't be claimed" : "Run too long to claim")
     }
-    /** The Claim button: once per run. */
+    /** The Claim button: until one claim of this run is sent. */
     function claim() {
         if (!claimReady || !finish.replay) return false
         claimState = "sending"
@@ -996,7 +997,7 @@ Item {
                         objectName: "lnsGameClaimLabel"
                         anchors.centerIn: parent
                         textFormat: Text.PlainText
-                        text: player.claimState === "sending" ? "Opening Logos Pioneers…" : "Claim your Finisher NFT"
+                        text: player.claimState === "sending" ? "Opening Logos Pioneers…" : player.claimState === "failed" ? "Try the claim again" : "Claim your Finisher NFT"
                         color: claimButton.canPress ? "#ffd25a" : "#888888"
                         font.family: "Menlo"; font.pixelSize: 8
                     }

@@ -143,7 +143,12 @@ Item {
             p.claimAnswered(p.runSerial, false, "Install Logos Pioneers to claim")
             compare(p.claimState, "failed")
             compare(findByName(p, "lnsGameClaimMessage").text, "Install Logos Pioneers to claim")
-            verify(!p.claim(), "a failed claim is still the run's one claim")
+            compare(findByName(p, "lnsGameClaimLabel").text, "Try the claim again")
+            verify(p.claim(), "a failed claim (no Logos Pioneers yet) can be tried again")
+            compare(p.claimState, "sending")
+            p.claimAnswered(p.runSerial, true, "Sent to Logos Pioneers")
+            compare(p.claimState, "sent")
+            verify(!p.claim(), "a sent claim is the run's last")
             p.destroy()
         }
 
