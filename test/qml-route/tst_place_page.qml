@@ -1,0 +1,146 @@
+import QtQuick
+import QtTest
+import "qml"
+import "qml/logic.mjs" as Logic
+
+// The Logos Map place page with a fake host standing for Main.qml + logos_map_core (answers shaped like the live
+// chain's, 12-24): text first, the map after "busy", trusted photos at once, the others only after a press, and a
+// name that is not a place (or no Logos Map at all) leaves the no-site page alone.
+Item {
+    id: top
+    width: 1000; height: 800
+    property var calls: []
+    property var released: []
+    property var opened: []
+    property int mapBusy: 2
+    property bool noCore: false
+    readonly property string png: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    readonly property string trustedHash: "ab".repeat(32)
+    readonly property string strangerHash: "cd".repeat(32)
+    property int srcN: 0
+
+    QtObject {
+        id: host
+        function callMap(method, args, done, failed, timeoutMs) {
+            top.calls.push(method + "(" + args.join(",") + ")")
+            Qt.callLater(function() {
+                if (top.noCore) { failed("module logos_map_core is not loaded"); return }
+                var n = args[0]
+                if (method === "place") {
+                    if (n !== "newyorkcity-ny") { done(null); return }
+                    done({ name: "newyorkcity-ny", title: "New York City", kind: "city", lat: 40.7128, lon: -74.006,
+                        card: { text: "New York is the most populous city.", facts: [["Founded", "1624"]], sections: [["History", "Lenape land."]],
+                            population: 8804190, population_year: "2020", area_km2: 1213.4,
+                            pics: [{ role: "flag", src: top.png, by: "Zscout370", license: "CC BY-SA 3.0" }],
+                            source: { text: "https://en.wikipedia.org/wiki/New_York_City", text_license: "CC BY-SA 4.0" } } })
+                } else if (method === "posts") {
+                    done([{ by: "HmVUq8wP2xyz", name: "alice", at: 1798129031, text: "Lovely park.", photos: [top.trustedHash], trusted: true },
+                          { by: "Zz9yX8wV7uT6", name: "", at: 1798129000, text: "Look at this", photos: [top.strangerHash], trusted: false }])
+                } else if (method === "place_map") {
+                    if (top.mapBusy > 0) { top.mapBusy -= 1; done({ busy: true }); return }
+                    done({ busy: false, map: { src: top.png, width: 1280, height: 720, credit: "© OpenStreetMap contributors",
+                        words: [{ t: "Jersey City", x: 0.12, y: 0.31, k: "place", a: 0 }] } })
+                } else if (method === "place_photos") {
+                    done({ busy: false, photos: [] })
+                } else if (method === "post_photo") {
+                    done({ src: top.png })
+                } else failed("no such method")
+            })
+        }
+        function placeImageSource(d) { top.srcN += 1; return "image://sandbox-media/" + top.srcN }
+        function releaseRasterImage(u) { top.released.push(u) }
+        function openMap(params, done) { top.opened.push(JSON.stringify(params)); Qt.callLater(function() { done({ ok: true, message: "Opened in Logos Map." }) }) }
+    }
+
+    function findByName(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) { var f = findByName(kids[i], name); if (f) return f }
+        if (item.contentItem && item.contentItem !== item) { var g = findByName(item.contentItem, name); if (g) return g }
+        return null
+    }
+    function count(prefix) { var n = 0; for (var i = 0; i < calls.length; i++) if (calls[i].indexOf(prefix) === 0) n++; return n }
+
+    Component { id: pageC; PlacePage { width: 900; height: 700 } }
+
+    TestCase {
+        name: "PlacePage"
+        when: windowShown
+
+        function init() { top.calls = []; top.released = []; top.opened = []; top.mapBusy = 2; top.noCore = false }
+
+        function test_1_a_place_shows_text_first_then_the_map_and_photos() {
+            var p = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
+            tryVerify(function() { return p.hasPlace }, 3000)
+            compare(findByName(p, "lnsb.place.title").text, "New York City")
+            compare(findByName(p, "lnsb.place.kind").text, "City · 40.7128° N, 74.0060° W · on Logos Map")
+            compare(findByName(p, "lnsb.place.text").text, "New York is the most populous city.")
+            compare(findByName(p, "lnsb.place.text").textFormat, Text.PlainText)
+            verify(findByName(p, "lnsb.place.facts").visible)
+            compare(p.place.numbers[0].value, "8,804,190 (2020)")
+            verify(findByName(p, "lnsb.place.pics").visible)
+            compare(p.place.pics[0].source.indexOf("image://sandbox-media/"), 0, "the flag goes through the sandbox")
+            compare(findByName(p, "lnsb.place.source").text, "Text: https://en.wikipedia.org/wiki/New_York_City (CC BY-SA 4.0)")
+            // the map: busy twice (a second apart), then the picture with its credit
+            tryVerify(function() { return p.mapWaiting }, 3000)
+            verify(findByName(p, "lnsb.place.mapWait").visible)
+            tryVerify(function() { return p.mapView !== null }, 5000, "the map comes after busy")
+            compare(count("place_map("), 3)
+            verify(!findByName(p, "lnsb.place.mapWait").visible)
+            compare(findByName(p, "lnsb.place.mapCredit").text, "© OpenStreetMap contributors")
+            // posts: the trusted writer's photo loads at once, the other waits behind "Show the photo"
+            tryCompare(p.posts, "length", 2)
+            tryVerify(function() { return p.photoUrl(top.trustedHash) !== "" }, 3000)
+            compare(p.photoUrl(top.strangerHash), "")
+            compare(count("post_photo(" + top.strangerHash), 0, "not asked before the press")
+            var gate = findByName(p, "lnsb.place.photo." + top.strangerHash.slice(0, 8))
+            verify(gate.gated)
+            compare(gate.Accessible.name, "Show the photo")
+            gate.press() // below the fold in this window: pressed as Enter / the screen reader would
+            tryVerify(function() { return p.photoUrl(top.strangerHash) !== "" }, 3000)
+            compare(count("post_photo(" + top.strangerHash), 1)
+            verify(!gate.gated)
+            p.destroy()
+        }
+
+        function test_2_open_in_logos_map_says_what_happens() {
+            var p = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
+            tryVerify(function() { return p.hasPlace }, 3000)
+            var btn = findByName(p, "lnsb.place.open")
+            mouseClick(btn)
+            verify(p.opening, "the button answers at once")
+            tryCompare(p, "opening", false)
+            compare(top.opened, ['{"name":"newyorkcity-ny"}'])
+            compare(findByName(p, "lnsb.place.openMessage").text, "Opened in Logos Map.")
+            p.destroy()
+        }
+
+        function test_3_not_a_place_or_no_logos_map_leaves_the_no_site_page() {
+            var p = pageC.createObject(top, { host: host, name: "nobody-has-this-name-xq" })
+            tryVerify(function() { return p.asked }, 3000)
+            verify(!p.hasPlace)
+            compare(count("posts("), 0, "nothing more is asked")
+            p.destroy()
+            top.noCore = true
+            var q = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
+            tryVerify(function() { return q.asked }, 3000)
+            verify(!q.hasPlace)
+            q.destroy()
+        }
+
+        function test_4_another_name_lets_go_and_drops_late_answers() {
+            var p = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
+            tryVerify(function() { return p.hasPlace }, 3000)
+            tryVerify(function() { return p.photoUrl(top.trustedHash) !== "" }, 3000)
+            var held = p.heldSources.length
+            verify(held >= 2, "flag + photo held: " + held)
+            p.name = "nobody-has-this-name-xq"
+            compare(top.released.length, held, "every picture let go")
+            verify(!p.hasPlace)
+            wait(1500) // the old name's map answers would land here
+            compare(p.mapView, null)
+            p.destroy()
+        }
+    }
+}

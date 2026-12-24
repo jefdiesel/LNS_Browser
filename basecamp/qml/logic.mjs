@@ -10106,3 +10106,257 @@ export function createShelfSendController(invokeQueue) {
 
   return { trigger, reset, state };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Logos Map place page. A name with no site that Logos Map knows as a place (its logos_map_core answers place(name))
+// shows the place: plain text first, then the map picture and the photos people posted. Without Logos Map (or for a
+// name it does not know) the no-site page stays as it is. Everything the core sends is data: text is plain text,
+// pictures are PNG or JPEG data: URLs within caps, drawn through Basecamp's sandboxed image provider.
+// ---------------------------------------------------------------------------------------------------------------
+export const MAP_CORE_MODULE = "logos_map_core";
+export const MAP_OPEN_INTENT = "map.open";
+export const PLACE_TEXT_MAX = 4000;
+export const PLACE_FACTS_MAX = 40;
+export const PLACE_SECTIONS_MAX = 20;
+export const PLACE_SECTION_TEXT_MAX = 4000;
+export const PLACE_PICS_MAX = 8;
+export const PLACE_POSTS_MAX = 50;
+export const PLACE_POST_TEXT_MAX = 1000;
+export const PLACE_PHOTOS_MAX = 24;
+export const PLACE_MAP_MAX_BYTES = 2 * 1024 * 1024;
+export const PLACE_MAP_MAX_SIDE = 2048;
+export const PLACE_PHOTO_MAX_BYTES = 600 * 1024;
+export const PLACE_WORDS_MAX = 400;
+const PLACE_KINDS = { country: "Country", state: "State", capital: "Capital", city: "City", borough: "Borough", area: "Area", airport: "Airport" };
+
+function placeParse(raw) {
+  let cur = raw;
+  for (let d = 0; d < 2 && typeof cur === "string"; d++) {
+    try { cur = JSON.parse(cur); } catch (e) { return null; }
+  }
+  return cur;
+}
+
+/** Long text with its paragraphs kept: each paragraph cleaned like any shown text, the whole cut at max letters. */
+export function placeParagraphs(raw, max) {
+  const limit = Number(max) > 0 ? Math.floor(Number(max)) : PLACE_TEXT_MAX;
+  const parts = String(raw === undefined || raw === null ? "" : raw).split(/\r?\n/);
+  const out = [];
+  let len = 0;
+  for (let i = 0; i < parts.length && len < limit; i++) {
+    let p = sanitizeDisplayText(parts[i], limit + 1);
+    if (!p) continue;
+    if (len + p.length > limit) p = p.slice(0, Math.max(0, limit - len)).trim() + "…";
+    out.push(p);
+    len += p.length;
+  }
+  return out.join("\n\n");
+}
+
+/** A picture the page may draw: a PNG or JPEG base64 data: URL no bigger than maxBytes (decoded). "" otherwise. */
+export function placeImageSrc(raw, maxBytes) {
+  const s = typeof raw === "string" ? raw : "";
+  const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(s);
+  if (!m) return "";
+  const cap = Number(maxBytes) > 0 ? Number(maxBytes) : PLACE_PHOTO_MAX_BYTES;
+  if (Math.floor(m[2].length * 3 / 4) > cap) return "";
+  return s;
+}
+
+function placeNumber(v) {
+  const n = typeof v === "number" ? v : (typeof v === "string" && /^-?[0-9]+(\.[0-9]+)?$/.test(v) ? Number(v) : NaN);
+  return isFinite(n) ? n : NaN;
+}
+
+function placeGroup(n, digits) {
+  const fixed = n.toFixed(digits);
+  const dot = fixed.indexOf(".");
+  let whole = dot >= 0 ? fixed.slice(0, dot) : fixed;
+  const frac = dot >= 0 ? fixed.slice(dot) : "";
+  let sign = "";
+  if (whole.charAt(0) === "-") { sign = "-"; whole = whole.slice(1); }
+  let out = "";
+  for (let i = 0; i < whole.length; i++) {
+    if (i > 0 && (whole.length - i) % 3 === 0) out += ",";
+    out += whole.charAt(i);
+  }
+  return sign + out + frac;
+}
+
+/** "40.7128° N, 74.0060° W" for a point, "" when there is none. */
+export function placePointText(lat, lon) {
+  const a = placeNumber(lat), o = placeNumber(lon);
+  if (isNaN(a) || isNaN(o) || a < -90 || a > 90 || o < -180 || o > 180) return "";
+  return Math.abs(a).toFixed(4) + "° " + (a >= 0 ? "N" : "S") + ", " + Math.abs(o).toFixed(4) + "° " + (o >= 0 ? "E" : "W");
+}
+
+/** place(name)'s value made safe to show, or null (not a place, or nothing usable). */
+export function placeView(raw) {
+  const p = placeParse(raw);
+  if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+  const title = sanitizeDisplayText(p.title, 120);
+  const name = sanitizeEntryName(p.name);
+  if (!title && !name) return null;
+  const kind = typeof p.kind === "string" && Object.prototype.hasOwnProperty.call(PLACE_KINDS, p.kind) ? p.kind : "";
+  const lat = placeNumber(p.lat), lon = placeNumber(p.lon);
+  const point = placePointText(lat, lon);
+  const view = {
+    name: name, title: title || name, kind: kind, kindLabel: kind ? PLACE_KINDS[kind] : "Place",
+    lat: point ? lat : NaN, lon: point ? lon : NaN, pointText: point,
+    text: "", facts: [], sections: [], pics: [], numbers: [], sourceText: "", sourceLines: []
+  };
+  const c = p.card && typeof p.card === "object" && !Array.isArray(p.card) ? p.card : null;
+  if (!c) return view;
+  view.text = placeParagraphs(c.text, PLACE_TEXT_MAX);
+  const pop = placeNumber(c.population), area = placeNumber(c.area_km2);
+  if (!isNaN(pop) && pop >= 0) {
+    const year = sanitizeDisplayText(c.population_year, 12);
+    view.numbers.push({ label: "Population", value: placeGroup(Math.round(pop), 0) + (/^[0-9]{3,4}$/.test(year) ? " (" + year + ")" : "") });
+  }
+  if (!isNaN(area) && area >= 0) view.numbers.push({ label: "Area", value: placeGroup(area, area >= 100 ? 0 : 1) + " km²" });
+  const facts = Array.isArray(c.facts) ? c.facts : [];
+  for (let i = 0; i < facts.length && view.facts.length < PLACE_FACTS_MAX; i++) {
+    const f = facts[i];
+    if (!Array.isArray(f) || f.length < 2) continue;
+    const label = sanitizeDisplayText(f[0], 60), value = sanitizeDisplayText(f[1], 300);
+    if (label && value) view.facts.push({ label: label, value: value });
+  }
+  const secs = Array.isArray(c.sections) ? c.sections : [];
+  for (let i = 0; i < secs.length && view.sections.length < PLACE_SECTIONS_MAX; i++) {
+    const s = secs[i];
+    if (!Array.isArray(s) || s.length < 2) continue;
+    const head = sanitizeDisplayText(s[0], 100), body = placeParagraphs(s[1], PLACE_SECTION_TEXT_MAX);
+    if (head && body) view.sections.push({ title: head, text: body });
+  }
+  const pics = Array.isArray(c.pics) ? c.pics : [];
+  for (let i = 0; i < pics.length && view.pics.length < PLACE_PICS_MAX; i++) {
+    const q = pics[i];
+    if (!q || typeof q !== "object") continue;
+    const src = placeImageSrc(q.src, PLACE_PHOTO_MAX_BYTES);
+    if (!src) continue;
+    const role = q.role === "flag" ? "Flag" : (q.role === "seal" ? "Seal" : (q.role === "map" ? "Map" : "Photo"));
+    const by = sanitizeDisplayText(q.by, 80), lic = sanitizeDisplayText(q.license, 40);
+    view.pics.push({ src: src, role: role, credit: [by ? "By " + by : "", lic].filter(function (x) { return x !== ""; }).join(" · ") });
+  }
+  const so = c.source && typeof c.source === "object" ? c.source : null;
+  if (so) {
+    const t = sanitizeDisplayText(so.text, 200), tl = sanitizeDisplayText(so.text_license, 40), f = sanitizeDisplayText(so.facts, 200);
+    if (t) view.sourceLines.push("Text: " + t + (tl ? " (" + tl + ")" : ""));
+    if (f) view.sourceLines.push("Facts: " + f);
+  }
+  view.sourceText = view.sourceLines.join("\n");
+  return view;
+}
+
+function placeWhen(at) {
+  const n = placeNumber(at);
+  if (isNaN(n) || n <= 0) return "";
+  const d = new Date(n * 1000);
+  if (isNaN(d.getTime())) return "";
+  const m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return d.getUTCDate() + " " + m[d.getUTCMonth()] + " " + d.getUTCFullYear();
+}
+
+function placeWho(name, by) {
+  const n = sanitizeEntryName(name);
+  if (n) return n;
+  const b = sanitizeDisplayText(by, 64).replace(/[^1-9A-HJ-NP-Za-km-z]/g, "");
+  return b ? b.slice(0, 6) + "…" + b.slice(-4) : "someone";
+}
+
+function placeHashes(list, max) {
+  const out = [];
+  const a = Array.isArray(list) ? list : [];
+  for (let i = 0; i < a.length && out.length < max; i++) {
+    const h = typeof a[i] === "string" ? a[i].toLowerCase() : "";
+    if (/^[0-9a-f]{64}$/.test(h) && out.indexOf(h) < 0) out.push(h);
+  }
+  return out;
+}
+
+/** posts(name)'s value: newest first as given, at most 50, each with up to 4 photo hashes. */
+export function placePostsView(raw) {
+  const a = placeParse(raw);
+  const out = [];
+  if (!Array.isArray(a)) return out;
+  for (let i = 0; i < a.length && out.length < PLACE_POSTS_MAX; i++) {
+    const p = a[i];
+    if (!p || typeof p !== "object") continue;
+    const text = placeParagraphs(p.text, PLACE_POST_TEXT_MAX);
+    const photos = placeHashes(p.photos, 4);
+    if (!text && photos.length === 0) continue;
+    out.push({ who: placeWho(p.name, p.by), when: placeWhen(p.at), text: text, photos: photos, trusted: p.trusted === true });
+  }
+  return out;
+}
+
+/** place_map / place_photos answer {busy:true} while the core works: true then (ask again in a second). */
+export function placeBusy(raw) {
+  const v = placeParse(raw);
+  return !!(v && typeof v === "object" && v.busy === true);
+}
+
+/** place_map(name)'s value once ready: {src, width, height, credit, words:[{t, x, y, k, a}]}, or null. */
+export function placeMapView(raw) {
+  const v = placeParse(raw);
+  const m = v && typeof v === "object" && v.map && typeof v.map === "object" ? v.map : null;
+  if (!m) return null;
+  const src = placeImageSrc(m.src, PLACE_MAP_MAX_BYTES);
+  const w = Math.floor(placeNumber(m.width)), h = Math.floor(placeNumber(m.height));
+  if (!src || !(w > 0 && h > 0 && w <= PLACE_MAP_MAX_SIDE && h <= PLACE_MAP_MAX_SIDE)) return null;
+  const words = [];
+  const ws = Array.isArray(m.words) ? m.words : [];
+  for (let i = 0; i < ws.length && words.length < PLACE_WORDS_MAX; i++) {
+    const q = ws[i];
+    if (!q || typeof q !== "object") continue;
+    const t = sanitizeDisplayText(q.t, 60), x = placeNumber(q.x), y = placeNumber(q.y), ang = placeNumber(q.a);
+    if (!t || isNaN(x) || isNaN(y) || x < 0 || x > 1 || y < 0 || y > 1) continue;
+    const k = q.k === "street" || q.k === "spot" ? q.k : "place";
+    words.push({ t: t, x: x, y: y, k: k, a: isNaN(ang) ? 0 : Math.max(-90, Math.min(90, ang)) });
+  }
+  return { src: src, width: w, height: h, credit: sanitizeDisplayText(m.credit, 120) || "© OpenStreetMap contributors", words: words };
+}
+
+/** place_photos(name)'s value once ready: [{file, who, when, caption, trusted}], at most 24. */
+export function placePhotosView(raw) {
+  const v = placeParse(raw);
+  const a = v && typeof v === "object" && Array.isArray(v.photos) ? v.photos : [];
+  const out = [];
+  for (let i = 0; i < a.length && out.length < PLACE_PHOTOS_MAX; i++) {
+    const p = a[i];
+    if (!p || typeof p !== "object") continue;
+    const h = placeHashes([p.file], 1);
+    if (h.length === 0) continue;
+    // x / y are the map's own units, not degrees: a photo opens the map at the place's name
+    out.push({ file: h[0], who: placeWho(p.name, p.by), when: placeWhen(p.at), caption: sanitizeDisplayText(p.caption, 200),
+      trusted: p.trusted === true });
+  }
+  return out;
+}
+
+/** post_photo(hash)'s value: {src} as a JPEG/PNG data: URL within the photo cap, or "". */
+export function placePhotoSrc(raw) {
+  const v = placeParse(raw);
+  return v && typeof v === "object" ? placeImageSrc(v.src, PLACE_PHOTO_MAX_BYTES) : "";
+}
+
+/** map.open's params: the place by name, or a point as "lat,lon" (a photo). */
+export function mapOpenParams(name, lat, lon) {
+  const a = placeNumber(lat), o = placeNumber(lon);
+  if (!isNaN(a) && !isNaN(o) && placePointText(a, o)) return { at: a.toFixed(4) + "," + o.toFixed(4) };
+  const n = sanitizeEntryName(name);
+  return n ? { name: n } : null;
+}
+
+/** map.open's answer as a short line for the button. */
+export function mapOpenAnswer(a, b, c) {
+  const res = intentResult(a, b, c);
+  if (res.ok) return { ok: true, message: "Opened in Logos Map." };
+  switch (res.error) {
+    case "unavailable": return { ok: false, message: "Install or update Logos Map to open it there." };
+    case "not_declared": return { ok: false, message: "This browser did not declare map.open, so Basecamp refused it. Update the LNS Browser." };
+    case "cancelled": return { ok: false, message: "Cancelled in Logos Map." };
+    case "timeout": return { ok: false, message: "Logos Map did not answer in time." };
+    default: return { ok: false, message: "Logos Map could not open it" + (res.error && res.error !== "failed" ? " (" + String(res.error).slice(0, 120) + ")" : "") + "." };
+  }
+}

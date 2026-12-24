@@ -4495,7 +4495,8 @@ test("0.4.11 fetch route wiring in Main.qml", () => {
   assert.ok(mainQml.includes("privateOnlyFetch = Logic.privateOnlyFromConfig(cfg)"));
   // The inspector line and the badge width for the DIRECT label.
   assert.ok(mainQml.includes("text: root.activeFetchRoute.text"));
-  assert.ok(mainQml.includes("!root.activeBadge.direct) ? px(20)"));
+  assert.ok(mainQml.includes("!big && !root.activeBadge.direct && (root.narrowToolbar || !root.activeBadge.lezChunk)"), "DIRECT keeps its label, even in a narrow window");
+  assert.ok(mainQml.includes("implicitWidth: small ? px(20) : verTxt.implicitWidth + px(14)"));
   // Direct: an asynchronous direct manifest lookup first (stock Storage takes ~3 min), coalesced per CID,
   // and a late failure of an abandoned private probe is not taken for the direct answer.
   assert.ok(mainQml.includes('"storage_download_manifest", [key, "false", "false"]'));

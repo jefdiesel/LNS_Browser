@@ -12,7 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
-    readonly property string browserVersion: "0.6.7" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
+    readonly property string browserVersion: "0.6.8" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []
@@ -353,6 +353,30 @@ Item {
         }, function() {
             deliver({ ok: false, source: "", code: "error", reason: "image unavailable" })
         }, 15000)
+    }
+
+    // ── Logos Map place page (a name with no site that Logos Map knows as a place) ──
+    // logos_map_core is optional: without it every call fails and the no-site page stays as it is.
+    function callMap(method, args, done, failed, timeoutMs) {
+        callCore(Logic.MAP_CORE_MODULE, method, args, done, failed, timeoutMs)
+    }
+    // a PNG / JPEG data: URL (already checked) → an image://sandbox-media/ source, held until the page lets it go;
+    // "" on a Basecamp without SandboxImages (the picture is left out, never loaded directly)
+    function placeImageSource(dataUrl) {
+        if (!dataUrl || !hasSandboxImagesApi()) return ""
+        var u = ""
+        try { u = String(SandboxImages.sourceFor(dataUrl) || "") } catch (e) { u = "" }
+        if (u.indexOf("image://sandbox-media/") !== 0) return ""
+        retainSandboxImageUrl(u)
+        return u
+    }
+    function openMap(params, done) {
+        if (!bridgeReady || !logos.request) { done(Logic.mapOpenAnswer(false, null, "unavailable")); return }
+        try {
+            logos.request(Logic.MAP_OPEN_INTENT, params, function(a, b, c) { done(Logic.mapOpenAnswer(a, b, c)) })
+        } catch (e) {
+            done({ ok: false, message: "Basecamp could not open Logos Map." })
+        }
     }
 
     function requestPdfPageRender(cid, expectedSha256, pageNum, widthPx, onOk, onErr) {
@@ -7341,7 +7365,8 @@ Item {
                                 id: verBadge
                                 visible: root.activeBadge.visible
                                 readonly property bool big: (root.badgeExpanded || activeFocus) && root.activeBadge.verified
-                                readonly property bool small: root.activeBadge.verified && !big && (root.narrowToolbar || (!root.activeBadge.lezChunk && !root.activeBadge.direct))
+                                // narrow: the lez-chunk label shrinks to ✓ too; DIRECT (not fetched privately) always shows
+                                readonly property bool small: root.activeBadge.verified && !big && !root.activeBadge.direct && (root.narrowToolbar || !root.activeBadge.lezChunk)
                                 implicitWidth: small ? px(20) : verTxt.implicitWidth + px(14)
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
@@ -9625,13 +9650,26 @@ Item {
                         }
                     }
 
-                    // E. No Site (identical minimal view for unregistered, registered without a site, and disabled states)
+                    // E. No Site (identical minimal view for unregistered, registered without a site, and disabled states);
+                    // a name Logos Map knows as a place shows its place page instead
                     Rectangle {
                         visible: root.activeTabNoSite
                         anchors.fill: parent
                         color: root.slate
 
+                        PlacePage {
+                            id: placePage
+                            anchors.fill: parent
+                            visible: hasPlace
+                            name: (root.activeTabNoSite && root.activeTab.noSiteState) ? String(root.activeTab.noSiteState.name || "") : ""
+                            host: root
+                            uiScale: Theme.typography.scale || 1
+                            ink: root.ink; dim: root.dim; card: root.card; line: root.line; raised: root.raised
+                            brass: root.brass; slate: root.slate; focusRing: root.focusRing; sans: root.sans
+                        }
+
                         Text {
+                            visible: !placePage.hasPlace
                             anchors.centerIn: parent
                             width: Math.min(parent.width - px(48), px(500))
                             horizontalAlignment: Text.AlignHCenter
