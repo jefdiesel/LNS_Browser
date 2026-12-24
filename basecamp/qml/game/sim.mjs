@@ -6,9 +6,25 @@
 //
 // Plain ES2016 for Qt's V4 engine: no BigInt, no optional chaining, no `??`, no class fields.
 
-/** The version of these game rules, written into every replay (docs/GAME-REPLAY.md). test/game-replay.test.mjs pins
- * this file's SHA-256 to it: any change to this file must bump RULES (a referee refuses rules it doesn't have). */
-export const RULES = "lns-sim/1"
+/** The newest rules this file plays, the name written into a replay of a new run (docs/GAME-REPLAY.md).
+ * test/game-replay.test.mjs pins this file's SHA-256 to it: any change to this file must bump RULES (a referee refuses
+ * rules it doesn't have). Older rules stay playable for runs recorded under them. */
+export const RULES = "lns-sim/2"
+/**
+ * Rules versions, named as replays name them (sim.ts SIM_RULES). 2 fixed lifts (platforms moving vertically): rules 1
+ * compared the player's bottom, rounded up, with the platform's top, rounded down, after this frame's move, so a lift
+ * at a speed that is not a whole pixel a frame dropped its rider within a few frames, and a rising lift could pass up
+ * through a player falling onto it. Rules 2 compares in Q8 where both were at the start of the frame and lands on the
+ * platform's exact top. Levels whose moving platforms all move sideways play the same under both. A run's rules are
+ * chosen once (worldInit's rules, simInit's carry.rules, createGame's opts.rules), kept through exits, retries and
+ * continues, and are in no hash.
+ */
+export const SIM_RULES = { "lns-sim/1": 1, "lns-sim/2": 2 }
+export const RULES_LATEST = 2
+/** A rules name -> its number, or 0 for a name these rules don't have. */
+export function rulesNumber(name) { return Object.prototype.hasOwnProperty.call(SIM_RULES, name) ? SIM_RULES[name] : 0 }
+/** A rules number -> its name ("" for none). */
+export function rulesName(n) { for (const k in SIM_RULES) if (SIM_RULES[k] === n) return k; return "" }
 
 export const CELL_EMPTY = 0, CELL_SOLID = 1, CELL_ONEWAY = 2
 export const ENT = { player_spawn: 0, goal: 1, coin: 2, enemy: 3, moving_platform: 4, hazard: 5, collectible: 6, exit: 7, entry: 8, life: 9, grow: 10, power: 11 }
@@ -52,6 +68,7 @@ export function cellAt(L, tx, ty) {
 /** carry: { score, coins, lives, power, growPending, boost, taken, entry } (all optional), as in sim.ts. */
 export function simInit(L, carry) {
     const c = carry || {}
+    if (c.rules !== undefined && c.rules !== 1 && c.rules !== 2) throw Error("sim: unknown rules " + JSON.stringify(c.rules) + " (SIM_RULES maps a name like 'lns-sim/2' to its number)")
     const P = L.physics
     const at = c.entry !== undefined && c.entry >= 0 && c.entry < L.entities.length ? L.entities[c.entry] : null
     let spawn = at
@@ -73,7 +90,8 @@ export function simInit(L, carry) {
         lives: (c.lives !== undefined && c.lives !== null) ? c.lives : START_LIVES,
         power: power, invuln: 0, growPending: (c.growPending !== undefined && c.growPending !== null) ? c.growPending : 0,
         boost: boost, airJumped: 0,
-        exitTo: -1, exitEntry: -1, exitArmed: 0
+        exitTo: -1, exitEntry: -1, exitArmed: 0,
+        rules: c.rules !== undefined ? c.rules : RULES_LATEST // SIM_RULES; not part of simHash
     }
     for (let i = 0; i < L.entities.length; i++) {
         const e = L.entities[i]
@@ -152,6 +170,7 @@ export function simStep(L, s, input) {
     }
 
     // 2. Ride the platform stood on last frame.
+    const startPy = s.py // rules 2 lands on a platform the player was above at the start of the frame
     let carryX = 0
     if (s.groundPlat >= 0) {
         const m = s.movers[s.groundPlat]
@@ -223,22 +242,33 @@ export function simStep(L, s, input) {
     const left = s.px >> 8, c0 = left >> sh, c1 = (left + bw - 1) >> sh
     if (s.vy > 0) {
         const bottom = ((s.py + 255) >> 8) + bh // exclusive
-        let land = 0x7fffffff, plat = -1
+        let land = 0x7fffffff, plat = -1 // Q8
         const ty = (bottom - 1) >> sh
         const tileTop = ty << sh
         for (let tx = c0; tx <= c1; tx++) {
             const c = cellAt(L, tx, ty)
-            if (c === CELL_SOLID || (c === CELL_ONEWAY && prevBottom <= tileTop)) { land = tileTop; break }
+            if (c === CELL_SOLID || (c === CELL_ONEWAY && prevBottom <= tileTop)) { land = tileTop << 8; break }
         }
+        const bhQ = bh << 8
         for (let i = 0; i < L.entities.length; i++) {
             const e = L.entities[i]
             if (e.type !== ENT.moving_platform) continue
             const m = s.movers[i]
-            const ptop = (m.y >> 8) + e.by, pleft = (m.x >> 8) + e.bx
-            if (prevBottom <= ptop && bottom > ptop && ptop < land && left < pleft + e.bw && pleft < left + bw) { land = ptop; plat = i }
+            const pleft = (m.x >> 8) + e.bx
+            if (!(left < pleft + e.bw && pleft < left + bw)) continue
+            if (s.rules >= 2) {
+                // rules 2, in Q8: the player's bottom was at or above the platform's top at the start of the frame (before
+                // either moved) and is below where the top is now. A top between pixels holds its rider, and a rising
+                // platform catches a player falling onto it.
+                const ptopQ = m.y + (e.by << 8)
+                if (startPy + bhQ <= ptopQ - m.dy && s.py + bhQ > ptopQ && ptopQ < land) { land = ptopQ; plat = i }
+            } else {
+                const ptop = (m.y >> 8) + e.by
+                if (prevBottom <= ptop && bottom > ptop && ptop << 8 < land) { land = ptop << 8; plat = i }
+            }
         }
         if (land !== 0x7fffffff) {
-            s.py = (land - bh) << 8; s.vy = 0; s.onGround = 1; s.groundPlat = plat; s.cut = 0
+            s.py = land - bhQ; s.vy = 0; s.onGround = 1; s.groundPlat = plat; s.cut = 0
             if (!wasGround) s.events |= EV_LAND
         }
     } else if (s.vy < 0) {
@@ -321,10 +351,12 @@ export function simHash(s) {
 
 // ---------------------------------------------------------------- worlds: levels joined by exits
 
-export function worldInit(levels, start, score) {
+/** rules: a SIM_RULES number for every level, retry and continue of this run (default RULES_LATEST); not part of worldHash. */
+export function worldInit(levels, start, score, rules) {
     const st = start === undefined ? 0 : start
     const sc = score === undefined ? 0 : score
-    return { level: st, s: simInit(levels[st], { score: sc }), taken: levels.map(function() { return null }), exits: 0, entryEntry: -1, retries: 0, continues: 0 }
+    const ru = rules === undefined ? RULES_LATEST : rules
+    return { level: st, s: simInit(levels[st], { score: sc, rules: ru }), taken: levels.map(function() { return null }), exits: 0, rules: ru, entryEntry: -1, retries: 0, continues: 0 }
 }
 
 export function worldStep(levels, w, input) {
@@ -335,7 +367,7 @@ export function worldStep(levels, w, input) {
     w.taken[w.level] = new Uint8Array(w.s.taken)
     const score = w.s.score, coins = w.s.coins, lives = w.s.lives, power = w.s.power, growPending = w.s.growPending, boost = w.s.boost, entry = w.s.exitEntry
     w.level = to
-    w.s = simInit(levels[to], { score: score, coins: coins, lives: lives, power: power, growPending: growPending, boost: boost, taken: w.taken[to], entry: entry })
+    w.s = simInit(levels[to], { score: score, coins: coins, lives: lives, power: power, growPending: growPending, boost: boost, taken: w.taken[to], entry: entry, rules: w.rules })
     w.exits++
     w.entryEntry = entry
 }
@@ -346,7 +378,7 @@ export function worldRetry(levels, w) {
     const s = w.s
     if (s.status === ST_GAMEOVER) return
     if (s.lives <= 1) { s.lives = 0; s.status = ST_GAMEOVER; return }
-    w.s = simInit(levels[w.level], { score: s.score, coins: s.coins, lives: s.lives - 1, taken: s.taken, entry: w.entryEntry })
+    w.s = simInit(levels[w.level], { score: s.score, coins: s.coins, lives: s.lives - 1, taken: s.taken, entry: w.entryEntry, rules: w.rules })
     w.retries++
 }
 
@@ -355,8 +387,8 @@ export function worldRetry(levels, w) {
 export function worldContinue(levels, w, mode) {
     const s = w.s
     if (s.status !== ST_GAMEOVER) return
-    if (mode === "start") { const c = w.continues + 1; Object.assign(w, worldInit(levels, 0)); w.continues = c; return }
-    w.s = simInit(levels[w.level], { score: s.score, coins: s.coins, lives: START_LIVES, taken: s.taken, entry: w.entryEntry })
+    if (mode === "start") { const c = w.continues + 1; Object.assign(w, worldInit(levels, 0, 0, w.rules)); w.continues = c; return }
+    w.s = simInit(levels[w.level], { score: s.score, coins: s.coins, lives: START_LIVES, taken: s.taken, entry: w.entryEntry, rules: w.rules })
     w.continues++
 }
 

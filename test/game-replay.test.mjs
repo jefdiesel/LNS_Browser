@@ -175,7 +175,7 @@ test("replayJson writes lns-game-replay/1 exactly as the spec: fields in its ord
   const end = { status: "WON", key: "sewers-1", score: 1120, coins: 87, lives: 4, hash: "sewers-1 0badf00d" }
   const text = Replay.replayJson(rec, { gameId: "fe1ceb2d5b6231c208f69ac7aabaf102", gameSha256: "ab".repeat(32), root: ROOT, name: "gauntletrun", look: 3, browser: "0.6.4", start: "hub", end })
   assert.equal(text, '{"format":"lns-game-replay/1","game_id":"fe1ceb2d5b6231c208f69ac7aabaf102","game_sha256":"' + "ab".repeat(32) +
-    '","root":"' + ROOT + '","name":"gauntletrun","look":3,"engine":"lns-sim/1","browser":"0.6.4","rate":60,"start":"hub","steps":6,' +
+    '","root":"' + ROOT + '","name":"gauntletrun","look":3,"engine":"lns-sim/2","browser":"0.6.4","rate":60,"start":"hub","steps":6,' +
     '"runs":[[2,2],[6,1],[0,3]],"end":{"status":"WON","key":"sewers-1","score":1120,"coins":87,"lives":4,"hash":"sewers-1 0badf00d"}}')
   const o = JSON.parse(text)
   assert.deepEqual(Object.keys(o), ["format", "game_id", "game_sha256", "root", "name", "look", "engine", "browser", "rate", "start", "steps", "runs", "end"])
@@ -415,7 +415,8 @@ test("Main.qml hands the claim to lez.game.finish, and metadata.json declares it
 
 // sim.mjs with its RULES value blanked -> the RULES it is. A change to sim.mjs fails here until RULES is bumped (and the
 // referee learns the new rules): add the new pair, never edit an old one.
-const RULES_PINS = { "lns-sim/1": "d073635994130f39b340c8a248d011f45ad6fddcf13b5e52e9726554d1090241" }
+// lns-sim/2 (lifts hold their rider) still plays lns-sim/1 for runs recorded under it: see test/game-lift.test.mjs.
+const RULES_PINS = { "lns-sim/1": "d073635994130f39b340c8a248d011f45ad6fddcf13b5e52e9726554d1090241", "lns-sim/2": "43f7fc1d80cef24c1aaebd0e3270c3aa312c5dd3ace2d296b875efe0a3145e3f" }
 
 test("RULES: sim.mjs's SHA-256 (RULES blanked) is pinned to the RULES it declares", () => {
   const text = readFileSync(join(here, "..", "basecamp", "qml", "game", "sim.mjs"), "utf8")
