@@ -13,6 +13,7 @@ Item {
     property string profileName: "nameswallet-test"
     property string namesRegistry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"
     property var intentAnswer: ({ ok: false, data: null, error: "cancelled" })
+    property var resolveAnswers: [] // names.resolve answers in turn; the last one repeats
     readonly property var ours: ({ name: "nameswallet-test", label: "Names test network (lez.nameswallet.app)", rpc: "https://lez.nameswallet.app/", registry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA", zone_id: "", ready: true, problem: "", source: "built in", user_dir: "/u/.config/lns-browser/networks",
         networks: [{ name: "nameswallet-test", label: "Names test network (lez.nameswallet.app)", ready: true, source: "built in" }, { name: "lez-testnet", label: "Official LEZ testnet (testnet.lez.logos.co)", ready: false, source: "built in" }] })
     readonly property var official: ({ name: "lez-testnet", label: "Official LEZ testnet (testnet.lez.logos.co)", rpc: "https://testnet.lez.logos.co/", registry: "", zone_id: "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb", ready: false,
@@ -38,7 +39,7 @@ Item {
                 r = { success: true, value: {} }
             }
             else if (mod === "names" && method === "get_config") r = { sequencer: "https://lez.nameswallet.app", names_sequencer: "https://lez.nameswallet.app", registry: top.namesRegistry }
-            else if (mod === "names" && method === "resolve") r = { success: true, value: null }
+            else if (mod === "names" && method === "resolve") r = top.resolveAnswers.length ? (top.resolveAnswers.length > 1 ? top.resolveAnswers.shift() : top.resolveAnswers[0]) : { success: true, value: null }
             else if (mod === "storage_module" && method === "isRunning") r = true
             else if (mod === "storage_module" && method === "peerId") r = { success: true, value: "16Ufakepeer" }
             else if (mod === "storage_module" && method === "network") r = { success: true, value: "logos.test" }
@@ -60,6 +61,7 @@ Item {
             top.requests = []
             top.profileName = "nameswallet-test"
             top.namesRegistry = "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"
+            top.resolveAnswers = []
             top.reloadNetwork()
             main.problem = ""
             main.notice = ""
@@ -71,6 +73,24 @@ Item {
             compare(top.called("names.get_config").length, 1)
             compare(main.namesCheck.state, "match")
             verify(main.networkSummaryText.indexOf("Names reads the same registry") !== -1, main.networkSummaryText)
+        }
+        function test_1b_an_answer_from_an_older_read_is_asked_again() {
+            // Names (served.rs) answers from its last read while it reads the name again: a re-pointed name would open its
+            // old record. The Browser asks again until the new read is in, and opens that.
+            var old = { success: true, value: { name: "web", texts: { cid: "zDvZRwzmOldCid", "cid.sha256": "aa".repeat(32) } }, read_at: 1, updating: true }
+            top.resolveAnswers = [old, old, { success: true, value: null }]
+            main.openUrlInNativeTab("lns://web")
+            tryVerify(function() { return top.called("names.resolve").length === 3 }, 8000, "asked three times")
+            wait(1200)
+            compare(top.called("names.resolve").length, 3, "and no more once the read was fresh")
+            compare(top.called("storage_module.download").length + top.called("lns_browser_core.cache_get_verified").length, 0, "the old record was never opened")
+        }
+        function test_1c_a_read_that_stays_under_way_is_not_waited_on_for_ever() {
+            top.resolveAnswers = [{ success: true, value: null, read_at: 1, updating: true }]
+            main.openUrlInNativeTab("lns://web")
+            tryVerify(function() { return top.called("names.resolve").length === 9 }, 10000, "1 + 8 tries")
+            wait(1500)
+            compare(top.called("names.resolve").length, 9, "then the last answer is used")
         }
         function test_2_official_testnet_without_registry_is_refused_plainly() {
             top.profileName = "lez-testnet"

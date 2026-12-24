@@ -2719,6 +2719,7 @@ Item {
                 if (req.attempt < 20) {
                     req.attempt += 1
                     notice = "Names is busy — retrying (" + req.attempt + "/20)..."
+                    resolveRetryTimer.interval = 1000
                     resolveRetryTimer.restart()
                     return
                 }
@@ -2729,6 +2730,14 @@ Item {
             }
             if (Logic.isTransientBusyNotice(notice)) notice = ""
             if (res.ok) {
+                // Names answered from an older read and is reading the name again (a re-pointed name would still show
+                // its old record): ask again shortly, and take this answer only if the new read doesn't come back in time.
+                if (Logic.isUpdatingReply(reply) && (req.fresh || 0) < Logic.FRESH_READ_TRIES) {
+                    req.fresh = (req.fresh || 0) + 1
+                    resolveRetryTimer.interval = 500
+                    resolveRetryTimer.restart()
+                    return
+                }
                 pendingResolve = null
                 req.onResult(res.value)
                 return

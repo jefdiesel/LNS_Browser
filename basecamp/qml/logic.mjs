@@ -703,6 +703,26 @@ export function shouldShowNoticeBanner(rawNotice, activeTab) {
   return true;
 }
 
+/**
+ * A Names read answered from what it last read while a newer read is under way (Names served.rs: stale-while-revalidate,
+ * `{success: true, value, read_at, updating: true}`). The value can be old: a name re-pointed since then still shows its
+ * old record. The Browser asks again for a moment so a visit opens the record as it is now.
+ */
+export function isUpdatingReply(reply) {
+  let cur = reply;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth++) {
+    try {
+      cur = JSON.parse(cur);
+    } catch (e) {
+      break;
+    }
+  }
+  return !!(cur && typeof cur === "object" && cur.success === true && cur.updating === true);
+}
+
+/** How many times, 500 ms apart, a name lookup asks again while Names says a newer read is under way (about 4 s). */
+export const FRESH_READ_TRIES = 8;
+
 export function isBusyReply(reply, errText) {
   let cur = reply;
   for (let depth = 0; depth < 3 && typeof cur === "string"; depth++) {
