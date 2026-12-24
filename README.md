@@ -96,6 +96,8 @@ names set-text <name> chunk.program <program_id>
 - Supported types: HTML (rendered through the same zero-JS LNS Static Profile v1 sanitizer, with `<img src="lezchunk:<handle>">` images), PNG/JPEG/GIF/WebP, SVG, `text/plain`, and a verified **Save to Downloads** card for any other MIME type.
 - Browser limits: stored and original size `<= 8 MiB`, at most `128` pieces per page view, and at most `4` concurrent RPC calls. On any check failure, the browser displays **"This file failed its check on LEZ"** and renders zero file bytes.
 
+- 0.6.2: the app reads every `lez-chunk` CID. Before, one in about 256 (those whose manifest transaction hash ends in `00`) was taken for a Logos Storage CID, so the site or file behind it would not open.
+
 ## Games (`lns_browser` 0.6.1)
 
 A name's site can hold a side-scroller game. LNS Browser plays it in its built-in player; nothing from the site runs.

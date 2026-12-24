@@ -1065,7 +1065,10 @@ const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
 const LEZ_CHUNK_CID_PREFIX = [0x01, 0x81, 0x98, 0xc0, 0x01, 0x12, 0x20];
 
 function base58Bytes(text) {
-  const bytes = [0];
+  // Little-endian digits while decoding; starts empty so no byte is ever guessed and dropped
+  // (0.6.1 and older started from [0] and then dropped the first byte whenever the LAST byte was 0,
+  // which hid about 1 in 256 lez-chunk CIDs: every manifest tx hash ending in 00).
+  const bytes = [];
   for (let i = 0; i < text.length; i++) {
     let carry = B58_ALPHABET.indexOf(text[i]);
     if (carry < 0) return null;
@@ -1080,7 +1083,7 @@ function base58Bytes(text) {
     }
   }
   for (let i = 0; i < text.length && text[i] === "1"; i++) bytes.push(0);
-  return bytes.reverse().slice(bytes.length > 1 && bytes[bytes.length - 1] === 0 && text[0] !== "1" ? 1 : 0);
+  return bytes.reverse();
 }
 
 /** The manifest transaction hash (64 hex) inside a lez-chunk CID, or "" for any other CID. */
