@@ -1089,8 +1089,11 @@ Item {
             }
         }
 
+        // PAUSED only while a run is going (playing, or the short DEAD / TIME UP wait): never over an end screen,
+        // where it covered the Claim button when Basecamp went to the back after a win
         Rectangle {
-            visible: player.paused && player.loaded
+            objectName: "lnsGamePausedBox"
+            visible: player.paused && player.loaded && (player.status === Sim.ST_PLAYING || player.status === Sim.ST_DEAD || player.status === Sim.ST_TIMEOUT)
             anchors.centerIn: parent
             width: Math.max(80, pausedText.implicitWidth + 16); height: 20; color: Qt.rgba(0, 0, 0, 0.6)
             Text {

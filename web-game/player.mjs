@@ -751,7 +751,7 @@ function draw() {
         text(g.pickup.title, W / 2, 25, 16, "#ffd25a", { align: "center", bold: true })
         text(g.pickup.sub, W / 2, 46, 9, "#ffffff", { align: "center" })
     }
-    if (p.paused) { box(W / 2 - 40, H / 2 - 10, 80, 20, "rgba(0,0,0,0.6)"); text("PAUSED", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) }
+    if (p.paused && (p.status === 0 || p.status === 2 || p.status === 3)) { box(W / 2 - 40, H / 2 - 10, 80, 20, "rgba(0,0,0,0.6)"); text("PAUSED", W / 2, H / 2 - 6, 10, "#ffffff", { align: "center" }) } // only while a run is going, never over an end panel
     if (p.loadingKey) {
         const label = "Loading " + p.loadingKey + "…"
         ctx.font = (10 * k) + "px " + FONT

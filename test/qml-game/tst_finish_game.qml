@@ -93,6 +93,10 @@ Item {
             compare(o.start, "swamp-1"); compare(o.steps, 1806); compare(o.end.status, "WON"); compare(o.end.hash, p.worldHashText())
             compare(o.end.score, 940); compare(o.end.coins, 69); compare(o.end.lives, 4)
             compare(replayEnd(p.finish.replay), p.worldHashText())
+            // paused after the win (Basecamp went to the back): no PAUSED box over the Claim button
+            p.setPaused(true)
+            verify(!findByName(p, "lnsGamePausedBox").visible, "no PAUSED over the finish screen")
+            p.setPaused(false)
             // steps after the win are not part of the run
             p.runInputs([2, 2, 2, 0, 0])
             compare(JSON.parse(p.finish.replay).steps, 1806)
