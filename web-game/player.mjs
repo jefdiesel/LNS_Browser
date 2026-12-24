@@ -282,10 +282,10 @@ function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = 
 
 // ------------------------------------------------------------------ music
 
-const music = { ctx: null, gain: null, src: null, key: "", buffers: {}, on: true, sfxPack: null, sfx: {}, pending: {} }
+const music = { ctx: null, gain: null, src: null, key: "", buffers: {}, on: true, sfxPack: null, sfx: {}, pending: {}, log: [] }
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
-// only these are ever rendered (a pack may list others), each cut to SFX_MAX_SECONDS
+// only these are ever rendered (a pack may list others), each trimmed as the format says and cut at SFX_MAX_SECONDS
 const SFX_NAMES = ["sfx_coin", "sfx_jump", "sfx_player_death", "sfx_guy_death", "sfx_bird_death", "sfx_target_teleport", "sfx_victory"]
 const SFX_MAX_SECONDS = 8
 // the original game starts its death sound at the second step (players of it know five notes, not six)
@@ -312,7 +312,8 @@ function currentSong() {
     const b = Hpk.levelSong(g.pack, lv)
     return b ? { key: g.world.level + ":" + b.length, bytes: b } : null
 }
-/** The pack's effects as audio buffers (rendered once per pack; trailing silence trimmed). */
+/** The pack's effects as audio buffers (rendered once per pack): each up to its last sounding step (rounded up to a
+ *  bar, as the format renders an effect), cut at SFX_MAX_SECONDS with a short fade, trailing silence trimmed. */
 function sfxPrepare() {
     if (!music.ctx || !g || music.sfxPack === g.pack) return
     music.sfxPack = g.pack
@@ -323,10 +324,16 @@ function sfxPrepare() {
         const name = SFX_NAMES[n]
         if (!Object.prototype.hasOwnProperty.call(scores, name)) continue
         const ps = Score.parseScore(scores[name])
-        if (ps.ok && ps.score.steps * 15 / ps.score.bpm > SFX_MAX_SECONDS) continue // 16th notes: 60 / bpm / 4 s each
-        const r = ps.ok ? Score.renderScore(ps.score, rate) : null
-        if (!r || !r.ok) continue
-        const start = Math.min(r.samples.length, Math.round((SFX_SKIP_STEPS[name] || 0) * 15 * rate / ps.score.bpm))
+        if (!ps.ok) continue
+        const skip = (SFX_SKIP_STEPS[name] || 0) * 15 / ps.score.bpm // seconds (a step is 60 / bpm / 4 s)
+        const r = Score.renderScore(ps.score, rate, { effect: true, maxSeconds: skip + SFX_MAX_SECONDS })
+        if (!r.ok) continue
+        const full = Math.ceil(60 / ps.score.bpm / 4 * Score.scoreSteps(ps.score, true) * r.rate) // the length uncut
+        if (full > r.samples.length) { // cut: fade the last 8 ms out
+            const fade = Math.min(r.samples.length, Math.round(rate * 0.008))
+            for (let i = 0; i < fade; i++) r.samples[r.samples.length - 1 - i] *= i / fade
+        }
+        const start = Math.min(r.samples.length, Math.round(skip * rate))
         let end = r.samples.length
         while (end > start && Math.abs(r.samples[end - 1]) < 1e-4) end--
         if (end === start) continue
@@ -373,6 +380,7 @@ function sfxFlush() {
         src.buffer = buf
         src.connect(gn); gn.connect(music.gain)
         src.start()
+        music.log.push(names[i]); if (music.log.length > 200) music.log.shift()
     }
 }
 /** The song for now (none while paused, hidden, off, or after a win or game over); switches only when it changes. */
@@ -750,7 +758,9 @@ async function replay(inputs) {
 window.lnsGame = {
     state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
-    resume: function() { p.autoRun = true; fresh = true }
+    resume: function() { p.autoRun = true; fresh = true },
+    /** Sound, for checks: on, started (the audio context exists), the song playing, the last effects started. */
+    sound: function() { return { on: music.on, started: !!music.ctx, song: music.key, effects: music.log.slice() } }
 }
 
 // ------------------------------------------------------------------ start

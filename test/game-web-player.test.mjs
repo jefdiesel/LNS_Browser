@@ -3,7 +3,8 @@
 // embedded v3 fixtures (test/qml-game/testsplit3.mjs):
 //   1. the golden run replays the same through the player, over the page's pinned file addresses;
 //   2. a republish never mixes versions: a file whose pinned address is gone is read by path and must match;
-//   3. a passing gateway error (502/503/504, no answer) is tried again; when it stays, the game "could not load".
+//   3. a passing gateway error (502/503/504, no answer) is tried again; when it stays, the game "could not load";
+//   4. sound: effects as the format renders them, and only while sound is live.
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
@@ -14,6 +15,7 @@ import { pathToFileURL, fileURLToPath } from "node:url"
 import * as T3 from "./qml-game/testsplit3.mjs"
 import { qmlScript } from "./qml-game/scripts.mjs"
 import { SPLIT_GOLDEN } from "./qml-game/golden-split.mjs"
+import { withSounds } from "./game-helpers.mjs"
 
 const here = fileURLToPath(new URL(".", import.meta.url))
 const sha = (b) => createHash("sha256").update(b).digest("hex")
@@ -157,3 +159,34 @@ test("3. a passing gateway error is tried again; one that stays says 'could not 
   const e = await startPlayer({ files: Object.assign({}, s.files, { "/art/5949f7c5c5b45e1d.hpk": bad }) })
   assert.match(e.game.state().error, /^This game was refused: /)
 })
+
+const effect = (name, score) => ({ name: "audio/effects/" + name, kind: 1, data: new TextEncoder().encode(JSON.stringify(score)) })
+const JUMP = { bpm: 300, bars: 1, voices: [[72, "0_.." + ".".repeat(12), 2, 0.3]] }
+/** The "ok" fixture by path, its game file carrying these effects. */
+function soundSite(effects) {
+  const s = site("ok")
+  s.files["/game.hpk"] = withSounds(s.files["/game.hpk"], effects)
+  return s.files
+}
+/** Past the character screen (Space picks), then one jump (sound starts on that first key). */
+async function jumpOnce(pl) {
+  if (pl.game.state().selecting) { pl.key("keydown", "Space"); pl.key("keyup", "Space"); pl.frames(2) }
+  pl.key("keydown", "Space"); pl.frames(3); pl.key("keyup", "Space"); pl.frames(3)
+}
+
+test("4a. an effect longer than 8 s is cut at 8 s with a fade, not dropped (W2)", async () => {
+  // a 96-step sine at 30 bpm: 48 s
+  const pl = await startPlayer({ files: soundSite([effect("sfx_jump", { bpm: 30, bars: 6, voices: [[60, "0" + "_".repeat(95), 3, 0.5]] })]) })
+  await jumpOnce(pl)
+  assert.deepEqual(pl.game.sound().effects, ["sfx_jump"])
+  const src = pl.log.sources.find((x) => !x.loop)
+  assert.equal(src.buffer.length, 8 * 48000)
+  const d = src.buffer.getChannelData(0)
+  assert.ok(Math.abs(d[d.length - 1]) < 1e-3 && Math.abs(d[d.length - 1000]) > 0.05, "faded at the cut, sounding before it")
+  // a short effect: trimmed after its last sound (the format's bar, then trailing silence), as before
+  const pl2 = await startPlayer({ files: soundSite([effect("sfx_jump", JUMP)]) })
+  await jumpOnce(pl2)
+  const b = pl2.log.sources.find((x) => !x.loop).buffer
+  assert.ok(b.length > 0.01 * 48000 && b.length < 0.2 * 48000, "length " + b.length)
+})
+

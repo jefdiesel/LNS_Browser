@@ -11,6 +11,7 @@ import * as Hpk from "../basecamp/qml/game/hpk.mjs"
 import * as Score from "../basecamp/qml/game/score.mjs"
 import * as World from "../basecamp/qml/game/world.mjs"
 import * as T3 from "./qml-game/testsplit3.mjs"
+import { withSounds } from "./game-helpers.mjs"
 
 const sha = (b) => createHash("sha256").update(b).digest("hex")
 const steps = (n, c) => c.repeat(n)
@@ -119,34 +120,6 @@ test("an effect stops after its last sounding step plus one, rounded up to a bar
   assert.deepEqual(Array.from(cut.samples.subarray(0, 1000)), Array.from(r.samples.subarray(0, 1000)), "the same samples, cut")
 })
 
-/** TEST ONLY: a copy of a v3 game file with sounds added (STRS stretched to the end so the names sit in it). */
-function withSounds(game, sounds) {
-  const dv = new DataView(game.buffer, game.byteOffset, game.byteLength)
-  const fileSize = dv.getUint32(8, true), enc = new TextEncoder()
-  const parts = []
-  let at = (fileSize + 3) & ~3
-  const nameAt = sounds.map((s) => { const b = enc.encode(s.name + "\0"); parts.push([at, b]); const o = at; at += b.length; return o })
-  at = (at + 3) & ~3
-  const strsEnd = at, auds = at
-  at += 4 * sounds.length
-  const recAt = sounds.map(() => { const o = at; at += 16; return o })
-  const dataAt = sounds.map((s) => { const o = at; parts.push([at, s.data]); at = (at + s.data.length + 3) & ~3; return o })
-  const out = new Uint8Array(at), ov = new DataView(out.buffer)
-  out.set(game.subarray(0, fileSize))
-  for (const [o, b] of parts) out.set(b, o)
-  sounds.forEach((s, i) => {
-    ov.setUint32(auds + 4 * i, recAt[i], true)
-    ov.setUint32(recAt[i], nameAt[i], true); ov.setUint32(recAt[i] + 4, dataAt[i], true)
-    ov.setUint32(recAt[i] + 8, s.data.length, true); ov.setUint16(recAt[i] + 12, s.kind, true)
-  })
-  ov.setUint32(8, at, true)
-  for (let i = 0; i < dv.getUint16(6, true); i++) {
-    const e = 16 + 16 * i, tag = String.fromCharCode(...out.subarray(e, e + 4))
-    if (tag === "STRS") ov.setUint32(e + 8, strsEnd - ov.getUint32(e + 4, true), true)
-    if (tag === "AUDS") { ov.setUint32(e + 4, auds, true); ov.setUint32(e + 8, at - auds, true); ov.setUint32(e + 12, sounds.length, true) }
-  }
-  return out
-}
 function load3(files, game) {
   let out = null
   World.loadGame3(game || files["game.hpk"], (h, done) => done(files["art/" + h.slice(0, 16) + ".hpk"] || "missing"), (r) => { out = r })

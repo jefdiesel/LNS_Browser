@@ -1,4 +1,4 @@
-// Helpers shared by test/game.test.mjs and test/game-split.test.mjs.
+// Helpers shared by test/game.test.mjs, test/game-split.test.mjs and the sound tests.
 import * as Sim from "../basecamp/qml/game/sim.mjs"
 import { lcgScripts, parityScripts } from "./qml-game/scripts.mjs"
 
@@ -64,4 +64,33 @@ export function allScripts(levels) {
     list.push(sc)
   }
   return list
+}
+
+/** TEST ONLY: a copy of a v3 game file with sounds added (STRS stretched to the end so the names sit in it). */
+export function withSounds(game, sounds) {
+  const dv = new DataView(game.buffer, game.byteOffset, game.byteLength)
+  const fileSize = dv.getUint32(8, true), enc = new TextEncoder()
+  const parts = []
+  let at = (fileSize + 3) & ~3
+  const nameAt = sounds.map((s) => { const b = enc.encode(s.name + "\0"); parts.push([at, b]); const o = at; at += b.length; return o })
+  at = (at + 3) & ~3
+  const strsEnd = at, auds = at
+  at += 4 * sounds.length
+  const recAt = sounds.map(() => { const o = at; at += 16; return o })
+  const dataAt = sounds.map((s) => { const o = at; parts.push([at, s.data]); at = (at + s.data.length + 3) & ~3; return o })
+  const out = new Uint8Array(at), ov = new DataView(out.buffer)
+  out.set(game.subarray(0, fileSize))
+  for (const [o, b] of parts) out.set(b, o)
+  sounds.forEach((s, i) => {
+    ov.setUint32(auds + 4 * i, recAt[i], true)
+    ov.setUint32(recAt[i], nameAt[i], true); ov.setUint32(recAt[i] + 4, dataAt[i], true)
+    ov.setUint32(recAt[i] + 8, s.data.length, true); ov.setUint16(recAt[i] + 12, s.kind, true)
+  })
+  ov.setUint32(8, at, true)
+  for (let i = 0; i < dv.getUint16(6, true); i++) {
+    const e = 16 + 16 * i, tag = String.fromCharCode(...out.subarray(e, e + 4))
+    if (tag === "STRS") ov.setUint32(e + 8, strsEnd - ov.getUint32(e + 4, true), true)
+    if (tag === "AUDS") { ov.setUint32(e + 4, auds, true); ov.setUint32(e + 8, at - auds, true); ov.setUint32(e + 12, sounds.length, true) }
+  }
+  return out
 }
