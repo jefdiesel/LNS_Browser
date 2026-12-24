@@ -112,6 +112,11 @@ Item {
     property int look: -1                   // the picked character (PLYR index); -1 = the pack's default
     property bool selectOnStart: true       // open the select when a game with characters loads (tests set false)
     property bool selecting: false          // the select is showing: nothing steps
+    // The title screen (Jef 2026-12-24: "each game needs a title page before the chars picker"): once, when a game
+    // opens with start screens on (selectOnStart), before the select. Outside the sim: no steps, nothing recorded.
+    property bool titling: false
+    property bool titleDone: false
+    property string displayTitle: ""        // the site's "# title" for the game's folder (Main), else the pack's META name
     property bool selectMidRun: false       // opened with C during a run (Esc / C go back to the run)
     property int selectIndex: 0
     property int selectTick: 0
@@ -201,6 +206,36 @@ Item {
         applyRememberedLook()
         selectMidRun = false
         selecting = !!(P && P.list.length > 1 && selectOnStart)
+        if (selectOnStart && !titleDone && !filming) titling = true
+    }
+    /** "Title: subtitle" -> [title, subtitle] (the first ":" splits; no ":" -> no subtitle). */
+    function titleParts() {
+        var t = String(displayTitle || gameTitle() || title || "").trim()
+        var i = t.indexOf(":")
+        return i > 0 ? [t.slice(0, i).trim(), t.slice(i + 1).trim()] : [t, ""]
+    }
+    /** The art credit the pack's own license lines support: every line CC0 and one naming The Manings by Maning. */
+    function artCredit() {
+        var m = g && g.pack ? g.pack.meta : null
+        if (!m || !m.licenses || !m.licenses.length) return ""
+        var manings = false
+        for (var i = 0; i < m.licenses.length; i++) {
+            var s = String(m.licenses[i])
+            if (s.indexOf("CC0") !== 0) return ""
+            if (s.indexOf("from The Manings by Maning") !== -1) manings = true
+        }
+        return manings ? "ART: THE MANINGS BY MANING (CC0)" : "ART: CC0"
+    }
+    /** Space, Enter, a jump key or a click: the title gives way to the select (or the game). */
+    function leaveTitle() {
+        if (!titling) return
+        titling = false
+        titleDone = true
+        if (g) g.fresh = true
+        keysDown = ({}); keysTapped = ({})
+        forceActiveFocus()
+        if (selecting) selectCanvas.requestPaint()
+        canvas.requestPaint()
     }
     function applyRememberedLook() {
         if (lookChosen || !g || !g.pack) return
@@ -512,6 +547,13 @@ Item {
             else if (k === Qt.Key_P || k === Qt.Key_C) answerLeave(false)
             return
         }
+        if (titling) {
+            if (event.isAutoRepeat) return
+            if ((keyBit(k) & Sim.IN_JUMP) || k === Qt.Key_Return || k === Qt.Key_Enter) leaveTitle()
+            else if (k === Qt.Key_Escape) askLeave()
+            else if (k === Qt.Key_M) toggleMode()
+            return
+        }
         if (selecting) {
             if (k === Qt.Key_Left || k === Qt.Key_A) moveSelect(-1)
             else if (k === Qt.Key_Right || k === Qt.Key_D) moveSelect(1)
@@ -706,7 +748,7 @@ Item {
 
     FrameAnimation {
         id: loop
-        running: player.autoRun && player.loaded && player.visible && !player.paused && !player.selecting && !player.filming
+        running: player.autoRun && player.loaded && player.visible && !player.paused && !player.selecting && !player.titling && !player.filming
         onRunningChanged: player.resetWindows()
         onTriggered: player.tick(frameTime)
     }
@@ -778,6 +820,18 @@ Item {
         cache[key] = img
         return img
     }
+    /** The title screen's figure: the default character, idle, three times its size. */
+    function paintTitle() {
+        var ctx = titleCanvas.getContext("2d")
+        if (!ctx) return
+        ctx.clearRect(0, 0, Art.SCREEN_W, Art.SCREEN_H)
+        if (!g || !g.pack || !g.pack.looks || !g.art) return
+        if (!g.selCache) g.selCache = {}
+        var P = g.pack.looks, row = Math.min(1, P.powerCount - 1)
+        var cur = P.list[Math.max(0, Math.min(P.list.length - 1, look >= 0 ? look : P.defaultLook))]
+        var big = spriteImage(ctx, g.selCache, cur.rows[row][0], selectTick >> 1, 3, 0)
+        if (big) ctx.drawImage(big, Math.floor((Art.SCREEN_W - big.width) / 2), 168 - big.height)
+    }
     /** The character select: the picked one big and walking, the row of all of them below. */
     function paintSelect() {
         var ctx = selectCanvas.getContext("2d")
@@ -848,6 +902,7 @@ Item {
                    total: pre.length + inputs.length + (spec.tail || 0), started: Date.now() }
         filmError = ""; filmShots = 0
         filming = true
+        titling = false; titleDone = true // films start at the select (their pre steps) or the first step, as before
         if (pre.length) { selecting = false; lookChosen = false; openSelect() }
         filmNext()
         return "filming " + g.film.total + " frames, " + Math.ceil(g.film.total / g.film.every) + " shots"
@@ -880,7 +935,8 @@ Item {
         if (!ok) { filmError = "grabToImage refused"; filming = false }
     }
     Timer { id: filmTimer; interval: 40; repeat: false; onTriggered: player.filmGrab() }
-    Timer { interval: 100; repeat: true; running: player.selecting && !player.filming; onTriggered: { player.selectTick++; selectCanvas.requestPaint() } }
+    Timer { interval: 100; repeat: true; running: (player.selecting || player.titling) && !player.filming
+        onTriggered: { player.selectTick++; if (player.titling) titleCanvas.requestPaint(); else selectCanvas.requestPaint() } }
 
     function paintFrame() {
         if (!g) return
@@ -916,7 +972,7 @@ Item {
     MouseArea {
         anchors.fill: parent
         // a click plays on after any pause (P, or Basecamp / another tab in front), as the banner says
-        onPressed: { player.forceActiveFocus(); if (player.paused && !player.leaveAsking && !player.selecting) player.setPaused(false) }
+        onPressed: { player.forceActiveFocus(); if (player.paused && !player.leaveAsking && !player.selecting && !player.titling) player.setPaused(false) }
     }
 
     // The device screen, scaled by a whole number around its centre.
@@ -983,7 +1039,7 @@ Item {
         Item {
             id: selectView
             objectName: "lnsGameSelect"
-            visible: player.selecting && player.loaded
+            visible: player.selecting && player.loaded && !player.titling
             width: Art.SCREEN_W; height: Art.SCREEN_H
             Rectangle { anchors.fill: parent; color: "#0d0d18" }
             Canvas {
@@ -1005,11 +1061,42 @@ Item {
             Text { objectName: "lnsGameSelectHint"; anchors.horizontalCenter: parent.horizontalCenter; y: 222; textFormat: Text.PlainText
                 text: player.selectMidRun ? "← → OR CLICK · SPACE, ENTER OR CLICK AGAIN PICKS · C BACK" : "← → OR CLICK TO CHOOSE · SPACE, ENTER OR CLICK AGAIN TO PLAY"
                 color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
+        }
+
+        // Title screen (titling): over the first level, dimmed; Space, Enter, a jump key or a click starts
+        Item {
+            id: titleView
+            objectName: "lnsGameTitle"
+            visible: player.titling && player.loaded
+            width: Art.SCREEN_W; height: Art.SCREEN_H
+            Rectangle { anchors.fill: parent; color: Qt.rgba(0.05, 0.05, 0.09, 0.72) }
+            Canvas {
+                id: titleCanvas
+                width: Art.SCREEN_W; height: Art.SCREEN_H
+                smooth: false; antialiasing: false
+                renderTarget: Canvas.Image; renderStrategy: Canvas.Cooperative
+                onPaint: player.paintTitle()
+            }
+            MouseArea { anchors.fill: parent; onClicked: player.leaveTitle() }
+            Text { objectName: "lnsGameTitleName"; anchors.horizontalCenter: parent.horizontalCenter; y: 34; textFormat: Text.PlainText
+                width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                text: String(player.titleParts()[0]).toUpperCase(); color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 22; font.bold: true }
+            Text { objectName: "lnsGameTitleSub"; anchors.horizontalCenter: parent.horizontalCenter; y: 64; textFormat: Text.PlainText
+                width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                visible: text !== ""
+                text: String(player.titleParts()[1]).toUpperCase(); color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 9 }
+            Text { objectName: "lnsGameTitleStart"; anchors.horizontalCenter: parent.horizontalCenter; y: 176; textFormat: Text.PlainText
+                text: "SPACE, ENTER OR CLICK TO START"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10; font.bold: true
+                opacity: (player.selectTick % 10) < 7 ? 1 : 0.45 }
             // a game opened by its LNS name can end in a Finisher claim (the finish screen): say so before the run
-            Text { objectName: "lnsGameSelectFinisher"; anchors.horizontalCenter: parent.horizontalCenter; y: 206; textFormat: Text.PlainText
-                visible: player.gameRoot !== "" && !player.selectMidRun
+            Text { objectName: "lnsGameTitleFinisher"; anchors.horizontalCenter: parent.horizontalCenter; y: 196; textFormat: Text.PlainText
+                visible: player.gameRoot !== ""
                 text: "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE"
                 color: "#ffd25a"; font.family: "Menlo"; font.pixelSize: 8 }
+            Text { objectName: "lnsGameTitleCredit"; anchors.horizontalCenter: parent.horizontalCenter; y: 222; textFormat: Text.PlainText
+                width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                text: { var c = player.artCredit(); var n = player.gameName !== "" ? ("LNS://" + player.gameName.toUpperCase()) : ""; return n && c ? n + " · " + c : (n || c) }
+                color: "#9a9ab0"; font.family: "Menlo"; font.pixelSize: 8 }
         }
 
         // End of a run (playtest.ts): over the playfield (a claimable win shows the finish screen instead)

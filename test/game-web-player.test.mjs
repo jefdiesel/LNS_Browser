@@ -31,7 +31,7 @@ let loads = 0
  * A fresh player over a stand-in page. files: { "/path": bytes } served by path; pinned: data-files;
  * route(url, n) -> undefined (serve normally) | a status number | bytes, n counting requests for that url.
  */
-async function startPlayer({ files, pinned = null, route = null, rate = 48000, buttons = [], oldSafari = false, brokenAudio = false }) {
+async function startPlayer({ files, pinned = null, route = null, rate = 48000, buttons = [], oldSafari = false, brokenAudio = false, title = "" }) {
   const log = { fetches: [], sources: [], gains: [], texts: [] }
   const listeners = {}, docListeners = {}, counts = {}
   const ctx2d = () => new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (s) => ({ width: String(s).length * 6 }), fillText: (s) => { log.texts.push(String(s)); if (log.texts.length > 400) log.texts.shift() } },
@@ -43,13 +43,16 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000, b
     btns[code] = { dataset: { key: code }, classList: { add() {}, remove() {} }, setPointerCapture() {}, addEventListener: (n, f) => { on[n] = f },
       tap: () => { for (const n of ["pointerdown", "pointerup"]) on[n]({ pointerId: 1, preventDefault() {} }) } }
   }
-  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d, addEventListener() {} })
+  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: ctx2d, on: {}, addEventListener(n, f) { this.on[n] = f } })
   const dataset = { art: "/game.hpk" }
   if (pinned) dataset.files = JSON.stringify(pinned)
+  if (title) dataset.title = title
+  dataset.name = "manings"
   const els = { "lns-game": { dataset, children: [], getBoundingClientRect: () => ({ width: 960 }) }, "lns-game-screen": canvas(), "lns-game-status": { textContent: "" } }
   const store = {}
   globalThis.window = globalThis
   globalThis.devicePixelRatio = 1
+  globalThis.matchMedia = () => ({ matches: false })
   globalThis.innerHeight = 800
   globalThis.addEventListener = (n, f) => { (listeners[n] = listeners[n] || []).push(f) }
   globalThis.document = { hasFocus: () => true, getElementById: (id) => els[id], createElement: () => canvas(), querySelectorAll: () => Object.values(btns), addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f) }, visibilityState: "visible" }
@@ -186,8 +189,9 @@ function untilPlaying(pl, max = 2000) {
   for (let i = 0; i < max; i++) { if (pl.game.sound().playing) return true; pl.frames(1) }
   return pl.game.sound().playing
 }
-/** Past the character screen (Space picks), then one jump (sound starts on that first key). */
+/** Past the title and the character screen (Space each), then one jump (sound starts on that first key). */
 async function jumpOnce(pl) {
+  if (pl.game.state().title) { pl.key("keydown", "Space"); pl.key("keyup", "Space") } // no frames: the song test counts them from the first key
   if (pl.game.state().selecting) { pl.key("keydown", "Space"); pl.key("keyup", "Space"); pl.frames(2) }
   pl.key("keydown", "Space"); pl.frames(3); pl.key("keyup", "Space"); pl.frames(3)
 }
@@ -310,7 +314,14 @@ test("4e. M before any other key starts sound (not off), its notice has its own 
   assert.deepEqual([a.game.sound().on, a.game.sound().started], [true, true], "M started it")
   assert.notEqual(a.store["lns-game-music"], "0", "and did not remember it as off")
   assert.equal(a.game.state().soundNotice, "SOUND ON · M TURNS IT OFF")
-  assert.equal(a.game.state().selecting, true, "the fixture starts on the character screen")
+  assert.equal(a.game.state().title, true, "the fixture starts on the title screen")
+  {
+    a.log.texts.length = 0
+    a.frames(2)
+    assert.ok(a.log.texts.includes("SOUND ON · M TURNS IT OFF"), "shown on the title screen")
+  }
+  a.key("keydown", "Space"); a.key("keyup", "Space")
+  assert.equal(a.game.state().selecting, true, "then the character screen")
   {
     a.log.texts.length = 0
     a.frames(2)
@@ -335,14 +346,18 @@ test("4e. M before any other key starts sound (not off), its notice has its own 
 test("4f. old Safari (no copyToChannel) plays sound and keeps its first key; a sound error never stops the game (W11)", async () => {
   const files = soundSite([effect("sfx_jump", JUMP)])
   const a = await startPlayer({ files, oldSafari: true })
+  assert.equal(a.game.state().title, true)
+  a.key("keydown", "Space"); a.key("keyup", "Space") // the first key: starts sound AND passes the title
+  assert.equal(a.game.state().title, false, "the first key was not lost")
   assert.equal(a.game.state().selecting, true)
-  a.key("keydown", "Space"); a.key("keyup", "Space") // the first key: starts sound AND picks the character
-  assert.equal(a.game.state().selecting, false, "the first key was not lost")
+  a.key("keydown", "Space"); a.key("keyup", "Space")
+  assert.equal(a.game.state().selecting, false)
   assert.equal(untilPlaying(a), true, "the song plays")
   a.key("keydown", "Space"); a.frames(3); a.key("keyup", "Space"); a.frames(3)
   assert.deepEqual(a.game.sound().effects, ["sfx_jump"])
   // audio that throws: the game goes on, silent, and says so
   const b = await startPlayer({ files, brokenAudio: true })
+  b.key("keydown", "Space"); b.key("keyup", "Space")
   b.key("keydown", "Space"); b.key("keyup", "Space")
   assert.equal(b.game.state().selecting, false)
   b.frames(12)
@@ -351,3 +366,25 @@ test("4f. old Safari (no copyToChannel) plays sound and keeps its first key; a s
   assert.deepEqual([r.level, r.status, r.score], [SPLIT_GOLDEN.key, SPLIT_GOLDEN.status, SPLIT_GOLDEN.score])
 })
 
+
+test("5. the title screen: the site's # title split at ':', the art credit, no steps, a key or a tap passes it once", async () => {
+  const s = site("ok")
+  const a = await startPlayer({ files: s.all, pinned: s.pinned, title: "Manings: Swamp, Lab, Sewers" })
+  assert.equal(a.game.state().title, true, "the title screen first")
+  a.log.texts.length = 0
+  a.frames(2)
+  assert.ok(a.log.texts.includes("MANINGS"), a.log.texts.join(" | "))
+  assert.ok(a.log.texts.includes("SWAMP, LAB, SEWERS"))
+  assert.ok(a.log.texts.includes("SPACE, ENTER OR TAP TO START"))
+  assert.ok(a.log.texts.some((t) => t.indexOf("LNS://MANINGS") === 0), "the name line")
+  const before = a.game.state()
+  a.key("keydown", "ArrowRight"); a.frames(10); a.key("keyup", "ArrowRight")
+  assert.equal(a.game.state().title, true, "an arrow does not pass it")
+  a.els["lns-game-screen"].on.pointerdown({})
+  assert.equal(a.game.state().title, false, "a tap passes it")
+  assert.equal(a.game.state().selecting, true, "on to the character screen")
+  a.key("keydown", "Space"); a.key("keyup", "Space")
+  assert.equal(a.game.state().selecting, false)
+  assert.equal(a.game.state().title, false, "once only")
+  void before
+})

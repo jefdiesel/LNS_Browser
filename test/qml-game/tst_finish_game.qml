@@ -331,16 +331,25 @@ Item {
             p.destroy()
         }
 
-        function test_12_the_select_says_a_finisher_can_be_claimed() {
-            var p = newPlayer({ gameRoot: top.root, selectOnStart: true })
-            if (!p.selecting) p.openSelect()
-            if (p.lookNames.length >= 2) {
-                verify(findByName(p, "lnsGameSelectFinisher").visible, "opened by name: the Finisher line")
-                compare(findByName(p, "lnsGameSelectFinisher").text, "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE")
-            }
+        function test_12_the_title_screen_names_the_game_and_the_finisher() {
+            var p = newPlayer({ gameRoot: top.root, gameName: "manings", selectOnStart: true, displayTitle: "Manings: Swamp, Lab, Sewers" })
+            verify(p.titling, "the title screen first")
+            compare(findByName(p, "lnsGameTitleName").text, "MANINGS")
+            compare(findByName(p, "lnsGameTitleSub").text, "SWAMP, LAB, SEWERS")
+            verify(findByName(p, "lnsGameTitleFinisher").visible, "opened by name: the Finisher line")
+            compare(findByName(p, "lnsGameTitleFinisher").text, "WIN IT TO CLAIM A FINISHER NFT, IF THIS GAME OFFERS ONE")
+            var credit = findByName(p, "lnsGameTitleCredit").text
+            verify(credit.indexOf("LNS://MANINGS") === 0, credit)
+            // a click passes it; the run starts with nothing recorded from the title
+            mouseClick(findByName(p, "lnsGameTitle"))
+            verify(!p.titling)
             p.destroy()
             var q = newPlayer({ gameRoot: "", selectOnStart: true })
-            verify(!findByName(q, "lnsGameSelectFinisher").visible, "no root list: no line")
+            verify(q.titling)
+            verify(!findByName(q, "lnsGameTitleFinisher").visible, "no root list: no Finisher line")
+            compare(findByName(q, "lnsGameTitleSub").visible, findByName(q, "lnsGameTitleSub").text !== "")
+            q.forceActiveFocus()
+            keyClick(Qt.Key_Escape)
             q.destroy()
         }
     }

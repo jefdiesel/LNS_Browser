@@ -74,6 +74,8 @@ Item {
             tryVerify(function() { return top.loaderItem() !== null && top.loaderItem().loaded }, 5000, "the game opens")
             var p = top.loaderItem()
             p.autoRun = false
+            verify(p.titling, "the title screen first")
+            p.leaveTitle()
             if (p.selecting) p.pickLook(0)
             return p
         }

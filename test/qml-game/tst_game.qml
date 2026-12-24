@@ -301,7 +301,10 @@ Item {
             gp.lookMemory = [{ key: "other", look: 1 }]
             gp.packBytes = TestPack.packBytes()
             tryVerify(function() { return gp.loaded }, 5000)
-            verify(gp.selecting, "opens on the select")
+            verify(gp.titling, "the title screen before the select")
+            verify(gp.selecting, "the select under it")
+            gp.leaveTitle()
+            verify(!gp.titling)
             compare(gp.lookNames.length, 10)
             compare(gp.lookNames[2], "Polo")
             compare(gp.look, 2, "nothing remembered for this game: the pack's default (Polo)")

@@ -10385,6 +10385,7 @@ Item {
                             var gp = root.gamePage
                             if (root.gameTestRoute === "page" && gp) { // a game opened as a page
                                 item.title = gp.title
+                                item.displayTitle = gp.displayTitle || "" // the title screen's name (the site's # title)
                                 // the Finisher claim: the pinned root list and name; Basecamp hands at most
                                 // INTENT_MAX_STRING_CHARS of one string to another app, under the spec's 256 KiB
                                 item.gameRoot = gp.root || ""

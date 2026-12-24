@@ -49,6 +49,7 @@ const p = {
     levelIndex: 0, levelName: "", levelKey: "", score: 0, coins: 0, lives: 3, best: 0, newBest: false,
     status: 0, paused: false, hudObjective: "", hudTime: "", boostList: [],
     look: -1, lookNames: [], selecting: false, selectMidRun: false, selectIndex: 0, selectTick: 0, lookChosen: false,
+    titling: false, titleDone: false, // the title screen: once when the game opens, before the select (outside the sim)
     gameId: "", autoRun: true, heldMask: 0, k: 1
 }
 let keysDown = {}, keysTapped = {}
@@ -225,6 +226,35 @@ function setupLooks() {
     p.selectIndex = Math.max(0, p.look)
     p.selectMidRun = false
     p.selecting = !!(P && P.list.length > 1)
+    if (!p.titleDone) p.titling = true
+}
+/** Jump, Enter or a tap: the title gives way to the select (or the game). */
+function leaveTitle() {
+    if (!p.titling) return
+    p.titling = false
+    p.titleDone = true
+    keysDown = {}; keysTapped = {}
+    fresh = true
+    if (g) g.prev.fill(1)
+    dirty = true
+}
+/** The site's "# title" for the game's folder (the gateway's data-title), else the pack's META name: "Title: sub". */
+function titleParts() {
+    const t = String(main.dataset.title || (g && g.pack && g.pack.meta && g.pack.meta.name) || "").trim()
+    const i = t.indexOf(":")
+    return i > 0 ? [t.slice(0, i).trim(), t.slice(i + 1).trim()] : [t, ""]
+}
+/** The art credit the pack's own license lines support: every line CC0 and one naming The Manings by Maning. */
+function artCredit() {
+    const m = g && g.pack ? g.pack.meta : null
+    if (!m || !m.licenses || !m.licenses.length) return ""
+    let manings = false
+    for (const l of m.licenses) {
+        const s = String(l)
+        if (s.indexOf("CC0") !== 0) return ""
+        if (s.indexOf("from The Manings by Maning") !== -1) manings = true
+    }
+    return manings ? "ART: THE MANINGS BY MANING (CC0)" : "ART: CC0"
 }
 function pickLook(i) {
     const n = p.lookNames.length
@@ -512,6 +542,10 @@ function keyMask() {
 }
 function press(code, repeat) {
     if (code === "KeyM") { if (!repeat) toggleMusic(); return }
+    if (p.titling) {
+        if (!repeat && ((keyBit(code) & Sim.IN_JUMP) || code === "Enter" || code === "NumpadEnter")) leaveTitle()
+        return
+    }
     if (p.selecting) {
         if (code === "ArrowLeft" || code === "KeyA") moveSelect(-1)
         else if (code === "ArrowRight" || code === "KeyD") moveSelect(1)
@@ -639,7 +673,7 @@ function syncState() {
 }
 
 function running() {
-    return p.autoRun && p.loaded && !p.paused && !p.selecting && document.visibilityState === "visible"
+    return p.autoRun && p.loaded && !p.paused && !p.selecting && !p.titling && document.visibilityState === "visible"
 }
 
 function frame(t) {
@@ -659,7 +693,7 @@ function frame(t) {
         if (g.acc >= STEP_MS) { const drop = Math.floor(g.acc / STEP_MS); g.dropped += drop; g.acc -= drop * STEP_MS }
         if (n > 0) { syncState(); composePlayfield(); dirty = true }
     } else fresh = true
-    if (p.selecting) {
+    if (p.selecting || p.titling) {
         const tick = Math.floor(t / 100)
         if (tick !== p.selectTick) { p.selectTick = tick; dirty = true }
     }
@@ -741,6 +775,7 @@ function draw() {
         else text("LOADING…", W / 2, 110, 10, "#dddddd", { align: "center" })
         return
     }
+    if (p.titling && p.loaded) { drawTitle(); if (framedAndBlurred()) drawClickToPlay(); return }
     if (p.selecting && p.loaded) { drawSelect(); if (framedAndBlurred()) drawClickToPlay(); return }
     if (g.world.s) ctx.drawImage(pf, 0, 0, W * k, PH * k)
     drawHud()
@@ -792,7 +827,10 @@ function drawClickToPlay() {
 }
 window.addEventListener("focus", function() { dirty = true })
 window.addEventListener("blur", function() { dirty = true })
-view.addEventListener("pointerdown", function() { if (!document.hasFocus()) window.focus() })
+view.addEventListener("pointerdown", function() {
+    if (!document.hasFocus()) window.focus()
+    if (p.titling) { safely(musicUnlock); leaveTitle() } // a tap on the title starts (and unlocks sound)
+})
 
 function drawHud() {
     box(0, PH, W, HH, "#111111")
@@ -814,6 +852,28 @@ function drawHud() {
     }
 }
 
+/** The title screen: the first level dimmed, the game's name, the default character idle, how to start. */
+function drawTitle() {
+    if (g.world.s) ctx.drawImage(pf, 0, 0, W * p.k, PH * p.k)
+    box(0, 0, W, H, "rgba(13,13,23,0.72)")
+    const P = g.pack.looks
+    if (P && g.art) {
+        const row = Math.min(1, P.powerCount - 1)
+        const cur = P.list[Math.max(0, Math.min(P.list.length - 1, p.look >= 0 ? p.look : P.defaultLook))]
+        const big = spriteCanvas(g.selCache, cur.rows[row][0], p.selectTick >> 1, 3, 0)
+        if (big) img(big, Math.floor((W - big.width) / 2), 168 - big.height)
+    }
+    const tp = titleParts()
+    text(tp[0].toUpperCase().slice(0, 24), W / 2, 34, 22, "#ffd25a", { align: "center", bold: true })
+    if (tp[1]) text(tp[1].toUpperCase().slice(0, 48), W / 2, 64, 9, "#ffffff", { align: "center" })
+    const touch = matchMedia("(pointer: coarse)").matches
+    if ((p.selectTick % 10) < 7) text(touch ? "TAP TO START" : "SPACE, ENTER OR TAP TO START", W / 2, 178, 10, "#ffffff", { align: "center", bold: true })
+    if (p.soundNotice) text(p.soundNotice, W / 2, 200, 8, "#ffd25a", { align: "center" })
+    const name = String(main.dataset.name || "")
+    const credit = artCredit()
+    const line = name && credit ? ("LNS://" + name.toUpperCase() + " · " + credit) : (name ? "LNS://" + name.toUpperCase() : credit)
+    if (line) text(line, W / 2, 222, 8, "#9a9ab0", { align: "center" })
+}
 function drawSelect() {
     const k = p.k
     box(0, 0, W, H, "#0d0d18")
@@ -864,6 +924,7 @@ async function replay(inputs) {
     const list = unrle(inputs)
     p.autoRun = false
     p.selecting = false
+    p.titling = false; p.titleDone = true
     restart()
     const wait = function() { return new Promise(function(r) { setTimeout(r, 20) }) }
     for (let i = 0; i < list.length; i++) {
@@ -880,7 +941,7 @@ async function replay(inputs) {
         hash: g.split ? Sim.hex8(Sim.simHash(s)) : Sim.hex8(Sim.worldHash(g.world)) }
 }
 window.lnsGame = {
-    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, soundNotice: p.soundNotice, loading: p.loadingKey, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
+    state: function() { return { loaded: p.loaded, title: p.titling, error: p.loadError, notice: p.notice, soundNotice: p.soundNotice, loading: p.loadingKey, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
     resume: function() { p.autoRun = true; fresh = true },
     /** Sound, for checks: on, started (the audio context exists), the song for now and whether it plays, the songs
