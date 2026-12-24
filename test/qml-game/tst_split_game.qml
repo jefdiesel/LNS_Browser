@@ -271,6 +271,13 @@ Item {
             p.width = 960; p.height = 720
             compare(p.screenScale, 3)
             compare(p.pixelScale, 3)
+            // a Retina screen (2 device pixels a point): half steps stay crisp (quorum r2: 700 px showed the game at 1)
+            p.devicePixelRatio = 2
+            p.width = 580; p.height = 480
+            compare(p.screenScale, 1.5, "3 device pixels per game pixel")
+            compare(p.pixelScale, 1)
+            p.devicePixelRatio = 1
+            compare(p.screenScale, 1, "a 1x screen keeps whole points")
             p.destroy()
         }
 

@@ -86,8 +86,15 @@ Item {
     property int paintCount: 0
     property var stats: ({ fps: 0, avgMs: 0, worstMs: 0, dropped: 0, mode: "A", level: 0, score: 0, status: 0, steps: 0, workMs: 0, worstWorkMs: 0, paintMs: 0, worstPaintMs: 0 })
     readonly property int pixelScale: Math.max(1, Math.floor(Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H)))
-    // the screen's drawn scale: whole pixels when it fits, otherwise smaller so all of it shows (never below a quarter)
-    readonly property real screenScale: (width >= Art.SCREEN_W && height >= Art.SCREEN_H) ? pixelScale
+    // device pixels per point (2 on a Retina screen): a scale in steps of 1/dpr still gives every game pixel the same
+    // whole number of device pixels, so a 700-point window shows the game at 1.5 (3 device pixels) instead of 1
+    property real devicePixelRatio: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+    readonly property real crispScale: {
+        var d = Math.max(1, Math.round(devicePixelRatio))
+        return Math.max(1, Math.floor(Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H) * d) / d)
+    }
+    // the screen's drawn scale: whole device pixels when it fits, otherwise smaller so all of it shows (never below a quarter)
+    readonly property real screenScale: (width >= Art.SCREEN_W && height >= Art.SCREEN_H) ? crispScale
         : Math.max(0.25, Math.min(width / Art.SCREEN_W, height / Art.SCREEN_H))
 
     // HUD strings (the device's bottom 48 px)

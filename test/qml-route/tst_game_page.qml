@@ -397,6 +397,21 @@ Item {
             verify(!main.gameTestOpen)
         }
 
+        function test_19_a_narrow_window_keeps_the_address_field_usable() {
+            var bar = findByName(main, "lnsb.addressBar"), reader = findByName(main, "lnsb.readerBtn")
+            var w0 = main.width
+            main.anchors.fill = undefined
+            main.width = 900
+            verify(!main.narrowToolbar)
+            tryVerify(function() { return reader.visible }, 1000, "wide: the Reader button shows")
+            main.width = 300 // a 390-point Basecamp window less its sidebar
+            verify(main.narrowToolbar)
+            tryVerify(function() { return !reader.visible }, 1000, "narrow: Reader is in the ⋯ menu only")
+            tryVerify(function() { return bar.width >= main.px(120) }, 1000, "the address field keeps 120 px: " + bar.width)
+            main.anchors.fill = top
+            tryCompare(main, "width", w0)
+        }
+
         function test_18_a_second_game_does_not_end_a_run_in_another_tab() {
             main.openNewTab("", false)
             main.selectTab(0)

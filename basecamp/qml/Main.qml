@@ -31,6 +31,9 @@ Item {
     // Another browser tab is in front of the game's tab: the player is kept, paused and hidden, and shows again
     // (still paused) when its tab is back. Before 0.6.6 a tab switch closed it and the run was lost (quorum 2026-12-24).
     property bool gameOffTab: false
+    // a narrow window (quorum r2 at 390 px: the address field shrank to ~10 px): the Reader button goes (it is in the
+    // ⋯ menu too) and the verified badge shows only ✓ until hovered or focused
+    readonly property bool narrowToolbar: width < px(560)
     property var heldGame: null // a game that arrived in one tab while another tab's run was under way: its card's Play opens it
     property var pendingGameLeave: null // what the player's LEAVE runs next (Back, a tab's x, ...): askBeforeLeavingGame
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
@@ -7317,7 +7320,9 @@ Item {
 
                     // Address Bar with Verified ✓ Badge + Favorite ☆ Star (Enter navigates, Escape leaves)
                     Rectangle {
+                        objectName: "lnsb.addressBar"
                         Layout.fillWidth: true
+                        Layout.minimumWidth: px(120)
                         Layout.preferredHeight: px(34)
                         height: px(34)
                         radius: px(8)
@@ -7336,7 +7341,8 @@ Item {
                                 id: verBadge
                                 visible: root.activeBadge.visible
                                 readonly property bool big: (root.badgeExpanded || activeFocus) && root.activeBadge.verified
-                                implicitWidth: (root.activeBadge.verified && !big && !root.activeBadge.lezChunk && !root.activeBadge.direct) ? px(20) : verTxt.implicitWidth + px(14)
+                                readonly property bool small: root.activeBadge.verified && !big && (root.narrowToolbar || (!root.activeBadge.lezChunk && !root.activeBadge.direct))
+                                implicitWidth: small ? px(20) : verTxt.implicitWidth + px(14)
                                 Layout.preferredWidth: implicitWidth
                                 height: px(20)
                                 radius: height / 2
@@ -7359,7 +7365,7 @@ Item {
                                     id: verTxt
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
-                                    text: root.activeBadge.label
+                                    text: (verBadge.small && root.narrowToolbar) ? "✓" : root.activeBadge.label
                                     color: (root.activeBadge.verified || root.activeBadge.stale) ? root.slate : root.dim
                                     font.family: root.mono
                                     font.pixelSize: px(11)
@@ -7465,6 +7471,8 @@ Item {
                     // Reading View Toggle Button (per-tab, Ctrl+Shift+R)
                     Rectangle {
                         id: readerModeBtn
+                        objectName: "lnsb.readerBtn"
+                        visible: !root.narrowToolbar // narrow: Reading View is in the ⋯ menu
                         readonly property bool canRead: root.activeTabCanRead
                         readonly property bool isReading: root.activeTabReadingMode
                         implicitWidth: readerBtnTxt.implicitWidth + px(16)
