@@ -29,6 +29,7 @@ export const V3_CAPS = { gameImports: 1024, levelImports: 255, bundles: 64, artB
     // Picture bytes hashed (or compared) while the art is put together, all bundles together. Pictures in a bundle
     // may share pixel data, so without this a 1 MB bundle could make the reader hash gigabytes (0.6.2).
     pictureBytes: 8 * 1024 * 1024 }
+const PICTURES_TOO_MUCH = "the game's art bundles describe more than " + V3_CAPS.pictureBytes + " bytes of pictures (pictures may share pixel data, but not this much)"
 /** AUDS kinds: 0 a song score, 1 a sound effect score (named audio/effects/<name>). */
 export const AUD_SONG = 0, AUD_EFFECT = 1
 const EFFECT_NAME_RE = /^audio\/effects\/[a-z0-9_.-]{1,64}$/
@@ -330,6 +331,10 @@ function parseUnsafe(input, mode, ctx) {
 
     // SPRS
     const sprites = []
+    // an art bundle spends the game's picture budget as it is read (ctx.pictureBudget: what the bundles before it
+    // left), so a bundle of many records over shared pixel data is refused before their frame lists are built
+    const budget = (mode === "bundle" && ctx && typeof ctx.pictureBudget === "number") ? ctx.pictureBudget : -1
+    let pictures = 0
     for (let i = 0; i < items[S_SPRS].length; i++) {
         const o = items[S_SPRS][i]
         const s = {
@@ -345,6 +350,10 @@ function parseUnsafe(input, mode, ctx) {
         if (s.frameW < 1 || s.frameH < 1 || s.frameW > LIMITS.maxFrameDim || s.frameH > LIMITS.maxFrameDim || s.frames > LIMITS.maxFrames
             || s.frameW * s.frameH * s.frames > LIMITS.maxSpritePixels) return fail("sprite " + i + " dimensions out of range")
         s.frameBytes = imageBytes(s.frameW, s.frameH, s.bpp)
+        if (budget >= 0) {
+            pictures += pictureSize(s)
+            if (pictures > budget) return fail(PICTURES_TOO_MUCH)
+        }
         s.loop = (s.flags & 1) === 1
         s.bytes = b
         s.durations = []
@@ -734,7 +743,7 @@ function assembleUnsafe(game, list) {
         hashed += n
         return hashed <= V3_CAPS.pictureBytes
     }
-    const tooMuch = "the game's art bundles describe more than " + V3_CAPS.pictureBytes + " bytes of pictures (pictures may share pixel data, but not this much)"
+    const tooMuch = PICTURES_TOO_MUCH
     for (let i = 0; i < list.length; i++) {
         const sha = game.bundles[i], file = "art/" + sha.slice(0, 16) + ".hpk"
         const bytes = asBytes(list[i])
@@ -742,7 +751,7 @@ function assembleUnsafe(game, list) {
         total += bytes.length
         if (total > V3_CAPS.artBytes) return fail("the game file and its art bundles hold more than " + V3_CAPS.artBytes + " bytes")
         if (sha256Hex(bytes) !== sha) return fail(file + " does not match its sha256 in game.hpk")
-        const r = guarded(file, bytes, "bundle", null)
+        const r = guarded(file, bytes, "bundle", { pictureBudget: V3_CAPS.pictureBytes - hashed })
         if (!r.ok) return fail(file + ": " + r.why)
         const B = r.bundle, base = palettes.length
         if (base + B.palettes.length > LIMITS.maxPalettes) return fail("the game's art has more than " + LIMITS.maxPalettes + " palettes")

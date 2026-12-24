@@ -27,3 +27,36 @@ test("a small bundle with shared pixel data still opens", () => {
   assert.equal(ob.ok, true, ob.why)
   assert.ok(ob.art.pictureBytesHashed > 0 && ob.art.pictureBytesHashed <= Hpk.V3_CAPS.pictureBytes)
 })
+
+// 0.6.2 checked the budget only after a whole bundle was parsed: 4096 records of 4096 frames each (sharing pixel
+// data) built 16M frame durations first. The budget is now spent while the bundle is parsed, before a record's
+// frame list is built: the refusal comes from the bundle itself ("art/<sha16>.hpk: ...").
+test("the picture budget is checked while a bundle is parsed, before its records' frame lists are built", () => {
+  const sprites = []
+  for (let i = 0; i < 4096; i++) sprites.push({ w: 1, h: 1, frames: 4096, boxX: i })
+  const B = bundle({ sprites, pixBytes: 4096 })
+  const t0 = Date.now()
+  const r = Hpk.assembleGame3({ bundles: [sha(B)], size: 0, imports: [], looksRaw: { list: [] } }, [B])
+  const ms = Date.now() - t0
+  assert.equal(r.ok, false)
+  assert.equal(r.why, "art/" + sha(B).slice(0, 16) + ".hpk: the game's art bundles describe more than " + Hpk.V3_CAPS.pictureBytes
+    + " bytes of pictures (pictures may share pixel data, but not this much)")
+  assert.ok(ms < 1000, "refused in " + ms + " ms")
+})
+
+test("the budget is shared by all bundles of a game: a later bundle is refused while it is parsed", () => {
+  const big = []
+  for (let i = 0; i < 6; i++) big.push({ w: 1024, h: 1024, frames: 1, boxX: i }) // 6 MiB of pictures over 1 MiB of pixels
+  const A = bundle({ sprites: big, pixBytes: 1024 * 1024 })
+  const more = []
+  for (let i = 0; i < 5; i++) more.push({ w: 512, h: 1024, frames: 1, boxX: 100 + i }) // 2.5 MiB more over 512 KiB
+  const C = bundle({ sprites: more, pixBytes: 512 * 1024, salt: 7 })
+  const r = Hpk.assembleGame3({ bundles: [sha(A), sha(C)], size: 0, imports: [], looksRaw: { list: [] } }, [A, C])
+  assert.equal(r.ok, false)
+  assert.ok(r.why.startsWith("art/" + sha(C).slice(0, 16) + ".hpk: the game's art bundles describe more than"), r.why)
+  // each alone is within the budget
+  const a = Hpk.assembleGame3({ bundles: [sha(A)], size: 0, imports: [], looksRaw: { list: [] } }, [A])
+  assert.equal(a.ok, true, a.why)
+  const c = Hpk.assembleGame3({ bundles: [sha(C)], size: 0, imports: [], looksRaw: { list: [] } }, [C])
+  assert.equal(c.ok, true, c.why)
+})
