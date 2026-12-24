@@ -6660,6 +6660,45 @@ Item {
             else if (root.activeTab) root.setZoom(100)
         }
     }
+    // The Browser went to the back: another Basecamp app took the keyboard (focus left the Browser), another program is
+    // in front, or the window was hidden or minimised. A running game pauses and says so (P or a click plays on).
+    // Each signal counts only once it has been seen in its "in front" state, so a host that never reports one
+    // never pauses a game. Checked after a short settle, so focus passing between two items is not "away".
+    property bool hostAway: false
+    property bool hostFocusSeen: false
+    property bool hostAppSeenActive: false
+    property bool hostWindowSeenActive: false
+    function itemInsideBrowser(it) {
+        for (var p = it; p; p = p.parent) if (p === root) return true
+        return false
+    }
+    function updateHostAway() {
+        var w = root.Window.window
+        var inside = itemInsideBrowser(w ? w.activeFocusItem : null)
+        if (inside) hostFocusSeen = true
+        var appActive = Qt.application.state === Qt.ApplicationActive
+        if (appActive) hostAppSeenActive = true
+        var winActive = !!(w && w.active)
+        if (winActive) hostWindowSeenActive = true
+        var vis = w ? w.visibility : Window.Windowed
+        hostAway = !root.visible || vis === Window.Hidden || vis === Window.Minimized
+            || (hostAppSeenActive && !appActive) || (hostWindowSeenActive && !winActive) || (hostFocusSeen && !inside)
+    }
+    onHostAwayChanged: if (hostAway && gameTestOpen && gameTestLoader.item) gameTestLoader.item.hostPause()
+    onVisibleChanged: hostAwayTimer.restart()
+    Timer { id: hostAwayTimer; interval: 250; onTriggered: root.updateHostAway() }
+    Connections {
+        target: root.Window.window
+        ignoreUnknownSignals: true
+        function onActiveFocusItemChanged() { hostAwayTimer.restart() }
+        function onActiveChanged() { hostAwayTimer.restart() }
+        function onVisibilityChanged() { hostAwayTimer.restart() }
+    }
+    Connections {
+        target: Qt.application
+        function onStateChanged() { hostAwayTimer.restart() }
+    }
+
     // Something the Escape shortcut below closes is open: the game (which takes Esc to close itself) lets it go first.
     readonly property bool escapeClosesPanel: addFavoriteOpen || renameFavoriteTarget !== null || menuOpen || navDropdownMode !== ""
         || tileMenuTarget !== null || historyClearConfirm || findOpen || pendingDownload !== null || pendingExternalUrl !== ""

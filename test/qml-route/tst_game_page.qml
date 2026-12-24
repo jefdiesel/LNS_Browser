@@ -33,6 +33,8 @@ Item {
         }
     }
     Main { id: main; anchors.fill: parent }
+    // stands for another Basecamp app's view: taking the keyboard from the Browser, as Basecamp does on a switch
+    Item { id: elsewhere; width: 10; height: 10; focus: false }
 
     function findByName(item, name) {
         if (!item) return null
@@ -258,6 +260,45 @@ Item {
                 keyClick(Qt.Key_Escape)
                 verify(!main.gameTestOpen, "the next Esc closes the game")
             }
+        }
+
+        function test_14_the_game_pauses_when_another_app_takes_the_keyboard() {
+            pageTab(640)
+            var p = openGame()
+            p.autoRun = true
+            p.forceActiveFocus()
+            tryCompare(main, "hostAway", false, 2000)
+            tryVerify(function() { return p.stepCount() > 30 }, 3000, "running in front")
+            elsewhere.forceActiveFocus() // another app is in front
+            tryCompare(main, "hostAway", true, 2000)
+            verify(p.paused, "paused")
+            verify(p.pausedByHost)
+            compare(findByName(p, "lnsGamePaused").text, "PAUSED · P OR CLICK TO PLAY")
+            verify(findByName(p, "lnsGamePaused").visible)
+            var n = p.stepCount()
+            wait(300)
+            compare(p.stepCount(), n, "no steps while away")
+            // back in front: it stays paused until the player says so
+            p.forceActiveFocus()
+            tryCompare(main, "hostAway", false, 2000)
+            verify(p.paused, "no surprise restart")
+            mouseClick(p, p.width / 2, p.height / 2)
+            verify(!p.paused, "a click plays on")
+            tryVerify(function() { return p.stepCount() > n + 10 }, 3000)
+            // P works too
+            elsewhere.forceActiveFocus()
+            tryCompare(main, "hostAway", true, 2000)
+            verify(p.paused)
+            p.forceActiveFocus()
+            keyClick(Qt.Key_P)
+            verify(!p.paused)
+            // a P-pause is not lifted by a click on the game (only a host pause is)
+            keyClick(Qt.Key_P)
+            verify(p.paused && !p.pausedByHost)
+            compare(findByName(p, "lnsGamePaused").text, "PAUSED")
+            mouseClick(p, p.width / 2, p.height / 2)
+            verify(p.paused)
+            p.autoRun = false
         }
 
         function test_3_switching_tabs_closes_the_game() {

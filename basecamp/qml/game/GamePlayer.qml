@@ -356,7 +356,15 @@ Item {
         canvas.requestPaint()
     }
     function toggleMode() { setMode(renderMode === "A" ? "B" : "A") }
-    function setPaused(p) { paused = !!p; if (g) g.acc = 0 }
+    function setPaused(p) { paused = !!p; if (!paused) pausedByHost = false; if (g) g.acc = 0 }
+    // Paused because the host went to the back (another app in front, minimised): P or a click plays on.
+    property bool pausedByHost: false
+    function hostPause() {
+        if (!loaded || paused) return false
+        setPaused(true)
+        pausedByHost = true
+        return true
+    }
     /** A new run at the game's start level (R after a win, scripts); the recorder starts again. */
     function restart() {
         if (!g) return
@@ -847,7 +855,7 @@ Item {
 
     MouseArea {
         anchors.fill: parent
-        onPressed: player.forceActiveFocus()
+        onPressed: { player.forceActiveFocus(); if (player.pausedByHost) player.setPaused(false) }
     }
 
     // The device screen, scaled by a whole number around its centre.
@@ -1045,8 +1053,15 @@ Item {
         Rectangle {
             visible: player.paused && player.loaded
             anchors.centerIn: parent
-            width: 80; height: 20; color: Qt.rgba(0, 0, 0, 0.6)
-            Text { anchors.centerIn: parent; text: "PAUSED"; color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10 }
+            width: Math.max(80, pausedText.implicitWidth + 16); height: 20; color: Qt.rgba(0, 0, 0, 0.6)
+            Text {
+                id: pausedText
+                objectName: "lnsGamePaused"
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: player.pausedByHost ? "PAUSED · P OR CLICK TO PLAY" : "PAUSED"
+                color: "#ffffff"; font.family: "Menlo"; font.pixelSize: 10
+            }
         }
 
         // Split game: a step is waiting for the level an exit leads to (nothing steps, the frame stays).
