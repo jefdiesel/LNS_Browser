@@ -147,7 +147,9 @@ export function drawWorld(pack, art, li, L, s, sink, look) {
         else if (e.type === Sim.ENT.collectible || e.type === Sim.ENT.life || e.type === Sim.ENT.grow || e.type === Sim.ENT.power) { if (!s.taken[i] && spr) sink.sprite(pe.sprite, 0, X, Y, false) }
         else if (e.type === Sim.ENT.exit) { if (spr) sink.sprite(pe.sprite, 0, X, Y, false) }
         else if (e.type === Sim.ENT.goal) { if (spr) sink.sprite(pe.sprite, 0, X + e.bx + ((e.bw - spr.w) >> 1), Y + e.by + e.bh - spr.h, false) }
-        else if (e.type === Sim.ENT.hazard) sink.rect(X, Y, e.bw, e.bh, 230, 40, 40, 115)
+        // A hazard draws its own art (a strip animates like a coin). Only a game made before hazards had art,
+        // with no sprite on the hazard, still gets the translucent red box, so the danger stays visible.
+        else if (e.type === Sim.ENT.hazard) { if (spr) sink.sprite(pe.sprite, mod(frame >> 2, spr.frames), X, Y, false); else sink.rect(X, Y, e.bw, e.bh, 230, 40, 40, 115) }
         else if (e.type === Sim.ENT.moving_platform) { if (spr) sink.sprite(pe.sprite, 0, X, Y, false) }
         else if (e.type === Sim.ENT.enemy) {
             if (m.alive) { if (spr) sink.sprite(pe.sprite, mod(frame >> 3, spr.frames), X, Y, m.dir < 0) }
