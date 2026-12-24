@@ -78,6 +78,7 @@ Item {
             tryCompare(main, "basecampStorageReady", true, 8000)
             while (main.tabs.length > 1) main.closeTabAt(main.tabs.length - 1)
             main.closeGameTest()
+            main.gamePlayOpening = false
             pageTab(500)
         }
         function cleanup() { main.closeGameTest() }
@@ -167,6 +168,78 @@ Item {
             verify(main.notFoundBack())
             compare(main.activeTab.url, "", "Favorites")
             compare(main.activeTab.notFoundState, null)
+        }
+
+        /** The card for the fixture game, attached to the active tab as openGamePage would (listed: from its site). */
+        function gameCard(seq, listed, folderTitle) {
+            var t = main.tabs[main.activeTabIndex]
+            main.activeManifest = null
+            main.activeRootList = listed ? Logic.parseLinksList("# lns-links/1\n# title " + (folderTitle || "x") + "\ngame.hpk zDvZRwzmGameFile00001 " + "a".repeat(64) + "\n") : null
+            var b = top.files()["game.hpk"]
+            main.openGamePage({ tabId: t.id, navSeq: seq, cid: "zDvZRwzmGameFile00001", filename: "game.hpk", path: "/game.hpk",
+                fromLinks: listed, rootCid: "zDvZRwzmFolderRoot001", folderTitle: folderTitle || "" },
+                b, Logic.sha256HexBytes(b), "Logos Storage", { mode: listed ? "links" : "single", verified: true }, null, 1)
+            return main.tabs[main.activeTabIndex]
+        }
+
+        function test_8_a_split_game_opened_by_its_own_cid_does_not_play() {
+            pageTab(580)
+            var t = gameCard(580, false, "")
+            verify(!main.gameTestOpen, "no doomed player")
+            verify(t.fallbackCardState !== null)
+            verify(t.fallbackCardState.reason.indexOf("Open the game's own address to play it") >= 0, t.fallbackCardState.reason)
+            verify(!findByName(main, "lnsb.fallback.play").visible, "no Play button either")
+        }
+
+        function test_9_the_card_names_the_game_by_its_site_title() {
+            pageTab(590)
+            var t = gameCard(590, true, "Manings: Swamp, Lab, Sewers")
+            compare(t.title, "Manings: Swamp, Lab, Sewers", "not game.hpk")
+            compare(t.historyMeta.title, "Manings: Swamp, Lab, Sewers")
+            compare(main.browsingHistory[0].title, "Manings: Swamp, Lab, Sewers")
+            compare(t.fallbackCardState.filename, "game.hpk", "Save keeps the file name")
+            main.openAddFavoriteDialog()
+            compare(main.addFavoriteTitleInput, "Manings: Swamp, Lab, Sewers")
+            main.addFavoriteOpen = false
+        }
+
+        function test_10_with_no_title_the_tab_takes_the_games_own_name() {
+            var tabId = pageTab(600)
+            main.attachFallbackCardPage(tabId, 600, { cid: "zDvZRwzmGameFile00001", filename: "game.hpk", game: { kind: 1, playable: true } }, { verified: true }, null)
+            compare(main.activeTab.title, "game.hpk")
+            openGame()
+            tryCompare(main.activeTab, "title", "Starter pack", 3000)
+            compare(main.browsingHistory[0].title, "Starter pack")
+        }
+
+        function test_11_play_on_the_card_opens_the_game_again() {
+            var tabId = pageTab(610)
+            main.attachFallbackCardPage(tabId, 610, { cid: "zDvZRwzmGameFile00001", filename: "game.hpk", game: { kind: 1, playable: true } }, { verified: true }, null)
+            openGame()
+            main.closeGameTest() // Esc or the close button
+            verify(!main.gameTestOpen)
+            var btn = findByName(main, "lnsb.fallback.play")
+            verify(btn.visible, "the card has a Play button")
+            compare(findByName(main, "lnsb.fallback.playLabel").text, "Play")
+            compare(btn.Accessible.role, Accessible.Button)
+            btn.forceActiveFocus()
+            keyClick(Qt.Key_Return)
+            verify(main.gameTestOpen, "Return on Play opens the game again")
+            tryVerify(function() { return top.loaderItem() !== null && top.loaderItem().loaded }, 5000)
+            main.closeGameTest()
+            mouseClick(btn)
+            verify(main.gameTestOpen, "a click opens it too")
+        }
+
+        function test_12_play_reloads_the_address_when_the_game_is_gone() {
+            var tabId = pageTab(620)
+            main.attachFallbackCardPage(tabId, 620, { cid: "zDvZRwzmGameFile00001", filename: "game.hpk", game: { kind: 1, playable: true } }, { verified: true }, null)
+            main.gamePage = null // e.g. another tab's game opened since
+            verify(main.playGameCard())
+            compare(findByName(main, "lnsb.fallback.playLabel").text, "Opening…", "the button changes at once")
+            var t = main.tabs[main.activeTabIndex]
+            verify(t.navSeq > 620, "the address loads again")
+            compare(t.url, "lns://manings/")
         }
 
         function test_3_switching_tabs_closes_the_game() {

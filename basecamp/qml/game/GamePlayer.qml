@@ -395,6 +395,8 @@ Item {
         return true
     }
     function stepCount() { return g ? g.steps : 0 }
+    /** The game's own name (its META), "" when it has none. */
+    function gameTitle() { return (g && g.pack && g.pack.meta && g.pack.meta.name) ? String(g.pack.meta.name).slice(0, 200) : "" }
     /** "<level index> <worldHash>" (bundled pack) or "<level key> <simHash>" (split game). */
     function worldHashText() {
         if (!g || !g.world.s) return ""

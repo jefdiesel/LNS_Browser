@@ -1047,7 +1047,7 @@ Item {
     onDownloadBannerChanged: if (downloadBanner === null) Qt.callLater(rescueFocus)
     onHistoryClearConfirmChanged: if (!historyClearConfirm) Qt.callLater(rescueFocus)
     // The game belongs to its tab by id (closeGameOffItsTab): closing a tab to its left moves the index, not the tab.
-    onActiveTabIndexChanged: Qt.callLater(rescueFocus)
+    onActiveTabIndexChanged: { gamePlayOpening = false; Qt.callLater(rescueFocus) }
     onActiveTabReadingModeChanged: Qt.callLater(rescueFocus)
 
     // A keyboard action that destroys the focused control (closing a tab, removing a History
@@ -1372,20 +1372,27 @@ Item {
     function gameCardReason(kind) {
         if (kind === 2) return "This is one level of a game. Open the game's own address to play it."
         if (kind === 4) return "This is part of a game's art. Open the game's own address to play it."
-        if (kind === 1) return "A game. It plays in the built-in player; its levels are fetched from this site as you reach them. Esc closes the player."
-        if (kind === 0) return "A game. It plays in the built-in player. Esc closes the player."
+        if (kind === 1) return "A game. Play opens it in the built-in player; its levels are fetched from this site as you reach them. Esc closes the player."
+        if (kind === 0) return "A game. Play opens it in the built-in player. Esc closes the player."
         return "A game file this browser does not know (header flags " + kind + ")."
     }
     function openGamePage(dl, bytes, sha, source, meta, siteInfoObj, kind) {
         var rawName = Logic.sanitizeFilenameDisplay(dl.filename || "")
         var nameCheck = rawName ? Logic.validateSaveFilename(rawName) : { ok: false }
         var name = nameCheck.ok ? nameCheck.filename : ("game-" + dl.cid.slice(0, 12) + ".hpk")
+        var current = dl.tabId === root.activeNavTabId && dl.navSeq === root.activeNavSeq
+        // a split game finds its levels and art through the site listing it came from; opened by its own CID it has
+        // none, so it cannot play (no doomed player, the card says what to do)
+        var unlisted = kind === 1 && current && !activeManifest && !activeRootList
+        var playable = kind === 0 || (kind === 1 && !unlisted)
+        var folderTitle = Logic.sanitizeDisplayText(String(dl.folderTitle || ""), 200)
         attachFallbackCardPage(dl.tabId, dl.navSeq, {
             cid: dl.cid, sha256: sha, filename: name, mime: "application/octet-stream",
-            source: source, path: dl.path || "/", size: bytes.length, reason: gameCardReason(kind),
-        }, Object.assign({}, meta, { title: name }), siteInfoObj)
-        if (kind !== 0 && kind !== 1) return
-        if (dl.tabId !== root.activeNavTabId || dl.navSeq !== root.activeNavSeq) return
+            source: source, path: dl.path || "/", size: bytes.length,
+            reason: unlisted ? "A game, opened by its own CID: its levels and art can't be found from here. Open the game's own address to play it." : gameCardReason(kind),
+            title: folderTitle, game: { kind: kind, playable: playable },
+        }, Object.assign({}, meta, { title: folderTitle || name }), siteInfoObj)
+        if (!playable || !current) return
         // pinned now: levels and art resolve against the listing this page came from, never a newer one
         var gameCtx = { tabId: dl.tabId, navSeq: dl.navSeq, path: dl.path || "/", rootList: activeRootList, manifest: activeManifest }
         var claimFrom = gameClaimSource(dl)
@@ -1398,8 +1405,43 @@ Item {
             artLoader: kind === 1 ? gameArtLoaderFor(gameCtx) : null, // split v3: art/<sha16>.hpk bundles
             root: kind === 1 ? claimFrom.root : "",
             name: kind === 1 ? claimFrom.name : "",
+            displayTitle: folderTitle, // "": the tab takes the game's own name (META) once it loads
         })
     }
+    /** With no # title for the page, the tab, Favorites and History take the game's own name once the player has read it. */
+    function gameTitleFromPlayer(item) {
+        var gp = gamePage
+        if (!gp || gameTestRoute !== "page" || !item || !item.loaded || gp.displayTitle) return
+        var name = Logic.sanitizeDisplayText(String(item.gameTitle() || ""), 200)
+        if (!name) return
+        var idx = findTabIndexById(gp.tabId)
+        if (idx === -1) return
+        var t = tabs[idx]
+        if (t.navSeq !== gp.navSeq || !t.fallbackCardState || t.title === name) return
+        patchTabById(t.id, { title: name, historyMeta: Logic.updateTabHistoryMeta(t, name, t.kind === "lns" ? t.host : "") })
+        if (t.url) recordVisitedPage({ url: t.url, title: name, name: t.host || "", visited_at: Math.floor(Date.now() / 1000) })
+    }
+    /**
+     * The game card's Play button: the game this card opened plays again (same pinned files) if it is still this
+     * tab's page; otherwise the address loads again, which opens it. The button says "Opening…" at once.
+     */
+    property bool gamePlayOpening: false
+    function playGameCard() {
+        var t = activeTab
+        if (!t || !t.fallbackCardState || !t.fallbackCardState.game || !t.fallbackCardState.game.playable || gamePlayOpening) return false
+        gamePlayOpening = true
+        gamePlayOpeningTimer.restart()
+        var gp = gamePage
+        if (gp && gp.tabId === t.id && gp.navSeq === t.navSeq && gp.bytes) {
+            showGamePlayer(gp)
+            gamePlayOpening = false
+            return true
+        }
+        problem = ""
+        navigateInActiveTab(t.url, false)
+        return true
+    }
+    onGameTestOpenChanged: if (gameTestOpen) gamePlayOpening = false
     /**
      * What a Finisher claim names (docs/GAME-REPLAY.md): the CID of the lns-links/1 root list the game was opened from,
      * and the LNS name of the tab. No CID ("" = no claim) for a manifest site or a root list that is the name's
@@ -2103,6 +2145,8 @@ Item {
         var cardPath = String((cardInfo && cardInfo.path) || (meta && meta.path) || t.path || "/")
         var cardSize = Number((cardInfo && cardInfo.size) || 0)
         var cardReason = Logic.sanitizeDisplayText(String((cardInfo && cardInfo.reason) || ""), 200)
+        // what Favorites and History call it: the site's # title (a game: its listing's title), else the file name
+        var displayTitle = Logic.sanitizeDisplayText(String((cardInfo && cardInfo.title) || ""), 200) || safeName
         var verified = !!(meta && meta.verified !== false)
         var dlEntry = {
             href: "cid://" + rawCid,
@@ -2134,13 +2178,14 @@ Item {
             size: cardSize,
             reason: cardReason,
             rootCid: cardRootCid,
+            game: (cardInfo && cardInfo.game) ? { kind: Number(cardInfo.game.kind), playable: cardInfo.game.playable === true } : null,
             canSaveToShelf: Logic.isParallelShelfSupportedFile(safeName, rawMime),
             shelfBusy: false,
             shelfStatusText: "",
             shelfStatusError: false,
             shelfReqGen: 0,
         }
-        var updatedMeta = Logic.updateTabHistoryMeta(t, safeName, t.kind === "lns" ? t.host : "")
+        var updatedMeta = Logic.updateTabHistoryMeta(t, displayTitle, t.kind === "lns" ? t.host : "")
         patchTabById(tabId, {
             loading: false,
             loadProgress: 100,
@@ -2150,7 +2195,7 @@ Item {
             pageData: pd,
             siteInfo: siteInfoObj || t.siteInfo,
             lezChunkInfo: (meta && meta.lezChunkInfo) ? meta.lezChunkInfo : null,
-            title: safeName,
+            title: displayTitle,
             mode: pd.mode,
             source: pd.source,
             rootCid: pd.root_cid,
@@ -2168,13 +2213,14 @@ Item {
         if (Logic.isTransientBusyNotice(notice)) {
             notice = ""
         }
+        if (idx === activeTabIndex) gamePlayOpening = false // a card arrived: Play is a button again
         if (idx === activeTabIndex && verified) {
             flashVerifiedBadge()
         }
         if (t.url) {
             recordVisitedPage({
                 url: t.url,
-                title: safeName || t.host || t.url,
+                title: displayTitle || t.host || t.url,
                 name: t.host || "",
                 visited_at: Math.floor(Date.now() / 1000)
             })
@@ -9047,6 +9093,44 @@ Item {
                                     spacing: px(10)
 
                                     Rectangle {
+                                        id: fbPlayBtn
+                                        objectName: "lnsb.fallback.play"
+                                        visible: Boolean(fallbackCardView.fb && fallbackCardView.fb.game && fallbackCardView.fb.game.playable)
+                                        width: fbPlayLabel.implicitWidth + px(28)
+                                        height: px(36)
+                                        radius: px(6)
+                                        color: root.brass
+                                        border.width: fbPlayBtn.activeFocus ? 2 : 0
+                                        border.color: root.focusRing
+                                        enabled: !root.gamePlayOpening
+                                        opacity: enabled ? 1.0 : 0.7
+                                        activeFocusOnTab: visible
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: root.gamePlayOpening ? "Opening the game" : "Play this game"
+                                        Accessible.onPressAction: root.playGameCard()
+                                        Keys.onReturnPressed: function(e) { root.playGameCard(); e.accepted = true }
+                                        Keys.onEnterPressed: function(e) { root.playGameCard(); e.accepted = true }
+                                        Keys.onSpacePressed: function(e) { root.playGameCard(); e.accepted = true }
+                                        Text {
+                                            id: fbPlayLabel
+                                            objectName: "lnsb.fallback.playLabel"
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: root.gamePlayOpening ? "Opening…" : "Play"
+                                            color: root.slate
+                                            font.family: root.sans
+                                            font.pixelSize: px(13)
+                                            font.weight: Font.DemiBold
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            enabled: fbPlayBtn.enabled
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.playGameCard()
+                                        }
+                                    }
+
+                                    Rectangle {
                                         id: fbSaveBtn
                                         objectName: "lnsb.fallback.save"
                                         width: fbSaveLabel.implicitWidth + px(28)
@@ -10164,6 +10248,8 @@ Item {
                         Accessible.ignored: true
                     }
 
+                    // the Play button's "Opening…" never stays: the address reload ends in the player, a card or an error
+                    Timer { id: gamePlayOpeningTimer; interval: 20000; onTriggered: root.gamePlayOpening = false }
                     // A game opened as a page, in the built-in game player over the page area (loaded only while open).
                     Loader {
                         id: gameTestLoader
@@ -10187,12 +10273,14 @@ Item {
                             }
                             item.lookMemory = root.gameLooks
                             item.forceActiveFocus()
+                            root.gameTitleFromPlayer(item) // a game loaded at once (later: onLoadedChanged)
                         }
                     }
                     Connections {
                         target: gameTestLoader.item
                         ignoreUnknownSignals: true
                         function onCloseRequested() { root.closeGameTest() }
+                        function onLoadedChanged() { root.gameTitleFromPlayer(gameTestLoader.item) }
                         // a won run's Finisher claim: hand it to the app that provides lez.game.finish (Logos Pioneers)
                         function onClaimRequested(serial, replay) { root.claimGameFinish(gameTestLoader.item, serial, replay) }
                         // remember the character picked in this game (cosmetic; core browser_state game_look)
