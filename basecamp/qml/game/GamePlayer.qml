@@ -394,6 +394,7 @@ Item {
         canvas.requestPaint()
         return true
     }
+    // Every step since the game opened (test kit use); restart() does not reset it. A claim uses the recorder's own count (g.rec.steps).
     function stepCount() { return g ? g.steps : 0 }
     /** The game's own name (its META), "" when it has none. */
     function gameTitle() { return (g && g.pack && g.pack.meta && g.pack.meta.name) ? String(g.pack.meta.name).slice(0, 200) : "" }

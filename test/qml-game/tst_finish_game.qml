@@ -234,6 +234,44 @@ Item {
             p.destroy()
         }
 
+        // restart() after a win: the recorder starts again from 0, and the next win's replay holds only the steps of
+        // the new run (it replays on its own). stepCount() is the test kit's count since the game opened: not reset.
+        function test_10_restart_after_a_win_starts_the_recording_again() {
+            var p = newPlayer({ gameRoot: top.root, gameName: "manings", browserVersion: "0.6.4" })
+            showcase(p)
+            verify(p.finish !== null)
+            compare(JSON.parse(p.finish.replay).steps, 1806)
+            compare(p.stepCount(), 1806)
+            var serial = p.runSerial
+            p.restart()
+            compare(p.status, Sim.ST_PLAYING)
+            compare(p.g.world.key, "swamp-1")
+            compare(p.g.rec.steps, 0, "the recorder starts again from 0")
+            compare(p.g.rec.runs.length, 0)
+            compare(p.finish, null)
+            verify(p.runSerial !== serial)
+            compare(p.stepCount(), 1806, "stepCount() is not reset by restart()")
+            // a few steps into the new run: the recorder counts them only
+            p.runInputs([2, 2, 2, 0, 0, 0, 0, 0, 0, 0])
+            compare(p.g.rec.steps, 10)
+            compare(p.stepCount(), 1816)
+            // win again from the start: the replay is the new run's 1806 steps, none of the first run's
+            p.restart()
+            compare(p.g.rec.steps, 0)
+            showcase(p)
+            verify(p.finish !== null)
+            var o = JSON.parse(p.finish.replay)
+            compare(o.steps, 1806, "only the new run's steps")
+            compare(p.finish.steps, 1806)
+            var sum = 0
+            for (var i = 0; i < o.runs.length; i++) sum += o.runs[i][1]
+            compare(sum, 1806, "the runs hold the new run only")
+            compare(o.start, "swamp-1")
+            compare(replayEnd(p.finish.replay), p.worldHashText(), "it replays on its own to the same end")
+            compare(p.stepCount(), 1816 + 1806, "stepCount() counts every step since the game opened")
+            p.destroy()
+        }
+
         function test_9_a_v2_game_offers_no_claim() {
             // the split v2 starter has no game id: never a claim, even with a root list
             var c = Qt.createComponent("qml/game/GamePlayer.qml")
