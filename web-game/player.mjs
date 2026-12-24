@@ -283,7 +283,8 @@ function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = 
 // ------------------------------------------------------------------ music
 
 // songs: rendered a slice per frame (job), the last SONG_KEEP kept ({ key, buf }, newest last; buf null = cannot play)
-const music = { ctx: null, gain: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, log: [] }
+// effects: through their own volume control (sfxBus), the ones still sounding in `playing`
+const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, playing: [], log: [] }
 const SONG_KEEP = 2, SONG_SLICE_MS = 4, SONG_SLICE_MAX = 48000 // a frame renders at most 4 ms, or 48000 samples, of a song
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
@@ -303,6 +304,8 @@ function musicUnlock() {
             music.gain = music.ctx.createGain()
             music.gain.gain.value = 0.5
             music.gain.connect(music.ctx.destination)
+            music.sfxBus = music.ctx.createGain()
+            music.sfxBus.connect(music.gain)
         } catch (e) { music.ctx = null; return }
     }
     if (music.ctx && music.ctx.state === "suspended") music.ctx.resume()
@@ -368,11 +371,20 @@ function sfxNote(ws, level, alive0) {
         music.pending[bird ? "sfx_bird_death" : "sfx_guy_death"] = true
     }
 }
+/** Sound can be heard now: on, not paused, the page shown (a song also stops after a win or game over; effects don't). */
+function soundLive() { return music.on && !p.paused && document.visibilityState === "visible" }
+/** Off, paused or hidden: effects still sounding stop, and the ones queued for the next frame are dropped. */
+function sfxSilence() {
+    music.pending = {}
+    const list = music.playing
+    music.playing = []
+    for (let i = 0; i < list.length; i++) { try { list[i].stop() } catch (e) {} list[i].disconnect() }
+}
 function sfxFlush() {
     const names = Object.keys(music.pending)
     if (!names.length) return
     music.pending = {}
-    if (!music.ctx || !music.on) return
+    if (!music.ctx || !soundLive()) return
     sfxPrepare()
     for (let i = 0; i < names.length; i++) {
         const buf = music.sfx[names[i]]
@@ -380,8 +392,10 @@ function sfxFlush() {
         const src = music.ctx.createBufferSource(), gn = music.ctx.createGain()
         gn.gain.value = SFX_GAIN[names[i]] || 0.8
         src.buffer = buf
-        src.connect(gn); gn.connect(music.gain)
+        src.connect(gn); gn.connect(music.sfxBus)
+        src.onended = function() { const k = music.playing.indexOf(src); if (k >= 0) music.playing.splice(k, 1) }
         src.start()
+        music.playing.push(src)
         music.log.push(names[i]); if (music.log.length > 200) music.log.shift()
     }
 }
@@ -389,7 +403,10 @@ function sfxFlush() {
  *  A song not yet rendered becomes the job musicWork renders, a slice per frame; it starts once whole. */
 function musicUpdate() {
     if (!music.ctx) return
-    const playing = music.on && p.loaded && !p.paused && document.visibilityState === "visible" && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
+    const live = soundLive()
+    music.sfxBus.gain.value = live ? 1 : 0
+    if (!live && (music.playing.length || Object.keys(music.pending).length)) sfxSilence()
+    const playing = live && p.loaded && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
     const song = playing ? currentSong() : null
     const key = song ? song.key : ""
     if (key === music.key) return

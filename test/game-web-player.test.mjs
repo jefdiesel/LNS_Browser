@@ -219,3 +219,37 @@ test("4b. a song renders a slice per frame, starts once whole, and only the last
   assert.equal(pl.game.sound().playing, true)
   assert.equal(pl.game.sound().kept.length, 2)
 })
+
+test("4c. M, pause and hiding the page stop the effects already sounding; a hidden page drops the queued ones (W4, W9)", async () => {
+  const files = soundSite([effect("sfx_jump", JUMP)])
+  const sounding = (pl) => pl.log.sources.filter((x) => !x.loop && !x.stopped).length
+  const show = (pl, v) => { globalThis.document.visibilityState = v; for (const f of pl.docListeners.visibilitychange || []) f() }
+  // pause
+  const a = await startPlayer({ files })
+  await jumpOnce(a)
+  assert.equal(sounding(a), 1)
+  a.key("keydown", "KeyP"); a.key("keyup", "KeyP")
+  assert.equal(sounding(a), 0, "pause stops it")
+  // M
+  const b = await startPlayer({ files })
+  await jumpOnce(b)
+  assert.equal(sounding(b), 1)
+  b.key("keydown", "KeyM"); b.key("keyup", "KeyM")
+  assert.equal(b.game.sound().on, false)
+  assert.equal(sounding(b), 0, "M stops it")
+  // hiding the page, also for an effect queued in the last frame before (W9)
+  const c = await startPlayer({ files })
+  await jumpOnce(c)
+  show(c, "hidden")
+  assert.equal(sounding(c), 0, "hiding stops it")
+  show(c, "visible")
+  c.frames(10) // land again
+  c.key("keydown", "Space"); c.frames(1) // the jump's step: its effect is queued for the next frame
+  const before = c.game.sound().effects.length
+  show(c, "hidden"); show(c, "visible")
+  c.key("keyup", "Space"); c.frames(3)
+  assert.equal(c.game.sound().effects.length, before, "the effect queued before the page was hidden does not play on return")
+  c.frames(20)
+  c.key("keydown", "Space"); c.frames(3); c.key("keyup", "Space")
+  assert.equal(c.game.sound().effects.length, before + 1, "the next jump sounds")
+})
