@@ -10274,6 +10274,42 @@ function placeHashes(list, max) {
   return out;
 }
 
+/**
+ * The place's pictures (placeView's pics, each with its drawn `source`): the first photo is the large picture above
+ * the text, the first flag goes beside the title, every other picture below the quick facts. A picture the sandbox left
+ * out is skipped.
+ */
+export function placeCardPics(pics) {
+  const out = { photo: null, flag: null, more: [] };
+  const a = Array.isArray(pics) ? pics : [];
+  for (let i = 0; i < a.length; i++) {
+    const q = a[i];
+    if (!q || typeof q.source !== "string" || q.source === "") continue;
+    if (q.role === "Photo" && !out.photo) out.photo = q;
+    else if (q.role === "Flag" && !out.flag) out.flag = q;
+    else out.more.push(q);
+  }
+  return out;
+}
+
+/** Quick facts on the card: the point, then population and area, then the card's own facts. */
+export function placeQuickFacts(view) {
+  if (!view) return [];
+  const out = [];
+  if (view.pointText) out.push({ label: "Coordinates", value: view.pointText });
+  return out.concat(view.numbers || [], view.facts || []);
+}
+
+/** Credit lines at the bottom of the page: the map's, then each shown picture's (what it is, who made it, its licence). */
+export function placeCreditLines(pics, mapView) {
+  const out = [];
+  if (mapView && mapView.credit) out.push("Map: " + mapView.credit);
+  const c = placeCardPics(pics);
+  const a = [c.photo, c.flag].concat(c.more);
+  for (let i = 0; i < a.length; i++) if (a[i]) out.push(a[i].role + (a[i].credit ? ": " + a[i].credit : ""));
+  return out;
+}
+
 /** posts(name)'s value: newest first as given, at most 50, each with up to 4 photo hashes. */
 export function placePostsView(raw) {
   const a = placeParse(raw);
@@ -10314,7 +10350,33 @@ export function placeMapView(raw) {
     const k = q.k === "street" || q.k === "spot" ? q.k : "place";
     words.push({ t: t, x: x, y: y, k: k, a: isNaN(ang) ? 0 : Math.max(-90, Math.min(90, ang)) });
   }
-  return { src: src, width: w, height: h, credit: sanitizeDisplayText(m.credit, 120) || "© OpenStreetMap contributors", words: words };
+  // where the pin is drawn, as a share of the picture (the middle when not given)
+  const pinX = placeNumber(m.x), pinY = placeNumber(m.y);
+  return { src: src, width: w, height: h, credit: sanitizeDisplayText(m.credit, 120) || "© OpenStreetMap contributors", words: words,
+    pinX: pinX >= 0 && pinX <= 1 ? pinX : 0.5, pinY: pinY >= 0 && pinY <= 1 ? pinY : 0.5 };
+}
+
+/**
+ * The map's words that fit a small picture (boxW x boxH points, words fontPx high): place names only, inside the edges,
+ * not touching each other or the pin. The rest are left out rather than drawn over each other.
+ */
+export function placeMapWords(view, boxW, boxH, fontPx) {
+  const out = [];
+  if (!view || !Array.isArray(view.words) || !(boxW > 0 && boxH > 0 && fontPx > 0)) return out;
+  const s = boxW / 320, px = view.pinX * boxW, py = view.pinY * boxH;
+  const boxes = [[px - 12 * s, py - 30 * s, px + 12 * s, py + 2 * s]];
+  for (let i = 0; i < view.words.length; i++) {
+    const w = view.words[i];
+    if (w.k !== "place") continue;
+    const x = w.x * boxW, y = w.y * boxH, half = w.t.length * fontPx * 0.3 + 3, b = [x - half, y - fontPx * 0.8, x + half, y + fontPx * 0.8];
+    if (!(b[0] > 0 && b[2] < boxW && b[1] > 0 && b[3] < boxH)) continue;
+    let hit = false;
+    for (let j = 0; j < boxes.length && !hit; j++) hit = b[0] < boxes[j][2] && b[2] > boxes[j][0] && b[1] < boxes[j][3] && b[3] > boxes[j][1];
+    if (hit) continue;
+    boxes.push(b);
+    out.push(w);
+  }
+  return out;
 }
 
 /** place_photos(name)'s value once ready: [{file, who, when, caption, trusted}], at most 24. */

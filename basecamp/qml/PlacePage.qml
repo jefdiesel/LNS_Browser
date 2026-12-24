@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Layouts
 import "logic.mjs" as Logic
 
-// A name with no site that Logos Map knows as a place. The same page for every such name: plain text first
+// A name with no site that Logos Map knows as a place. The same page for every such name, in two columns when wide
+// (the card left: small map, title, quick facts; right: the photo large, then the text), else one. Plain text first
 // (place()), then the map picture (place_map(), 0.1.4) and what people posted (posts(), place_photos()).
 // Everything comes from logos_map_core as data. Text is plain text; pictures are PNG / JPEG data: URLs that the host
 // turns into image://sandbox-media/ sources (Basecamp's sandboxed decoder) or leaves out. A photo from someone the
@@ -165,378 +166,446 @@ Rectangle {
     onHostChanged: lookUp()
     Component.onDestruction: reset()
 
+    // Two columns from 800 px: the card (small map, title, the button, quick facts) left, the photo and text right.
+    // Narrower: one column, the card first.
+    readonly property bool twoColumns: body.twoCol
+    readonly property var cardPics: Logic.placeCardPics(place ? place.pics : [])
+
     Flickable {
         id: scroller
         anchors.fill: parent
         anchors.leftMargin: page.sPx(32)
         anchors.rightMargin: page.sPx(24)
         contentWidth: width
-        contentHeight: col.implicitHeight + page.sPx(48)
+        contentHeight: body.height + page.sPx(48)
         clip: true
         visible: page.hasPlace
         boundsBehavior: Flickable.StopAtBounds
 
-        ColumnLayout {
-            id: col
+        Item {
+            id: body
             y: page.sPx(24)
-            width: Math.min(scroller.width, page.sPx(760))
-            spacing: page.sPx(14)
+            width: scroller.width
+            readonly property bool twoCol: width >= page.sPx(800)
+            readonly property real gap: page.sPx(28)
+            readonly property real pad: page.sPx(16)
+            readonly property real cardW: twoCol ? page.sPx(340) : Math.min(width, page.sPx(760))
+            height: twoCol ? Math.max(cardBox.height, right.implicitHeight) : cardBox.height + gap + right.implicitHeight
 
-            Text {
-                objectName: "lnsb.place.title"
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                text: page.place ? page.place.title : ""
-                color: page.ink
-                font.family: page.sans; font.pixelSize: page.sPx(26); font.bold: true
-                Accessible.role: Accessible.Heading
-                Accessible.name: text
-            }
-            Text {
-                objectName: "lnsb.place.kind"
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                text: page.place ? (page.place.kindLabel + (page.place.pointText ? " · " + page.place.pointText : "") + " · on Logos Map") : ""
-                color: page.dim
-                font.family: page.sans; font.pixelSize: page.sPx(13)
-            }
-
-            RowLayout {
-                spacing: page.sPx(12)
-                Rectangle {
-                    id: openBtn
-                    objectName: "lnsb.place.open"
-                    implicitWidth: openTxt.implicitWidth + page.sPx(28)
-                    implicitHeight: page.sPx(36)
-                    radius: page.sPx(8)
-                    color: page.opening ? page.raised : page.brass
-                    border.width: activeFocus ? 2 : 0
-                    border.color: page.focusRing
-                    activeFocusOnTab: true
-                    function press() { if (page.place) page.openMap(Logic.mapOpenParams(page.place.name || page.name)) }
-                    Keys.onReturnPressed: press()
-                    Keys.onEnterPressed: press()
-                    Keys.onSpacePressed: press()
-                    Accessible.role: Accessible.Button
-                    Accessible.name: openTxt.text
-                    Accessible.focusable: true
-                    Accessible.onPressAction: press()
-                    Text {
-                        id: openTxt
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: page.opening ? "Opening Logos Map…" : "Open in Logos Map"
-                        color: page.opening ? page.dim : page.slate
-                        font.family: page.sans; font.pixelSize: page.sPx(14); font.bold: true
-                    }
-                    MouseArea { anchors.fill: parent; enabled: !page.opening; cursorShape: Qt.PointingHandCursor; onClicked: openBtn.press() }
-                }
-                Text {
-                    objectName: "lnsb.place.openMessage"
-                    Layout.fillWidth: true
-                    visible: page.openMessage !== "" && !page.opening
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    text: page.openMessage
-                    color: page.dim
-                    font.family: page.sans; font.pixelSize: page.sPx(13)
-                }
-            }
-
-            // the map picture: the pin is drawn in; the names are written over it here
+            // ---- the card ----
             Rectangle {
-                objectName: "lnsb.place.mapWait"
-                visible: page.mapWaiting && page.mapView === null
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.round(width * 9 / 16)
-                radius: page.sPx(10)
+                id: cardBox
+                objectName: "lnsb.place.card"
+                width: body.cardW
+                height: left.implicitHeight + 2 * body.pad
+                radius: page.sPx(12)
                 color: page.card
                 border.color: page.line
-                Text {
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: "Drawing the map…"
-                    color: page.dim
-                    font.family: page.sans; font.pixelSize: page.sPx(13)
-                }
-            }
-            Item {
-                id: mapBox
-                objectName: "lnsb.place.map"
-                visible: page.mapView !== null
-                Layout.fillWidth: true
-                Layout.preferredHeight: page.mapView ? Math.round(width * page.mapView.height / page.mapView.width) : 0
-                clip: true
-                Accessible.role: Accessible.Button
-                Accessible.name: "Map of " + (page.place ? page.place.title : "") + ". Opens Logos Map."
-                Image {
-                    anchors.fill: parent
-                    source: page.mapView ? page.mapView.source : ""
-                    fillMode: Image.PreserveAspectFit
-                    asynchronous: true
-                    cache: false
-                    sourceSize.width: page.mapView ? page.mapView.width : 0
-                }
-                Repeater {
-                    model: page.mapView ? page.mapView.words : []
-                    delegate: Text {
-                        required property var modelData
-                        textFormat: Text.PlainText
-                        text: modelData.t
-                        x: Math.round(modelData.x * mapBox.width - width / 2)
-                        y: Math.round(modelData.y * mapBox.height - height / 2)
-                        rotation: modelData.a
-                        color: modelData.k === "street" ? "#3a3a3a" : "#1a1a1a"
-                        style: Text.Outline
-                        styleColor: "#ffffff"
-                        font.family: page.sans
-                        // the names shrink with the picture (a narrow window), never below 8 px
-                        font.pixelSize: Math.max(8, Math.round(page.sPx(modelData.k === "place" ? 13 : (modelData.k === "spot" ? 11 : 10)) * Math.min(1, mapBox.width / page.sPx(760))))
-                        font.bold: modelData.k === "place"
-                        Accessible.ignored: true
-                    }
-                }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: openBtn.press() }
-            }
-            Text {
-                objectName: "lnsb.place.mapCredit"
-                visible: page.mapView !== null
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                text: page.mapView ? page.mapView.credit : ""
-                color: page.dim
-                font.family: page.sans; font.pixelSize: page.sPx(11)
-            }
 
-            Text {
-                objectName: "lnsb.place.text"
-                visible: text !== ""
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                text: page.place ? page.place.text : ""
-                color: page.ink
-                lineHeight: 1.3
-                font.family: page.sans; font.pixelSize: page.sPx(15)
-            }
+                ColumnLayout {
+                    id: left
+                    x: body.pad; y: body.pad
+                    width: parent.width - 2 * body.pad
+                    spacing: page.sPx(12)
 
-            // population and area, then the facts: label left, value right
-            GridLayout {
-                objectName: "lnsb.place.facts"
-                visible: page.place !== null && (page.place.numbers.length + page.place.facts.length) > 0
-                Layout.fillWidth: true
-                columns: 2
-                columnSpacing: page.sPx(18)
-                rowSpacing: page.sPx(6)
-                Repeater {
-                    model: page.place ? page.place.numbers.concat(page.place.facts) : []
-                    delegate: Text {
-                        required property var modelData
-                        required property int index
-                        textFormat: Text.PlainText
-                        text: modelData.label
-                        color: page.dim
-                        font.family: page.sans; font.pixelSize: page.sPx(13)
-                        Layout.row: index; Layout.column: 0
-                        Layout.alignment: Qt.AlignTop
-                    }
-                }
-                Repeater {
-                    model: page.place ? page.place.numbers.concat(page.place.facts) : []
-                    delegate: Text {
-                        required property var modelData
-                        required property int index
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: modelData.value
-                        color: page.ink
-                        font.family: page.sans; font.pixelSize: page.sPx(13)
-                        Layout.row: index; Layout.column: 1
+                    // the map around it, small, on top of the card: the pin is drawn in; the names are written over it here
+                    Rectangle {
+                        objectName: "lnsb.place.mapWait"
+                        visible: page.mapWaiting && page.mapView === null
                         Layout.fillWidth: true
+                        Layout.preferredHeight: Math.round(width * 9 / 16)
+                        radius: page.sPx(10)
+                        color: page.raised
+                        border.color: page.line
+                        Text {
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "Drawing the map…"
+                            color: page.dim
+                            font.family: page.sans; font.pixelSize: page.sPx(13)
+                        }
                     }
-                }
-            }
-
-            // the card's pictures (flag, photo), each with who made it and its licence
-            Flow {
-                objectName: "lnsb.place.pics"
-                visible: page.place !== null && page.place.pics.length > 0
-                Layout.fillWidth: true
-                spacing: page.sPx(14)
-                Repeater {
-                    model: page.place ? page.place.pics : []
-                    delegate: Column {
-                        required property var modelData
-                        spacing: page.sPx(4)
-                        visible: modelData.source !== ""
+                    Item {
+                        id: mapBox
+                        objectName: "lnsb.place.map"
+                        visible: page.mapView !== null
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: page.mapView ? Math.round(width * page.mapView.height / page.mapView.width) : 0
+                        clip: true
+                        readonly property int wordPx: page.sPx(11)
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Map of " + (page.place ? page.place.title : "") + ". Opens Logos Map."
                         Image {
-                            source: modelData.source
-                            height: page.sPx(120)
-                            width: implicitHeight > 0 ? Math.min(page.sPx(320), Math.round(implicitWidth * height / implicitHeight)) : page.sPx(160)
+                            anchors.fill: parent
+                            source: page.mapView ? page.mapView.source : ""
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                            cache: false
+                            sourceSize.width: page.mapView ? page.mapView.width : 0
+                        }
+                        Repeater {
+                            // only the place names that fit this small picture without touching each other or the pin
+                            model: page.mapView ? Logic.placeMapWords(page.mapView, mapBox.width, mapBox.height, mapBox.wordPx) : []
+                            delegate: Text {
+                                required property var modelData
+                                textFormat: Text.PlainText
+                                text: modelData.t
+                                x: Math.round(modelData.x * mapBox.width - width / 2)
+                                y: Math.round(modelData.y * mapBox.height - height / 2)
+                                rotation: modelData.a
+                                color: modelData.k === "street" ? "#3a3a3a" : "#1a1a1a"
+                                style: Text.Outline
+                                styleColor: "#ffffff"
+                                font.family: page.sans
+                                font.pixelSize: mapBox.wordPx
+                                font.bold: true
+                                Accessible.ignored: true
+                            }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: openBtn.press() }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: page.sPx(10)
+                        Text {
+                            objectName: "lnsb.place.title"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: page.place ? page.place.title : ""
+                            color: page.ink
+                            font.family: page.sans; font.pixelSize: page.sPx(26); font.bold: true
+                            Accessible.role: Accessible.Heading
+                            Accessible.name: text
+                        }
+                        Image {
+                            id: flagImg
+                            objectName: "lnsb.place.flag"
+                            visible: page.cardPics.flag !== null
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: page.sPx(5)
+                            Layout.preferredHeight: page.sPx(22)
+                            Layout.preferredWidth: implicitHeight > 0 ? Math.min(page.sPx(44), Math.round(implicitWidth * page.sPx(22) / implicitHeight)) : page.sPx(33)
+                            source: page.cardPics.flag ? page.cardPics.flag.source : ""
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
                             cache: false
                             Accessible.role: Accessible.Graphic
-                            Accessible.name: modelData.role + (modelData.credit ? ", " + modelData.credit : "")
+                            Accessible.name: page.cardPics.flag ? "Flag" + (page.cardPics.flag.credit ? ", " + page.cardPics.flag.credit : "") : ""
                         }
+                    }
+                    Text {
+                        objectName: "lnsb.place.kind"
+                        Layout.fillWidth: true
+                        Layout.topMargin: -page.sPx(6)
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        text: page.place ? page.place.kindLabel + " · on Logos Map" : ""
+                        color: page.dim
+                        font.family: page.sans; font.pixelSize: page.sPx(13)
+                    }
+
+                    Rectangle {
+                        id: openBtn
+                        objectName: "lnsb.place.open"
+                        implicitWidth: openTxt.implicitWidth + page.sPx(28)
+                        implicitHeight: page.sPx(36)
+                        radius: page.sPx(8)
+                        color: page.opening ? page.raised : page.brass
+                        border.width: activeFocus ? 2 : 0
+                        border.color: page.focusRing
+                        activeFocusOnTab: true
+                        function press() { if (page.place) page.openMap(Logic.mapOpenParams(page.place.name || page.name)) }
+                        Keys.onReturnPressed: press()
+                        Keys.onEnterPressed: press()
+                        Keys.onSpacePressed: press()
+                        Accessible.role: Accessible.Button
+                        Accessible.name: openTxt.text
+                        Accessible.focusable: true
+                        Accessible.onPressAction: press()
                         Text {
+                            id: openTxt
+                            anchors.centerIn: parent
                             textFormat: Text.PlainText
-                            text: modelData.role + (modelData.credit ? " · " + modelData.credit : "")
-                            color: page.dim
-                            width: page.sPx(240)
-                            elide: Text.ElideRight
-                            font.family: page.sans; font.pixelSize: page.sPx(11)
+                            text: page.opening ? "Opening Logos Map…" : "Open in Logos Map"
+                            color: page.opening ? page.dim : page.slate
+                            font.family: page.sans; font.pixelSize: page.sPx(14); font.bold: true
                         }
-                    }
-                }
-            }
-
-            Repeater {
-                model: page.place ? page.place.sections : []
-                delegate: ColumnLayout {
-                    required property var modelData
-                    Layout.fillWidth: true
-                    spacing: page.sPx(6)
-                    Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: modelData.title
-                        color: page.ink
-                        font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
-                        Accessible.role: Accessible.Heading
-                        Accessible.name: text
+                        MouseArea { anchors.fill: parent; enabled: !page.opening; cursorShape: Qt.PointingHandCursor; onClicked: openBtn.press() }
                     }
                     Text {
+                        objectName: "lnsb.place.openMessage"
                         Layout.fillWidth: true
+                        Layout.topMargin: -page.sPx(4)
+                        visible: page.openMessage !== "" && !page.opening
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
-                        text: modelData.text
-                        color: page.ink
-                        lineHeight: 1.3
-                        font.family: page.sans; font.pixelSize: page.sPx(15)
+                        text: page.openMessage
+                        color: page.dim
+                        font.family: page.sans; font.pixelSize: page.sPx(13)
                     }
-                }
-            }
 
-            Text {
-                objectName: "lnsb.place.source"
-                visible: text !== ""
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                text: page.place ? page.place.sourceText : ""
-                color: page.dim
-                font.family: page.sans; font.pixelSize: page.sPx(11)
-            }
-
-            // what people wrote about it, newest first
-            Text {
-                visible: page.posts.length > 0
-                Layout.topMargin: page.sPx(8)
-                textFormat: Text.PlainText
-                text: "Posts"
-                color: page.ink
-                font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
-                Accessible.role: Accessible.Heading
-                Accessible.name: text
-            }
-            Repeater {
-                model: page.posts
-                delegate: Rectangle {
-                    id: postBox
-                    required property var modelData
-                    required property int index
-                    objectName: "lnsb.place.post." + index
-                    Layout.fillWidth: true
-                    implicitHeight: postCol.implicitHeight + page.sPx(20)
-                    radius: page.sPx(10)
-                    color: page.card
-                    border.color: page.line
+                    // quick facts: each label small and dim, its value underneath
                     ColumnLayout {
-                        id: postCol
-                        x: page.sPx(12); y: page.sPx(10)
-                        width: parent.width - page.sPx(24)
-                        spacing: page.sPx(6)
+                        objectName: "lnsb.place.facts"
+                        readonly property var rows: Logic.placeQuickFacts(page.place)
+                        visible: rows.length > 0
+                        Layout.fillWidth: true
+                        Layout.topMargin: page.sPx(4)
+                        spacing: page.sPx(10)
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: page.line }
                         Text {
                             textFormat: Text.PlainText
-                            text: modelData.who + (modelData.when ? " · " + modelData.when : "")
-                            color: page.dim
-                            font.family: page.sans; font.pixelSize: page.sPx(12)
-                        }
-                        Text {
-                            visible: modelData.text !== ""
-                            Layout.fillWidth: true
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            text: modelData.text
+                            text: "Quick facts"
                             color: page.ink
-                            font.family: page.sans; font.pixelSize: page.sPx(14)
+                            font.family: page.sans; font.pixelSize: page.sPx(15); font.bold: true
+                            Accessible.role: Accessible.Heading
+                            Accessible.name: text
                         }
-                        Flow {
-                            visible: modelData.photos.length > 0
-                            Layout.fillWidth: true
-                            spacing: page.sPx(10)
-                            Repeater {
-                                model: modelData.photos
-                                delegate: PlacePhotoTile {
-                                    required property var modelData
-                                    pageItem: page
-                                    hash: modelData
-                                    trusted: postBox.modelData.trusted
+                        Repeater {
+                            model: parent.rows
+                            delegate: ColumnLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: page.sPx(2)
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    text: modelData.label
+                                    color: page.dim
+                                    font.family: page.sans; font.pixelSize: page.sPx(11)
                                 }
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    text: modelData.value
+                                    color: page.ink
+                                    font.family: page.sans; font.pixelSize: page.sPx(14)
+                                }
+                            }
+                        }
+                    }
+
+                    // the card's other pictures (a seal, a second photo); their credits are at the bottom of the page
+                    Flow {
+                        objectName: "lnsb.place.pics"
+                        visible: page.cardPics.more.length > 0
+                        Layout.fillWidth: true
+                        spacing: page.sPx(10)
+                        Repeater {
+                            model: page.cardPics.more
+                            delegate: Image {
+                                required property var modelData
+                                source: modelData.source
+                                height: page.sPx(72)
+                                width: implicitHeight > 0 ? Math.min(left.width, Math.round(implicitWidth * height / implicitHeight)) : page.sPx(96)
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true
+                                cache: false
+                                Accessible.role: Accessible.Graphic
+                                Accessible.name: modelData.role + (modelData.credit ? ", " + modelData.credit : "")
                             }
                         }
                     }
                 }
             }
 
-            // photos pinned near it
-            Text {
-                visible: page.photos.length > 0
-                Layout.topMargin: page.sPx(8)
-                textFormat: Text.PlainText
-                text: "Photos near here"
-                color: page.ink
-                font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
-                Accessible.role: Accessible.Heading
-                Accessible.name: text
-            }
-            Flow {
-                objectName: "lnsb.place.photos"
-                visible: page.photos.length > 0
-                Layout.fillWidth: true
-                spacing: page.sPx(12)
+            // ---- the rest: the photo, text, sections, posts, photos, credits ----
+            ColumnLayout {
+                id: right
+                objectName: "lnsb.place.body"
+                x: body.twoCol ? body.cardW + body.gap : 0
+                y: body.twoCol ? 0 : cardBox.height + body.gap
+                width: body.twoCol ? Math.max(0, Math.min(body.width - x, page.sPx(720))) : body.cardW
+                spacing: page.sPx(14)
+
+                // the place's photo, large, above the text (none: the text starts at the top)
+                Image {
+                    id: heroPhoto
+                    objectName: "lnsb.place.hero"
+                    visible: page.cardPics.photo !== null
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: visible ? Math.round(width * 9 / 16) : 0
+                    source: page.cardPics.photo ? page.cardPics.photo.source : ""
+                    fillMode: Image.PreserveAspectCrop
+                    clip: true
+                    asynchronous: true
+                    cache: false
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: page.cardPics.photo ? "Photo" + (page.cardPics.photo.credit ? ", " + page.cardPics.photo.credit : "") : ""
+                }
+
+                Text {
+                    objectName: "lnsb.place.text"
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: page.place ? page.place.text : ""
+                    color: page.ink
+                    lineHeight: 1.3
+                    font.family: page.sans; font.pixelSize: page.sPx(15)
+                }
+
                 Repeater {
-                    model: page.photos
-                    delegate: Column {
+                    model: page.place ? page.place.sections : []
+                    delegate: ColumnLayout {
                         required property var modelData
-                        spacing: page.sPx(4)
-                        PlacePhotoTile { pageItem: page; hash: modelData.file; trusted: modelData.trusted }
+                        Layout.fillWidth: true
+                        Layout.topMargin: page.sPx(4)
+                        spacing: page.sPx(6)
                         Text {
-                            width: page.sPx(200)
+                            Layout.fillWidth: true
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            maximumLineCount: 3
-                            elide: Text.ElideRight
-                            text: (modelData.caption ? modelData.caption + "\n" : "") + modelData.who + (modelData.when ? " · " + modelData.when : "")
-                            color: page.dim
-                            font.family: page.sans; font.pixelSize: page.sPx(11)
+                            text: modelData.title
+                            color: page.ink
+                            font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
+                            Accessible.role: Accessible.Heading
+                            Accessible.name: text
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: modelData.text
+                            color: page.ink
+                            lineHeight: 1.3
+                            font.family: page.sans; font.pixelSize: page.sPx(15)
                         }
                     }
                 }
-            }
 
-            Text {
-                Layout.fillWidth: true
-                Layout.topMargin: page.sPx(8)
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                text: "This name has no site. What is shown here comes from Logos Map."
-                color: page.dim
-                font.family: page.sans; font.pixelSize: page.sPx(12)
+                // what people wrote about it, newest first
+                Text {
+                    visible: page.posts.length > 0
+                    Layout.topMargin: page.sPx(8)
+                    textFormat: Text.PlainText
+                    text: "Posts"
+                    color: page.ink
+                    font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
+                    Accessible.role: Accessible.Heading
+                    Accessible.name: text
+                }
+                Repeater {
+                    model: page.posts
+                    delegate: Rectangle {
+                        id: postBox
+                        required property var modelData
+                        required property int index
+                        objectName: "lnsb.place.post." + index
+                        Layout.fillWidth: true
+                        implicitHeight: postCol.implicitHeight + page.sPx(20)
+                        radius: page.sPx(10)
+                        color: page.card
+                        border.color: page.line
+                        ColumnLayout {
+                            id: postCol
+                            x: page.sPx(12); y: page.sPx(10)
+                            width: parent.width - page.sPx(24)
+                            spacing: page.sPx(6)
+                            Text {
+                                textFormat: Text.PlainText
+                                text: modelData.who + (modelData.when ? " · " + modelData.when : "")
+                                color: page.dim
+                                font.family: page.sans; font.pixelSize: page.sPx(12)
+                            }
+                            Text {
+                                visible: modelData.text !== ""
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: modelData.text
+                                color: page.ink
+                                font.family: page.sans; font.pixelSize: page.sPx(14)
+                            }
+                            Flow {
+                                visible: modelData.photos.length > 0
+                                Layout.fillWidth: true
+                                spacing: page.sPx(10)
+                                Repeater {
+                                    model: modelData.photos
+                                    delegate: PlacePhotoTile {
+                                        required property var modelData
+                                        pageItem: page
+                                        hash: modelData
+                                        trusted: postBox.modelData.trusted
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // photos pinned near it
+                Text {
+                    visible: page.photos.length > 0
+                    Layout.topMargin: page.sPx(8)
+                    textFormat: Text.PlainText
+                    text: "Photos near here"
+                    color: page.ink
+                    font.family: page.sans; font.pixelSize: page.sPx(18); font.bold: true
+                    Accessible.role: Accessible.Heading
+                    Accessible.name: text
+                }
+                Flow {
+                    objectName: "lnsb.place.photos"
+                    visible: page.photos.length > 0
+                    Layout.fillWidth: true
+                    spacing: page.sPx(12)
+                    Repeater {
+                        model: page.photos
+                        delegate: Column {
+                            required property var modelData
+                            spacing: page.sPx(4)
+                            PlacePhotoTile { pageItem: page; hash: modelData.file; trusted: modelData.trusted }
+                            Text {
+                                width: page.sPx(200)
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 3
+                                elide: Text.ElideRight
+                                text: (modelData.caption ? modelData.caption + "\n" : "") + modelData.who + (modelData.when ? " · " + modelData.when : "")
+                                color: page.dim
+                                font.family: page.sans; font.pixelSize: page.sPx(11)
+                            }
+                        }
+                    }
+                }
+
+                // who made the map and the pictures, where the text and facts come from
+                Rectangle { Layout.fillWidth: true; Layout.topMargin: page.sPx(8); implicitHeight: 1; color: page.line }
+                Text {
+                    objectName: "lnsb.place.credits"
+                    readonly property var lines: Logic.placeCreditLines(page.place ? page.place.pics : [], page.mapView)
+                    visible: lines.length > 0
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: lines.join("\n")
+                    color: page.dim
+                    font.family: page.sans; font.pixelSize: page.sPx(11)
+                }
+                Text {
+                    objectName: "lnsb.place.source"
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    text: page.place ? page.place.sourceText : ""
+                    color: page.dim
+                    font.family: page.sans; font.pixelSize: page.sPx(11)
+                }
+                Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: "This name has no site. What is shown here comes from Logos Map."
+                    color: page.dim
+                    font.family: page.sans; font.pixelSize: page.sPx(12)
+                }
             }
         }
     }

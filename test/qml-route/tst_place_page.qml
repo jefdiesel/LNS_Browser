@@ -27,6 +27,11 @@ Item {
                 if (top.noCore) { failed("module logos_map_core is not loaded"); return }
                 var n = args[0]
                 if (method === "place") {
+                    if (n === "brooklyn-nyc-ny") {
+                        done({ name: "brooklyn-nyc-ny", title: "Brooklyn", kind: "borough", lat: null, lon: null,
+                            card: { text: "Brooklyn is a borough.", pics: [{ role: "photo", src: top.png, by: "Someone", license: "CC BY 2.0" }] } })
+                        return
+                    }
                     if (n !== "newyorkcity-ny") { done(null); return }
                     done({ name: "newyorkcity-ny", title: "New York City", kind: "city", lat: 40.7128, lon: -74.006,
                         card: { text: "New York is the most populous city.", facts: [["Founded", "1624"]], sections: [["History", "Lenape land."]],
@@ -74,13 +79,17 @@ Item {
             var p = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
             tryVerify(function() { return p.hasPlace }, 3000)
             compare(findByName(p, "lnsb.place.title").text, "New York City")
-            compare(findByName(p, "lnsb.place.kind").text, "City · 40.7128° N, 74.0060° W · on Logos Map")
+            compare(findByName(p, "lnsb.place.kind").text, "City · on Logos Map")
             compare(findByName(p, "lnsb.place.text").text, "New York is the most populous city.")
             compare(findByName(p, "lnsb.place.text").textFormat, Text.PlainText)
             verify(findByName(p, "lnsb.place.facts").visible)
             compare(p.place.numbers[0].value, "8,804,190 (2020)")
-            verify(findByName(p, "lnsb.place.pics").visible)
+            verify(findByName(p, "lnsb.place.flag").visible, "the flag sits by the title")
+            verify(!findByName(p, "lnsb.place.hero").visible, "no photo: the text starts at the top")
+            verify(!findByName(p, "lnsb.place.pics").visible, "nothing else to show below the facts")
             compare(p.place.pics[0].source.indexOf("image://sandbox-media/"), 0, "the flag goes through the sandbox")
+            compare(findByName(p, "lnsb.place.credits").text, "Flag: By Zscout370 · CC BY-SA 3.0")
+            compare(findByName(p, "lnsb.place.facts").rows.map(function(f) { return f.label }).join(","), "Coordinates,Population,Area,Founded")
             compare(findByName(p, "lnsb.place.source").text, "Text: https://en.wikipedia.org/wiki/New_York_City (CC BY-SA 4.0)")
             // the map: busy twice (a second apart), then the picture with its credit
             tryVerify(function() { return p.mapWaiting }, 3000)
@@ -88,7 +97,7 @@ Item {
             tryVerify(function() { return p.mapView !== null }, 5000, "the map comes after busy")
             compare(count("place_map("), 3)
             verify(!findByName(p, "lnsb.place.mapWait").visible)
-            compare(findByName(p, "lnsb.place.mapCredit").text, "© OpenStreetMap contributors")
+            compare(findByName(p, "lnsb.place.credits").text, "Map: © OpenStreetMap contributors\nFlag: By Zscout370 · CC BY-SA 3.0", "the map's credit is at the bottom")
             // posts: the trusted writer's photo loads at once, the other waits behind "Show the photo"
             tryCompare(p.posts, "length", 2)
             tryVerify(function() { return p.photoUrl(top.trustedHash) !== "" }, 3000)
@@ -127,6 +136,44 @@ Item {
             tryVerify(function() { return q.asked }, 3000)
             verify(!q.hasPlace)
             q.destroy()
+        }
+
+        function test_5_two_columns_when_wide_one_when_narrow() {
+            var p = pageC.createObject(top, { host: host, name: "newyorkcity-ny" })
+            tryVerify(function() { return p.hasPlace }, 3000)
+            tryVerify(function() { return p.mapView !== null }, 5000)
+            var card = findByName(p, "lnsb.place.card"), body = findByName(p, "lnsb.place.body")
+            verify(p.twoColumns, "900 wide: two columns")
+            compare(card.x, 0)
+            verify(body.x >= card.width + 10, "the map and text are right of the card: " + body.x + " / " + card.width)
+            compare(body.y, card.y, "both columns start at the top")
+            verify(body.width <= p.sPx(720) && body.width > p.sPx(400), "text lines capped: " + body.width)
+            var map = findByName(p, "lnsb.place.map")
+            verify(map.visible && map.width < card.width, "the small map sits in the card")
+            verify(map.y < findByName(p, "lnsb.place.title").parent.y, "the map is on top of the card")
+            verify(findByName(p, "lnsb.place.text").width > card.width, "the text gets the wide column")
+            p.width = 600
+            tryVerify(function() { return !p.twoColumns }, 2000, "600 wide: one column")
+            compare(body.x, 0)
+            verify(body.y >= card.height, "the card first, the rest below: " + body.y + " / " + card.height)
+            compare(body.width, card.width)
+            p.destroy()
+        }
+
+        function test_6_a_photo_on_top_and_few_facts() {
+            var p = pageC.createObject(top, { host: host, name: "brooklyn-nyc-ny" })
+            tryVerify(function() { return p.hasPlace }, 3000)
+            var photo = findByName(p, "lnsb.place.hero")
+            verify(photo.visible, "the photo is the large picture above the text")
+            verify(photo.y < findByName(p, "lnsb.place.text").y)
+            compare(photo.source.toString().indexOf("image://sandbox-media/"), 0)
+            verify(!findByName(p, "lnsb.place.flag").visible)
+            compare(findByName(p, "lnsb.place.kind").text, "Borough · on Logos Map")
+            verify(!findByName(p, "lnsb.place.facts").visible, "no point and no facts: no Quick facts")
+            tryVerify(function() { return p.mapView !== null }, 5000)
+            compare(findByName(p, "lnsb.place.credits").text, "Map: © OpenStreetMap contributors\nPhoto: By Someone · CC BY 2.0")
+            verify(findByName(p, "lnsb.place.open").visible)
+            p.destroy()
         }
 
         function test_4_another_name_lets_go_and_drops_late_answers() {

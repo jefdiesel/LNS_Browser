@@ -111,3 +111,49 @@ test("map.open answers", () => {
   assert.match(L.mapOpenAnswer(false, null, "timeout").message, /did not answer in time/)
   assert.equal(L.mapOpenAnswer({ ok: false, error: "boom" }).message, "Logos Map could not open it (boom).")
 })
+
+test("the card's pictures: photo on top, flag by the title, the rest below; credits for what is shown", () => {
+  const v = L.placeView(NYC)
+  const drawn = v.pics.map((p, i) => Object.assign({}, p, { source: "image://sandbox-media/" + (i + 1) }))
+  const c = L.placeCardPics(drawn)
+  assert.equal(c.photo.role, "Photo")
+  assert.equal(c.flag.role, "Flag")
+  assert.deepEqual(c.more, [])
+  assert.deepEqual(L.placeCreditLines(drawn), ["Photo: CC BY-SA 4.0", "Flag: By Zscout370 · CC BY-SA 3.0"])
+  assert.deepEqual(L.placeCreditLines(drawn, { credit: "© OpenStreetMap contributors" })[0], "Map: © OpenStreetMap contributors", "the map's credit first")
+  // a picture the sandbox left out is not shown and not credited; a second photo and a seal go below the facts
+  const more = [{ role: "Photo", credit: "", source: "" }, { role: "Photo", credit: "By A", source: "image://sandbox-media/7" },
+    { role: "Seal", credit: "By B", source: "image://sandbox-media/8" }, { role: "Photo", credit: "By C", source: "image://sandbox-media/9" }]
+  const d = L.placeCardPics(more)
+  assert.equal(d.photo.credit, "By A")
+  assert.equal(d.flag, null)
+  assert.deepEqual(d.more.map((p) => p.credit), ["By B", "By C"])
+  assert.deepEqual(L.placeCreditLines(more), ["Photo: By A", "Seal: By B", "Photo: By C"])
+  assert.deepEqual(L.placeCardPics(null), { photo: null, flag: null, more: [] })
+  assert.deepEqual(L.placeCreditLines("junk"), [])
+})
+
+test("map words at thumbnail size: places only, inside, never touching each other or the pin", () => {
+  const m = L.placeMapView({ busy: false, map: { src: PNG, width: 1280, height: 720, x: 0.5, y: 0.5, words: [
+    { t: "New York", x: 0.5, y: 0.47, k: "place" },           // on the pin: left out
+    { t: "Jersey City", x: 0.25, y: 0.3, k: "place" },
+    { t: "Hoboken", x: 0.27, y: 0.32, k: "place" },           // touches Jersey City: left out
+    { t: "Broadway", x: 0.7, y: 0.7, k: "street" },           // a street: left out
+    { t: "Far Away Town", x: 0.98, y: 0.5, k: "place" },      // over the edge: left out
+    { t: "Queens", x: 0.8, y: 0.25, k: "place" }] } })
+  assert.equal(m.pinX, 0.5)
+  assert.deepEqual(L.placeMapWords(m, 320, 180, 11).map((w) => w.t), ["Jersey City", "Queens"])
+  assert.deepEqual(L.placeMapWords(m, 120, 68, 11).map((w) => w.t), ["Queens"], "a smaller picture fits fewer")
+  assert.deepEqual(L.placeMapWords(null, 320, 180, 11), [])
+  const noPin = L.placeMapView({ busy: false, map: { src: PNG, width: 1280, height: 720, x: "junk", y: 7 } })
+  assert.deepEqual([noPin.pinX, noPin.pinY], [0.5, 0.5])
+})
+
+test("quick facts: coordinates, population, area, then the card's facts", () => {
+  const v = L.placeView(NYC)
+  assert.deepEqual(L.placeQuickFacts(v).map((f) => f.label), ["Coordinates", "Population", "Area", "Founded", "Mayor"])
+  assert.equal(L.placeQuickFacts(v)[0].value, "40.7128° N, 74.0060° W")
+  const bare = L.placeView({ name: "somewhere", title: "", kind: "volcano", lat: 999, lon: 0, card: null })
+  assert.deepEqual(L.placeQuickFacts(bare), [], "no point and no facts: no Quick facts")
+  assert.deepEqual(L.placeQuickFacts(null), [])
+})
