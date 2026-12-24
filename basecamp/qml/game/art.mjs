@@ -180,7 +180,9 @@ export function drawWorld(pack, art, li, L, s, sink, look) {
         const X = (m.x >> 8) - cam.x, Y = (m.y >> 8) - cam.y
         const spr = pe.sprite !== Hpk.NONE ? art.sprites[pe.sprite] : null
         if (e.type === Sim.ENT.coin) { if (!s.taken[i] && spr) sink.sprite(pe.sprite, mod(frame >> 2, spr.frames), X, Y, false) }
-        else if (e.type === Sim.ENT.collectible || e.type === Sim.ENT.life || e.type === Sim.ENT.grow || e.type === Sim.ENT.power) { if (!s.taken[i] && spr) sink.sprite(pe.sprite, 0, X, Y, false) }
+        // power-up tokens animate at the coins' pace (a shine across a 4-frame strip, as in Level Builder 0.3.3); other pickups stay on frame 0
+        else if (e.type === Sim.ENT.power) { if (!s.taken[i] && spr) sink.sprite(pe.sprite, mod(frame >> 2, spr.frames), X, Y, false) }
+        else if (e.type === Sim.ENT.collectible || e.type === Sim.ENT.life || e.type === Sim.ENT.grow) { if (!s.taken[i] && spr) sink.sprite(pe.sprite, 0, X, Y, false) }
         else if (e.type === Sim.ENT.exit) { if (spr) sink.sprite(pe.sprite, 0, X, Y, false) }
         else if (e.type === Sim.ENT.goal) { if (spr) sink.sprite(pe.sprite, 0, X + e.bx + ((e.bw - spr.w) >> 1), Y + e.by + e.bh - spr.h, false) }
         // A hazard draws its own art (a strip animates like a coin). Only a game made before hazards had art,
