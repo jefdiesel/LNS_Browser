@@ -20,6 +20,8 @@ Item {
     /// `pageWanted`, links to the map come through show({name, at}), and the host answers map.open itself.
     property bool embedded: false
     signal pageWanted(string url)
+    /// The app Names Wallet says is asking.
+    readonly property string asker: embedded ? "LNS Browser" : "Logos Map"
     readonly property bool bridgeReady: typeof logos !== "undefined" && !!logos && !!logos.callModuleAsync
 
     property string page: "home"        // home, place, name, drop, maps, share
@@ -251,7 +253,7 @@ Item {
             names("request_access", [what], function() {
                 if (wait) { wait(); openWallet(); return }
                 postBusy = false
-                postLine = { kind: "waiting", text: "Let Logos Map use your wallet in Names Wallet, then press the button again." }
+                postLine = { kind: "waiting", text: "Let " + asker + " use your wallet in Names Wallet, then press the button again." }
                 openWallet()
             }, fail)
         }, fail)
@@ -271,7 +273,7 @@ Item {
         postLine = { kind: "working", text: "Asking Names Wallet…" }
         askWallet("Post on places in Logos Map", function(accounts) {
             core("prepare_post", [postPlace, who, postText.text, JSON.stringify(chosenPhotos.map(function(p) { return p.from })), accounts], function(p) {
-                if (p.state === "not_given") { postFailed("None of the accounts you gave Logos Map holds " + who + ". Give it the account that does, in Names Wallet."); return }
+                if (p.state === "not_given") { postFailed("None of the accounts you gave " + asker + " holds " + who + ". Give it the account that does, in Names Wallet."); return }
                 names("propose_calls", [JSON.stringify(p.calls), "Post on " + postPlace + " in Logos Map. Anyone can see it.", JSON.stringify({ prefer: "Public/" + p.by })], function(r) { postAsked(r, false) }, postFailed)
             }, postFailed)
         }, postFailed)
@@ -448,12 +450,12 @@ Item {
         var at = surface.spot, p = Logic.toLatLon(at.x, at.y)
         askWallet("Put photos on the map in Logos Map", function(accounts) {
             core("prepare_photo", [newShot.from, Math.round(at.x), Math.round(at.y), who, shotCaption.text, accounts], function(r) {
-                if (r.state === "not_given") { shotFailed("None of the accounts you gave Logos Map holds " + who + ". Give it the account that does, in Names Wallet."); return }
+                if (r.state === "not_given") { shotFailed("None of the accounts you gave " + asker + " holds " + who + ". Give it the account that does, in Names Wallet."); return }
                 names("propose_calls", [JSON.stringify(r.calls), "Put a photo on the map at " + p.lat.toFixed(5) + ", " + p.lon.toFixed(5) + ". Anyone can see it.", JSON.stringify({ prefer: "Public/" + r.by })], function(q) { shotAsked(q, false) }, shotFailed)
             }, shotFailed)
         }, shotFailed, function() {
             shotBusy = false
-            shotLine = { kind: "waiting", text: "Let Logos Map use your wallet in Names Wallet, then press the button again." }
+            shotLine = { kind: "waiting", text: "Let " + asker + " use your wallet in Names Wallet, then press the button again." }
         })
     }
     function removeShot() {
@@ -641,7 +643,7 @@ Item {
             core("prepare_drop", [n, Math.round(surface.spot.x), Math.round(surface.spot.y), dropKind.value || "other", dropTitle.text, ids], function(p) {
                 if (p.state === "not_given") {
                     dropBusy = false
-                    dropLine = { kind: "problem", text: "None of the accounts you gave Logos Map holds " + n + ". Give it the account that does, in Names Wallet." }
+                    dropLine = { kind: "problem", text: "None of the accounts you gave " + asker + " holds " + n + ". Give it the account that does, in Names Wallet." }
                     return
                 }
                 dropped = { name: n, title: dropTitle.text, about: "", lat: at.lat, lon: at.lon }
@@ -666,7 +668,7 @@ Item {
                 if (r && r.state === "approved") { names("granted_accounts", [], function(h) { send(h.accounts || []) }, fail); return }
                 dropBusy = false
                 dropNeedsWallet = true
-                dropLine = { kind: "waiting", text: "Let Logos Map use your wallet in Names Wallet, then press the button again." }
+                dropLine = { kind: "waiting", text: "Let " + asker + " use your wallet in Names Wallet, then press the button again." }
                 openWallet()
             }, fail)
         }, fail)
@@ -721,7 +723,7 @@ Item {
             if (g && g.connected === true) { send(g.accounts || []); return }
             names("request_access", ["Share maps from Logos Map"], function() {
                 shareBusy = false
-                shareLine = { kind: "waiting", text: "Let Logos Map use your wallet in Names Wallet, then press the button again." }
+                shareLine = { kind: "waiting", text: "Let " + asker + " use your wallet in Names Wallet, then press the button again." }
                 openWallet()
             }, fail)
         }, fail)
