@@ -102,7 +102,7 @@ Rectangle {
             if (Logic.placeBusy(v)) {
                 mapWaiting = true
                 mapTries += 1
-                if (mapTries < 25) mapTimer.restart(); else mapWaiting = false
+                if (mapTries < 60) mapTimer.restart(); else mapWaiting = false
                 return
             }
             mapWaiting = false
@@ -114,12 +114,13 @@ Rectangle {
     function askPhotos(mine, n) {
         host.callMap("place_photos", [n], function(v) {
             if (mine !== seq) return
-            if (Logic.placeBusy(v)) { photoTries += 1; if (photoTries < 25) photosTimer.restart(); return }
+            if (Logic.placeBusy(v)) { photoTries += 1; if (photoTries < 60) photosTimer.restart(); return }
             photos = Logic.placePhotosView(v)
             for (var i = 0; i < photos.length; i++) if (photos[i].trusted) wantPhoto(photos[i].file)
         }, function() {}, 10000)
     }
 
+    // a cold Logos Map on a busy LEZ can take most of a minute to draw: asked once a second, up to a minute
     Timer { id: mapTimer; interval: 1000; onTriggered: { var n = Logic.sanitizeEntryName(page.name); if (n) page.askMap(page.seq, n) } }
     Timer { id: photosTimer; interval: 1000; onTriggered: { var n = Logic.sanitizeEntryName(page.name); if (n) page.askPhotos(page.seq, n) } }
 
