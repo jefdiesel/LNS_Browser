@@ -1485,7 +1485,6 @@ Item {
     }
 
     function navigateInActiveTab(rawUrl, recordHistory) {
-        gameTestOpen = false // Any other navigation closes the game
         closeAllPopups()
         historyClearConfirm = false
         if (activeTab === null) {
@@ -1496,9 +1495,10 @@ Item {
         rawUrl = Logic.addressInput(rawUrl)
         var parsed = Logic.parseUrl(rawUrl)
         if (!parsed.ok) {
-            problem = parsed.error
+            problem = parsed.error // a refused address: the page and its running game stay
             return
         }
+        gameTestOpen = false // the navigation really starts: it closes the game
         var t = activeTab
         var nextSeq = t.navSeq + 1
         var initialTitle = parsed.kind === "lns" ? parsed.name : Logic.shortHash(parsed.cid, 10, 6)

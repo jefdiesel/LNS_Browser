@@ -109,6 +109,23 @@ Item {
             tryVerify(function() { return top.loaderItem() === null }, 3000)
         }
 
+        function test_4_a_refused_address_keeps_the_game() {
+            pageTab(540)
+            var p = openGame()
+            p.runInputs([2, 2, 2])
+            var bad = ["", "   ", "https://example.com", "lns://", "lns://Bad Name!"]
+            for (var i = 0; i < bad.length; i++) {
+                main.problem = ""
+                main.navigateInActiveTab(bad[i], true)
+                verify(main.problem !== "", "refused with a red bar: " + JSON.stringify(bad[i]))
+                verify(main.gameTestOpen, "the game keeps running after " + JSON.stringify(bad[i]))
+                verify(top.loaderItem() === p)
+            }
+            compare(p.stepCount(), 3, "the run is not lost")
+            main.navigateInActiveTab("lns://another", true)
+            verify(!main.gameTestOpen, "a real navigation closes it")
+        }
+
         function test_3_switching_tabs_closes_the_game() {
             main.openNewTab("", false)
             main.selectTab(0)
