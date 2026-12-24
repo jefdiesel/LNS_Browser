@@ -1559,7 +1559,10 @@ Item {
             resetActiveNavigationState()
             badgeExpanded = false
             badgeShrinkTimer.stop()
-            replaceTabAt(activeTabIndex, Logic.stopTabLoadingState(activeTab))
+            // Stop starts a new navigation sequence, as Home does: a late answer for the stopped load (a page,
+            // a game file that would open the player) is dropped.
+            var stopSeq = beginInternalPageNavSeq(activeTab)
+            replaceTabAt(activeTabIndex, Object.assign({}, Logic.stopTabLoadingState(activeTab), { navSeq: stopSeq }))
             return
         }
         if (activeTab.url !== "") {

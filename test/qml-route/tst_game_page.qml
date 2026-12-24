@@ -52,7 +52,8 @@ Item {
         /** The active tab as an LNS page of this navigation (navSeq), the one in flight. */
         function pageTab(seq) {
             var t = main.tabs[main.activeTabIndex]
-            main.patchTabById(t.id, { url: "lns://manings/", kind: "lns", host: "manings", siteBase: "lns://manings", navSeq: seq, loading: false })
+            main.patchTabById(t.id, { url: "lns://manings/", kind: "lns", host: "manings", siteBase: "lns://manings", navSeq: seq, loading: false,
+                fallbackCardState: null, notFoundState: null, staticDoc: null, storageError: null, title: "" })
             main.activeNavTabId = t.id
             main.activeNavSeq = seq
             return t.id
@@ -124,6 +125,22 @@ Item {
             compare(p.stepCount(), 3, "the run is not lost")
             main.navigateInActiveTab("lns://another", true)
             verify(!main.gameTestOpen, "a real navigation closes it")
+        }
+
+        function test_5_stop_drops_a_late_game_file() {
+            var tabId = pageTab(550)
+            main.patchTabById(tabId, { loading: true })
+            main.reloadOrStop() // Stop
+            var t = main.tabs[main.activeTabIndex]
+            verify(!t.loading)
+            verify(t.navSeq !== 550, "Stop starts a new navigation sequence")
+            compare(main.activeNavSeq, t.navSeq)
+            // the stopped load's game file answers late
+            var b = top.files()["game.hpk"]
+            main.openGamePage({ tabId: tabId, navSeq: 550, cid: "zDvZRwzmLateGameFile01", filename: "game.hpk", path: "/game.hpk", fromLinks: false },
+                b, Logic.sha256HexBytes(b), "Logos Storage", { mode: "single", title: "game.hpk", verified: true }, null, 1)
+            verify(!main.gameTestOpen, "no player opens after Stop")
+            compare(main.tabs[main.activeTabIndex].fallbackCardState, null, "and no card")
         }
 
         function test_3_switching_tabs_closes_the_game() {
