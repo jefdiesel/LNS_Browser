@@ -195,6 +195,11 @@ function fail(why) { p.loadError = why; say(why); dirty = true }
 function gameChanged() {
     const gm = g.game
     g.world = gm.w
+    const hd = music.held
+    if (hd && gm.holding !== hd.hold) { // the held step ran again (its state stepped on), or the hold was dropped
+        music.held = null
+        if (hd.s.frame !== hd.frame) sfxNote(hd.s, hd.level, hd.alive0)
+    }
     p.loadingKey = gm.loadingKey()
     const n = gm.notices.length ? gm.notices[gm.notices.length - 1] : ""
     if (n !== p.notice) { p.notice = n; if (n) p.noticeUntil = performance.now() + 8000 }
@@ -252,6 +257,7 @@ function moveSelect(d) {
 
 function restart() {
     if (!g) return
+    music.held = null
     if (g.split) { g.game.restart(); g.world = g.game.w } else g.world = Sim.worldInit(g.levels, 0)
     g.ended = false; g.acc = 0; g.downFor = 0
     p.newBest = false
@@ -283,8 +289,9 @@ function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = 
 // ------------------------------------------------------------------ music
 
 // songs: rendered a slice per frame (job), the last SONG_KEEP kept ({ key, buf }, newest last; buf null = cannot play)
-// effects: through their own volume control (sfxBus), the ones still sounding in `playing`
-const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, playing: [], log: [] }
+// effects: through their own volume control (sfxBus), the ones still sounding in `playing`; held: a step held for a
+// level still loading, whose effects play when it runs again ({ hold, s, frame, level, alive0 })
+const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, sfxPack: null, sfx: {}, pending: {}, playing: [], held: null, log: [] }
 const SONG_KEEP = 2, SONG_SLICE_MS = 4, SONG_SLICE_MAX = 48000 // a frame renders at most 4 ms, or 48000 samples, of a song
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
@@ -547,9 +554,18 @@ function stepWith(input) {
     // only a step taken while playing raises events (a finished state keeps its last ones)
     const live0 = !!(s0 && s0.status === Sim.ST_PLAYING && music.ctx && music.on)
     const alive0 = live0 ? s0.movers.map(function(m) { return m.alive }) : null
-    if (g.split) { if (g.game.step(input)) g.steps++ }
+    let took = true
+    if (g.split) { took = g.game.step(input); if (took) g.steps++ }
     else { Sim.worldStep(g.levels, g.world, input); g.steps++ }
-    if (live0) sfxNote(s0, level0, alive0)
+    if (!live0 || !took) return
+    const h = g.split ? g.game.holding : null
+    if (h && !h.start && h.snapshot) {
+        // held at an exit whose level is still loading: the step was undone and runs again when the level arrives
+        // (or fails); its effects (the teleport, a coin on the way) are that run's, played then (gameChanged)
+        music.held = { hold: h, s: h.snapshot, frame: h.snapshot.frame, level: level0, alive0: alive0 }
+        return
+    }
+    sfxNote(s0, level0, alive0)
 }
 function stepOnce() {
     if (!g || holdingNow()) return
@@ -800,7 +816,7 @@ async function replay(inputs) {
         hash: g.split ? Sim.hex8(Sim.simHash(s)) : Sim.hex8(Sim.worldHash(g.world)) }
 }
 window.lnsGame = {
-    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
+    state: function() { return { loaded: p.loaded, error: p.loadError, notice: p.notice, loading: p.loadingKey, level: p.levelKey, status: p.status, score: p.score, coins: p.coins, lives: p.lives, selecting: p.selecting, steps: g ? g.steps : 0, dropped: g ? g.dropped : 0, scale: p.k } },
     replay: replay,
     resume: function() { p.autoRun = true; fresh = true },
     /** Sound, for checks: on, started (the audio context exists), the song for now and whether it plays, the songs

@@ -54,7 +54,8 @@ async function startPlayer({ files, pinned = null, route = null, rate = 48000 })
   globalThis.fetch = async (url) => {
     log.fetches.push(url)
     counts[url] = (counts[url] || 0) + 1
-    const r = route ? route(url, counts[url]) : undefined
+    let r = route ? route(url, counts[url]) : undefined
+    if (r && typeof r.then === "function") r = await r // a fetch that answers when the test lets it
     if (r === "throw") throw new TypeError("Failed to fetch")
     if (typeof r === "number") return { ok: false, status: r, arrayBuffer: async () => new ArrayBuffer(0) }
     if (r instanceof Uint8Array) return reply(r)
@@ -253,3 +254,36 @@ test("4c. M, pause and hiding the page stop the effects already sounding; a hidd
   c.key("keydown", "Space"); c.frames(3); c.key("keyup", "Space")
   assert.equal(c.game.sound().effects.length, before + 1, "the next jump sounds")
 })
+
+test("4d. a step held at an exit plays its teleport when the crossing happens, and never if the level fails (W8)", async () => {
+  const files = soundSite([effect("sfx_target_teleport", JUMP), effect("sfx_coin", JUMP)])
+  const inputs = qmlScript().inputs.slice(0, 539) // the 539th step crosses from swamp-1 into lab-1
+  for (const answer of ["bytes", 404]) {
+    let open = null
+    const gate = new Promise((r) => { open = r })
+    const pl = await startPlayer({ files, route: (u) => (u === "/levels/lab-1.hpk" ? gate.then(() => (answer === 404 ? 404 : undefined)) : undefined) })
+    await jumpOnce(pl)
+    let during = null
+    const watch = () => {
+      if (pl.game.state().loading !== "lab-1") { realSetTimeout(watch, 1); return }
+      pl.frames(1) // a frame while the step is held: what has played by now
+      during = pl.game.sound().effects.slice()
+      open()
+    }
+    watch()
+    const r = await pl.game.replay(inputs)
+    pl.frames(2)
+    assert.ok(during, "the step was held for lab-1")
+    assert.ok(!during.includes("sfx_target_teleport"), answer + ": no teleport while the step waits")
+    const after = pl.game.sound().effects
+    if (answer === "bytes") {
+      assert.equal(r.level, "lab-1")
+      assert.equal(after.filter((x) => x === "sfx_target_teleport").length, 1, "one teleport, at the crossing")
+    } else {
+      assert.equal(r.level, "swamp-1", "the exit went inert: no crossing")
+      assert.ok(!after.includes("sfx_target_teleport"), "no teleport for a crossing that never happened")
+      assert.match(pl.game.state().notice, /Could not load lab-1/)
+    }
+  }
+})
+
