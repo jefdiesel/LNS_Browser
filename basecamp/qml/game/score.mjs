@@ -1,14 +1,24 @@
-// Game music: a song score (manings-score/1, PACK_FORMAT.md "AUDS") rendered to one loop of mono samples.
-// Our own small synth, written from the score format: oscillator voices on a 16th-note grid and noise drums.
+// Game music: a song score (manings-score/1, PACK_FORMAT.md "AUDS") rendered to mono samples.
+// Our own small synth, rendering a score as the format's "Rendering" rules say (the Manings release synth):
+// oscillator voices on a 16th-note grid and noise drums.
 // A score is data: { bpm, bars, voices: [[baseMidi, pattern, wave, gain]...], drums: "hex", mix: {} }
-//   pattern: one character per 16th note; 0-9a-z = semitones above baseMidi, "_" holds, "." rests
+//   steps: 16 per bar, at least 16 and at most 96 (a longer score is cut, a missing bar count is 1);
+//          a step lasts 60 / bpm / 4 seconds
+//   pattern: one character per step; 0-9a-z = semitones above baseMidi, "_" holds, "." rests; steps past
+//          its end rest, characters past the score's last step are never played
 //   wave: 1 saw, 2 triangle, 3 sine, 4 pulse 25 %, anything else square
-//   drums: one hex digit per step, bits 1 kick, 2 snare, 4 hat
+//   notes: a 5 ms attack and an 8 ms release, inside the note's own steps
+//   drums: one hex digit per step, bits 1 kick, 2 snare, 4 hat; a shorter line repeats, a longer one is cut.
+//          A drum sounds only in its own step: the kick is a falling sine, the snare and hat noise from one
+//          linear congruential generator that steps every sample
 //   mix: optional levels 0..4: master; kick, snare, hat; a voice's own level is bass for a saw, danger for a pulse,
-//        lead for voice 0, else voice<N> (voice1, voice2, ...)
+//        lead for voice 0, else voice<N> (voice1, voice2, ...); the sum times master is clipped to ±0.8
+//   effect (kind 1): stops after its last sounding step plus one, rounded up to a bar
 // Pure functions, plain ES2016 (Qt's V4 can load it too). Same score and rate -> the same samples on every machine.
 
-export const SCORE_LIMITS = { textBytes: 4096, minBpm: 30, maxBpm: 2000, maxBars: 32, maxVoices: 8, maxSamples: 4 * 1024 * 1024 }
+const MIN_STEPS = 16, MAX_STEPS = 96
+// maxSamples: the longest score the limits allow (96 steps at 30 bpm = 48 s) at the highest rate (96 kHz)
+export const SCORE_LIMITS = { textBytes: 4096, minBpm: 30, maxBpm: 2000, maxBars: 32, maxVoices: 8, minSteps: MIN_STEPS, maxSteps: MAX_STEPS, maxGain: 4, maxSamples: 48 * 96000 }
 const MIX_KEYS = ["master", "lead", "bass", "danger", "kick", "snare", "hat", "voice1", "voice2", "voice3", "voice4", "voice5", "voice6", "voice7"]
 
 function digit(c) {
@@ -34,10 +44,12 @@ export function parseScore(input) {
     let j
     try { j = JSON.parse(text) } catch (e) { return { ok: false, why: "score is not JSON" } }
     if (!j || typeof j !== "object" || Array.isArray(j)) return { ok: false, why: "score is not an object" }
-    const bpm = j.bpm, bars = j.bars
+    const bpm = j.bpm
+    const bars = j.bars === undefined ? 1 : j.bars
     if (typeof bpm !== "number" || !(bpm >= SCORE_LIMITS.minBpm && bpm <= SCORE_LIMITS.maxBpm)) return { ok: false, why: "bpm out of range" }
     if (typeof bars !== "number" || bars !== Math.floor(bars) || bars < 1 || bars > SCORE_LIMITS.maxBars) return { ok: false, why: "bars out of range" }
-    const steps = bars * 16
+    const steps = Math.max(MIN_STEPS, Math.min(MAX_STEPS, bars * 16))
+    const maxLen = SCORE_LIMITS.maxBars * 16
     const voicesIn = Array.isArray(j.voices) ? j.voices : []
     if (voicesIn.length > SCORE_LIMITS.maxVoices) return { ok: false, why: "more than " + SCORE_LIMITS.maxVoices + " voices" }
     const voices = []
@@ -46,23 +58,21 @@ export function parseScore(input) {
         if (!Array.isArray(x) || x.length < 4) return { ok: false, why: "voice " + v + " is not [baseMidi, pattern, wave, gain]" }
         const base = x[0], pat = x[1], wave = x[2], gain = x[3]
         if (typeof base !== "number" || base !== Math.floor(base) || base < 0 || base > 127) return { ok: false, why: "voice " + v + " base note out of range" }
-        if (typeof pat !== "string" || pat.length !== steps) return { ok: false, why: "voice " + v + " pattern is not " + steps + " steps" }
+        if (typeof pat !== "string" || pat.length > maxLen) return { ok: false, why: "voice " + v + " pattern is not a string of at most " + maxLen + " steps" }
         for (let s = 0; s < pat.length; s++) {
             const c = pat.charAt(s)
             if (c !== "_" && c !== "." && digit(c) < 0) return { ok: false, why: "voice " + v + " pattern has " + JSON.stringify(c) }
             if (c !== "_" && c !== "." && base + digit(c) > 127) return { ok: false, why: "voice " + v + " note above 127" }
         }
         if (typeof wave !== "number" || wave !== Math.floor(wave)) return { ok: false, why: "voice " + v + " wave is not a whole number" }
-        if (typeof gain !== "number" || !(gain >= 0 && gain <= 1)) return { ok: false, why: "voice " + v + " gain out of range" }
+        if (typeof gain !== "number" || !(gain >= 0 && gain <= SCORE_LIMITS.maxGain)) return { ok: false, why: "voice " + v + " gain out of range" }
         voices.push({ base: base, pattern: pat, wave: wave, gain: gain })
     }
     let drums = ""
     if (j.drums !== undefined) {
-        // the set's one-bar effects keep a 64-step drum line: steps past the song's end are ignored, missing ones rest
-        if (typeof j.drums !== "string" || j.drums.length > SCORE_LIMITS.maxBars * 16) return { ok: false, why: "drums too long" }
+        if (typeof j.drums !== "string" || j.drums.length > maxLen) return { ok: false, why: "drums too long" }
         if (!/^[0-9a-fA-F]*$/.test(j.drums)) return { ok: false, why: "drums are not hex" }
-        drums = j.drums.toLowerCase().slice(0, steps)
-        while (drums.length < steps) drums += "0"
+        drums = j.drums.toLowerCase()
     }
     const mix = {}
     for (let k = 0; k < MIX_KEYS.length; k++) mix[MIX_KEYS[k]] = 1
@@ -78,20 +88,33 @@ export function parseScore(input) {
     return { ok: true, score: { bpm: bpm, bars: bars, steps: steps, voices: voices, drums: drums, mix: mix } }
 }
 
-function osc(wave, ph) { // ph in [0, 1)
-    if (wave === 1) return 2 * ph - 1
-    if (wave === 2) return ph < 0.5 ? 4 * ph - 1 : 3 - 4 * ph
-    if (wave === 3) return Math.sin(2 * Math.PI * ph)
-    if (wave === 4) return ph < 0.25 ? 1 : -1
-    return ph < 0.5 ? 1 : -1
+/** Steps a score plays: all of them for a song; for an effect, up to its last sounding step plus one, rounded up to a bar. */
+export function scoreSteps(score, effect) {
+    if (!effect) return score.steps
+    let last = -1
+    for (let v = 0; v < score.voices.length; v++) {
+        const p = score.voices[v].pattern
+        for (let i = 0; i < p.length; i++) if (p.charAt(i) !== ".") last = Math.max(last, i)
+    }
+    for (let i = 0; i < score.drums.length; i++) if (score.drums.charAt(i) !== "0") last = Math.max(last, i)
+    return Math.min(score.steps, Math.max(MIN_STEPS, Math.ceil((last + 2) / 16) * 16))
 }
 
-/** The notes of one voice: [{ start, len, midi }] in steps ("_" extends the note before it, "." ends it). */
+function osc(wave, phase) {
+    const t = phase % 1
+    if (wave === 1) return 2 * t - 1                    // saw
+    if (wave === 2) return 1 - 4 * Math.abs(t - 0.5)    // triangle
+    if (wave === 3) return Math.sin(2 * Math.PI * t)    // sine
+    if (wave === 4) return t < 0.25 ? 1 : -1            // pulse 25 %
+    return t < 0.5 ? 1 : -1                             // square
+}
+
+/** The notes of one voice: [{ start, len, midi }] in steps ("_" extends the note before it, "." ends it; past the pattern's end it rests). */
 export function voiceNotes(v, steps) {
     const notes = []
     let cur = null
     for (let s = 0; s < steps; s++) {
-        const c = v.pattern.charAt(s)
+        const c = s < v.pattern.length ? v.pattern.charAt(s) : "."
         if (c === "_") { if (cur) cur.len++; continue }
         if (c === ".") { cur = null; continue }
         cur = { start: s, len: 1, midi: v.base + digit(c) }
@@ -101,78 +124,54 @@ export function voiceNotes(v, steps) {
 }
 
 /**
- * One loop of the song: { ok: true, samples: Float32Array (mono, -1..1), rate, seconds } or { ok: false, why }.
- * rate: samples a second (8000..96000). The loop's length is bars × 16 steps of 60 / bpm / 4 seconds.
+ * The score as mono samples: { ok: true, samples: Float32Array (-0.8..0.8), rate, seconds } or { ok: false, why }.
+ * rate: samples a second (8000..96000). A song is one loop: steps × 60 / bpm / 4 seconds, rounded up to a sample.
+ * opts (optional): { effect: true } trims it as an effect (scoreSteps); { maxSeconds } renders at most that long.
  */
-export function renderScore(score, rate) {
+export function renderScore(score, rate, opts) {
+    const o = opts || {}
     const r = Math.floor(rate)
     if (!(r >= 8000 && r <= 96000)) return { ok: false, why: "rate out of range" }
-    const stepLen = Math.max(1, Math.round(r * 60 / score.bpm / 4))
-    const total = stepLen * score.steps
+    const step = 60 / score.bpm / 4, steps = scoreSteps(score, !!o.effect)
+    let total = Math.ceil(step * steps * r)
+    if (typeof o.maxSeconds === "number" && o.maxSeconds > 0) total = Math.min(total, Math.ceil(o.maxSeconds * r))
     if (total > SCORE_LIMITS.maxSamples) return { ok: false, why: "song longer than " + SCORE_LIMITS.maxSamples + " samples" }
-    const out = new Float32Array(total)
     const mix = score.mix
-    const attack = Math.round(r * 0.004), release = Math.round(r * 0.03)
+    // each voice: the note sounding at each step (or null), its frequency and its level
+    const voices = []
     for (let v = 0; v < score.voices.length; v++) {
         const voice = score.voices[v]
-        const level = voice.gain * (voice.wave === 1 ? mix.bass : voice.wave === 4 ? mix.danger : v === 0 ? mix.lead : mix["voice" + v])
-        if (level <= 0) continue
-        const notes = voiceNotes(voice, score.steps)
+        const gain = voice.gain * (voice.wave === 1 ? mix.bass : voice.wave === 4 ? mix.danger : v === 0 ? mix.lead : mix["voice" + v])
+        const at = []
+        for (let s = 0; s < steps; s++) at.push(null)
+        const notes = voiceNotes(voice, steps)
         for (let n = 0; n < notes.length; n++) {
-            const note = notes[n]
-            const f = 440 * Math.pow(2, (note.midi - 69) / 12)
-            const inc = f / r
-            const a = note.start * stepLen, len = note.len * stepLen
-            const end = Math.min(total, a + len)
-            let ph = 0
-            for (let i = a; i < end; i++) {
-                const t = i - a
-                let env = t < attack ? t / attack : 1
-                const left = end - i
-                if (left < release) env *= left / release
-                env *= 0.6 + 0.4 * Math.exp(-t / (r * 0.25)) // a little brighter at the start of each note
-                out[i] += level * env * osc(voice.wave, ph)
-                ph += inc
-                if (ph >= 1) ph -= Math.floor(ph)
-            }
+            const nt = notes[n]
+            const note = { from: nt.start * step, to: (nt.start + nt.len) * step, freq: 440 * Math.pow(2, (nt.midi - 69) / 12) }
+            for (let s = nt.start; s < nt.start + nt.len; s++) at[s] = note
         }
+        voices.push({ at: at, wave: voice.wave, gain: gain })
     }
-    if (score.drums) {
-        let seed = 0x2545f491
-        const noise = function() { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return ((seed >>> 16) & 0x7fff) / 16384 - 1 }
-        const kickLen = Math.round(r * 0.16), snareLen = Math.round(r * 0.14), hatLen = Math.round(r * 0.05)
-        for (let s = 0; s < score.steps; s++) {
-            const bits = digit(score.drums.charAt(s))
-            if (bits <= 0) continue
-            const a = s * stepLen
-            if (bits & 1) {
-                let ph = 0
-                for (let t = 0; t < kickLen && a + t < total; t++) {
-                    const f = 45 + 105 * Math.exp(-t / (r * 0.03))
-                    ph += f / r
-                    out[a + t] += 0.5 * mix.kick * Math.exp(-t / (r * 0.06)) * Math.sin(2 * Math.PI * ph)
-                }
-            }
-            if (bits & 2) {
-                for (let t = 0; t < snareLen && a + t < total; t++) {
-                    const tone = Math.sin(2 * Math.PI * 185 * t / r)
-                    out[a + t] += 0.22 * mix.snare * Math.exp(-t / (r * 0.045)) * (0.75 * noise() + 0.25 * tone)
-                }
-            }
-            if (bits & 4) {
-                let prev = 0
-                for (let t = 0; t < hatLen && a + t < total; t++) {
-                    const x = noise(), hp = x - prev // a crude high-pass: hats are bright
-                    prev = x
-                    out[a + t] += 0.06 * mix.hat * Math.exp(-t / (r * 0.012)) * hp
-                }
-            }
+    const drums = score.drums || "0"
+    const out = new Float32Array(total)
+    let seed = 0x12345678
+    for (let k = 0; k < total; k++) {
+        const t = k / r, n = Math.min(steps - 1, Math.floor(t / step)), local = t - n * step
+        const hit = Math.max(0, digit(drums.charAt(n % drums.length)))
+        let x = 0
+        for (let v = 0; v < voices.length; v++) {
+            const vo = voices[v], note = vo.at[n]
+            if (!note) continue
+            const env = Math.max(0, Math.min((t - note.from) / 0.005, (note.to - t) / 0.008, 1))
+            x += osc(vo.wave, note.freq * t) * env * vo.gain
         }
-    }
-    const g = 0.7 * mix.master
-    for (let i = 0; i < total; i++) {
-        const x = out[i] * g
-        out[i] = x > 1 ? 1 : (x < -1 ? -1 : x)
+        if ((hit & 1) && local < 0.11) x += Math.sin(2 * Math.PI * (115 * local - 310 * local * local)) * Math.exp(-28 * local) * 0.2 * mix.kick
+        seed = (Math.imul(seed, 1664525) + 1013904223) | 0 // the noise runs every sample, drum or not
+        const noise = ((seed >>> 0) / 4294967296) * 2 - 1
+        if ((hit & 2) && local < 0.1) x += noise * Math.exp(-38 * local) * 0.1 * mix.snare
+        if ((hit & 4) && local < 0.035) x += noise * Math.exp(-105 * local) * 0.014 * mix.hat
+        const y = x * mix.master
+        out[k] = y > 0.8 ? 0.8 : (y < -0.8 ? -0.8 : y)
     }
     return { ok: true, samples: out, rate: r, seconds: total / r }
 }

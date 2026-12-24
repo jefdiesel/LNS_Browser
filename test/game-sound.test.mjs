@@ -1,5 +1,7 @@
 // Game sound: song and effect scores (manings-score/1) read by hpk.mjs and rendered by score.mjs.
-//   1. a score parses only inside the format's limits, and renders the same samples every time;
+//   1. a score parses only inside the format's limits, renders the same samples every time, and follows the
+//      format's rendering rules (16-96 steps, 5 ms attack and 8 ms release, the drum and voice levels, a short
+//      drum line repeats, an effect is trimmed after its last sound);
 //   2. a v3 level keeps its own song, a v2 level finds its song in the art file (levelSong);
 //   3. a v3 game file may carry up to 32 sound effects (kind 1), never a song; effectScores finds them by name.
 import { test } from "node:test"
@@ -26,11 +28,12 @@ test("a score parses inside the limits and is refused outside them", () => {
     assert.equal(r.ok, false, JSON.stringify(patch)); assert.match(r.why, why)
   }
   bad({ bpm: 0 }, /bpm/); bad({ bpm: 1e9 }, /bpm/); bad({ bpm: "100" }, /bpm/)
-  bad({ bars: 0 }, /bars/); bad({ bars: 1.5 }, /bars/); bad({ bars: 99 }, /bars/)
-  bad({ voices: [[48, "0", 0, 0.1]] }, /pattern/)
+  bad({ bars: 0 }, /bars/); bad({ bars: 1.5 }, /bars/); bad({ bars: 99 }, /bars/); bad({ bars: "4" }, /bars/)
+  bad({ voices: [[48, steps(513, "."), 0, 0.1]] }, /pattern/)
+  bad({ voices: [[48, 7, 0, 0.1]] }, /pattern/)
   bad({ voices: [[48, steps(64, "!"), 0, 0.1]] }, /pattern has/)
   bad({ voices: [[127, "z" + steps(63, "."), 0, 0.1]] }, /above 127/)
-  bad({ voices: [[48, steps(64, "."), 0, 2]] }, /gain/)
+  bad({ voices: [[48, steps(64, "."), 0, 5]] }, /gain/); bad({ voices: [[48, steps(64, "."), 0, -1]] }, /gain/)
   bad({ voices: Array(9).fill([48, steps(64, "."), 0, 0.1]) }, /voices/)
   bad({ drums: "xyz" }, /hex/); bad({ drums: steps(999, "0") }, /long/)
   bad({ mix: { master: 99 } }, /mix/); bad({ mix: [] }, /mix/)
@@ -38,22 +41,82 @@ test("a score parses inside the limits and is refused outside them", () => {
   assert.match(Score.parseScore("[1]").why, /object/)
   assert.match(Score.parseScore("x".repeat(5000)).why, /larger/)
   assert.match(Score.parseScore(new Uint8Array([123, 0, 125])).why, /plain text/)
+  // read as the format's renderer reads them (these were refused before, and the song was silent)
+  const ok = (patch) => { const r = Score.parseScore(JSON.stringify(Object.assign({}, SONG, patch))); assert.ok(r.ok, JSON.stringify(patch) + ": " + r.why); return r.score }
+  const noBars = Object.assign({}, SONG); delete noBars.bars
+  assert.equal(Score.parseScore(JSON.stringify(noBars)).score.steps, 16, "a missing bar count is 1")
+  assert.equal(ok({ bars: 8, voices: [] }).steps, 96, "at most 96 steps: a longer score is cut")
+  assert.equal(ok({ bars: 4 }).steps, 64)
+  ok({ voices: [[48, "0", 0, 0.1]] }) // a short pattern rests after its end
+  ok({ voices: [[48, steps(64, "."), 0, 2]] }) // a gain above 1
 })
 
-test("rendering is the same every time, inside -1..1, and one loop long", () => {
+test("rendering is the same every time, inside -0.8..0.8, and one loop long", () => {
   const p = Score.parseScore(JSON.stringify(SONG)).score
   const a = Score.renderScore(p, 44100), b = Score.renderScore(p, 44100)
   assert.ok(a.ok)
   assert.equal(sha(Buffer.from(a.samples.buffer)), sha(Buffer.from(b.samples.buffer)))
-  assert.equal(a.samples.length, Math.round(44100 * 60 / 100 / 4) * 64)
+  assert.equal(a.samples.length, Math.ceil(60 / 100 / 4 * 64 * 44100))
   let peak = 0
-  for (const x of a.samples) { assert.ok(x >= -1 && x <= 1); peak = Math.max(peak, Math.abs(x)) }
+  const clip = Math.fround(0.8) // 0.8 as a sample (Float32)
+  for (const x of a.samples) { assert.ok(Math.abs(x) <= clip); peak = Math.max(peak, Math.abs(x)) }
   assert.ok(peak > 0.1, "it makes sound")
+  const loud = Score.renderScore(Score.parseScore(JSON.stringify(Object.assign({}, SONG, { mix: { master: 4, lead: 4, bass: 4 } }))).score, 8000)
+  assert.ok(loud.samples.every((x) => Math.abs(x) <= clip) && loud.samples.some((x) => x === clip), "clipped to ±0.8")
   assert.equal(Score.renderScore(p, 100).ok, false, "rate out of range")
   const notes = Score.voiceNotes({ base: 60, pattern: "0__.c_.." }, 8)
   assert.deepEqual(notes, [{ start: 0, len: 3, midi: 60 }, { start: 4, len: 2, midi: 72 }])
   const silent = Score.renderScore(Score.parseScore(JSON.stringify(Object.assign({}, SONG, { voices: [], drums: "" }))).score, 8000)
   assert.ok(silent.samples.every((x) => x === 0))
+})
+
+/** The samples of a parsed score patch at 48 kHz (opts: renderScore's). */
+const render = (score, opts) => { const r = Score.renderScore(Score.parseScore(JSON.stringify(score)).score, 48000, opts); assert.ok(r.ok, r.why); return r.samples }
+const peakOf = (x, from, to) => { let m = 0; for (let i = from; i < to; i++) m = Math.max(m, Math.abs(x[i])); return m }
+
+test("a note has a 5 ms attack and an 8 ms release; a voice plays at its own gain", () => {
+  // one square note (wave 0) over 8 of 16 steps at 60 bpm: 2 s, gain 0.5
+  const x = render({ bpm: 60, bars: 1, voices: [[69, "0_______" + steps(8, "."), 0, 0.5]] })
+  const ms = (t) => Math.round(t * 48)
+  assert.ok(Math.abs(Math.abs(x[ms(2.5)]) - 0.25) < 0.01, "half way up after 2.5 ms")
+  assert.ok(Math.abs(Math.abs(x[ms(6)]) - 0.5) < 1e-6, "full level after 5 ms")
+  assert.ok(Math.abs(Math.abs(x[ms(2000 - 9)]) - 0.5) < 1e-6, "still full 9 ms before the end")
+  assert.ok(Math.abs(Math.abs(x[ms(2000 - 4)]) - 0.25) < 0.01, "half way down 4 ms before the end")
+  assert.equal(peakOf(x, ms(2000), x.length), 0, "silent after the note")
+})
+
+test("drums: the format's levels, each in its own step, and a short line repeats", () => {
+  const kick = render({ bpm: 60, bars: 1, voices: [], drums: "1" + steps(15, "0") })
+  const snare = render({ bpm: 60, bars: 1, voices: [], drums: "2" + steps(15, "0") })
+  const hat = render({ bpm: 60, bars: 1, voices: [], drums: "4" + steps(15, "0") })
+  for (const [x, top, name] of [[kick, 0.2, "kick"], [snare, 0.1, "snare"], [hat, 0.014, "hat"]]) {
+    const pk = peakOf(x, 0, x.length)
+    assert.ok(pk <= top && pk > top / 3, name + " peak " + pk + " is the format's level, at most " + top)
+  }
+  assert.equal(peakOf(kick, Math.ceil(0.11 * 48000), kick.length), 0, "the kick sounds 0.11 s and nothing after")
+  // at 600 bpm a step is 25 ms: the kick is cut at the next step
+  const fast = render({ bpm: 600, bars: 1, voices: [], drums: "1" + steps(15, "0") })
+  assert.equal(peakOf(fast, 1200, fast.length), 0, "a drum sounds only in its own step")
+  // a 4-step line under a 16-step score plays four times
+  const line = render({ bpm: 600, bars: 1, voices: [], drums: "1000" })
+  for (let q = 0; q < 4; q++) assert.ok(peakOf(line, q * 4800, q * 4800 + 1200) > 0.05, "repeat " + q)
+  // a mix level scales its drum
+  const half = render({ bpm: 60, bars: 1, voices: [], drums: "1" + steps(15, "0"), mix: { kick: 0.5 } })
+  assert.ok(Math.abs(peakOf(half, 0, half.length) - peakOf(kick, 0, kick.length) / 2) < 1e-6)
+})
+
+test("an effect stops after its last sounding step plus one, rounded up to a bar; maxSeconds cuts it", () => {
+  const s = Score.parseScore(JSON.stringify(BLIP)).score
+  assert.equal(Score.scoreSteps(s, false), 16)
+  assert.equal(Score.scoreSteps(s, true), 16, "at least one bar")
+  const long = Score.parseScore(JSON.stringify({ bpm: 120, bars: 6, voices: [[60, "0" + steps(40, ".") + "5" + steps(54, "."), 3, 0.3]] })).score
+  assert.equal(long.steps, 96)
+  assert.equal(Score.scoreSteps(long, true), 48, "last sound at step 41: 43 steps, rounded up to 48")
+  const r = Score.renderScore(long, 48000, { effect: true })
+  assert.equal(r.samples.length, Math.ceil(60 / 120 / 4 * 48 * 48000))
+  const cut = Score.renderScore(long, 48000, { effect: true, maxSeconds: 1 })
+  assert.equal(cut.samples.length, 48000)
+  assert.deepEqual(Array.from(cut.samples.subarray(0, 1000)), Array.from(r.samples.subarray(0, 1000)), "the same samples, cut")
 })
 
 /** TEST ONLY: a copy of a v3 game file with sounds added (STRS stretched to the end so the names sit in it). */
