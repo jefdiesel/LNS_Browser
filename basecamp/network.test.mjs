@@ -142,9 +142,10 @@ test("Main.qml: every names.* lookup passes the network gate; publish reads the 
   const callNames = mainQml.slice(mainQml.indexOf("function callNamesWithRetry"), mainQml.indexOf("// ── Network profile (0.5.0)"));
   assert.match(callNames, /ensureLookupNetwork\(/);
   assert.doesNotMatch(callNames, /runPendingResolve\(\)\s*\n\s*}\s*$/, "no ungated call");
-  // The only direct names.* calls: the gated resolve/page path and the get_config check.
+  // The only direct names.* calls: the gated resolve/page path and the get_config check. The one other direct call
+  // is game sound (callGameAudio, the game_audio core module), which never reaches names.
   const direct = [...mainQml.matchAll(/callModuleAsync\(([^,]+),/g)].map((m) => m[1].trim());
-  assert.deepEqual(direct.sort(), ["Logic.NAMES_MODULE", "moduleName"]);
+  assert.deepEqual(direct.sort(), ["Logic.GAME_AUDIO_MODULE", "Logic.NAMES_MODULE", "moduleName"]);
   assert.doesNotMatch(mainQml, /callModuleAsync\("names"/);
   assert.match(mainQml, /logos\.request\("names\.publish_site", intentParams, function\(a, b, c\) \{\s*var res = Logic\.intentResult\(a, b, c\)/);
   assert.match(mainQml, /Logic\.onChainPageIntentProblem\(pubHtml\)/);

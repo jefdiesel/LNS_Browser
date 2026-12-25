@@ -6,15 +6,17 @@ import "qml/game/sim.mjs" as Sim
 import "qml/game/sound.mjs" as Sound
 
 // GamePlayer's sound (sound.mjs) over a fake game_audio module (the 0.1.0 method list: every argument a string,
-// answers a little later): the effects fixture's seven effects are sent in parts, a jump plays sfx_jump at its
+// answers a little later): the effects fixture's seven effects are sent in parts at 22050 Hz, a jump plays sfx_jump at its
 // level, the level's song loops, P stops it, M turns sound off and on (the host hears soundToggled), replays and
 // scripted steps stay silent, closing the player unloads its client. Without the module the game plays silent
-// and M says so.
+// and M says so. With game_audio 0.2.0 the effects and the song go at the device's own rate (48000 here).
 Item {
     id: top
     width: 1000; height: 760
     property var calls: []
     property bool missing: false
+    property string audioVersion: "0.1.0"
+    property string audioRate: "48000"
 
     function files() { return T3.fixtureFiles("effects") }
     function artLoader(sha, done) { Qt.callLater(function() { var b = top.files()["art/" + sha.slice(0, 16) + ".hpk"]; done(b ? b : "no such file") }) }
@@ -22,7 +24,7 @@ Item {
     function fakeAudio(m, a, done) {
         for (var i = 0; i < a.length; i++) if (typeof a[i] !== "string") { top.calls.push(["NOT A STRING", m]); break }
         top.calls.push([m].concat(a))
-        var r = top.missing ? null : (m === "version" ? { version: "0.1.0", backend: "null", rate: "48000" } : { ok: true })
+        var r = top.missing ? null : (m === "version" ? { version: top.audioVersion, backend: "null", rate: top.audioRate } : { ok: true })
         Qt.callLater(function() { done(r) })
     }
     function named(m) { var out = []; for (var i = 0; i < top.calls.length; i++) if (top.calls[i][0] === m) out.push(top.calls[i]); return out }
@@ -61,7 +63,8 @@ Item {
         }
 
         function test_1_effects_song_pause_mute() {
-            top.calls = []; top.missing = false
+            top.calls = []; top.missing = false; top.audioVersion = "0.1.0"
+            var t0 = Date.now()
             var gp = open()
             compare(named("version").length, 1)
             for (var i = 0; i < Sound.SFX_NAMES.length; i++) {
@@ -72,8 +75,12 @@ Item {
             var b = named("begin")
             verify(b.length >= Sound.SFX_NAMES.length)
             verify(/^lnsb-t:fx\.1\.sfx_/.test(b[0][1]), b[0][1])
+            compare(gp.snd.rate, 22050, "game_audio 0.1.0: 22050")
+            for (var j = 0; j < b.length; j++) compare(b[j][2], String(Sound.RATE), b[j][1])
             // the level's song loops
             tryVerify(function() { return named("song").length > 0 }, 15000, "the song starts")
+            console.log("sound: rate 22050: the song looping " + (Date.now() - t0) + " ms after the player opened, "
+                + named("begin").length + " uploads, " + named("append").length + " parts")
             verify(/^lnsb-t:song\.[01]$/.test(named("song")[0][1]))
             compare(named("song")[0][2], "1")
             tryVerify(function() { return named("alive").length > 0 }, 3000, "keep-alive while it runs")
@@ -128,7 +135,7 @@ Item {
         }
 
         function test_2_no_module_is_silent() {
-            top.calls = []; top.missing = true
+            top.calls = []; top.missing = true; top.audioVersion = "0.1.0"
             var gp = open()
             tryVerify(function() { return gp.snd && gp.snd.state === "none" }, 3000)
             gp.setHeld(Sim.IN_JUMP)
@@ -139,7 +146,9 @@ Item {
             keyClick(Qt.Key_M)
             verify(gp.soundOn, "M changes nothing without the module")
             compare(findByName(gp, "lnsGameSoundNotice").text, "NO SOUND · INSTALL GAME AUDIO")
-            verify(gp.g.world.s.frame > 0, "the game plays on")
+            // (Qt 6.11 and later, offscreen: the first frames can come late after an earlier player; wait for one)
+            tryVerify(function() { return gp.g.world.s.frame > 0 }, 5000, "the game plays on")
+            gp.destroy()
         }
 
         function test_3_no_host_call() {
@@ -151,6 +160,32 @@ Item {
             gp.forceActiveFocus()
             keyClick(Qt.Key_M)
             compare(findByName(gp, "lnsGameSoundNotice").text, "NO SOUND · INSTALL GAME AUDIO")
+            gp.destroy()
+        }
+
+        function test_4_device_rate() {
+            top.calls = []; top.missing = false; top.audioVersion = "0.2.0"; top.audioRate = "48000"
+            var t0 = Date.now()
+            var gp = open()
+            for (var i = 0; i < Sound.SFX_NAMES.length; i++) {
+                var n = Sound.SFX_NAMES[i]
+                tryVerify(function() { return gp.snd.fx[n] === "ok" }, 30000, n + " sent")
+            }
+            tryVerify(function() { return named("song").length > 0 }, 60000, "the song starts")
+            var tSong = Date.now() - t0
+            compare(gp.snd.rate, 48000, "game_audio 0.2.0 on a 48 kHz device")
+            var b = named("begin")
+            verify(b.length >= Sound.SFX_NAMES.length + 1, "seven effects and the song: " + b.length)
+            for (var j = 0; j < b.length; j++) compare(b[j][2], "48000", b[j][1])
+            var ap = named("append")
+            for (var k = 0; k < ap.length; k++) verify(ap[k][2].length <= 262144, "a part fits game_audio's append")
+            compare(named("NOT A STRING").length, 0, "every argument is a string")
+            console.log("sound: rate 48000: the song looping " + tSong + " ms after the player opened, "
+                + b.length + " uploads, " + ap.length + " parts")
+            verify(gp.g.world.s.frame > 0, "the game plays on")
+            gp.destroy()
+            tryVerify(function() { return last()[0] === "unload" }, 2000)
+            top.audioVersion = "0.1.0"
         }
     }
 }

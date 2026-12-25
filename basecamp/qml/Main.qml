@@ -12,7 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
-    readonly property string browserVersion: "0.7.2" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
+    readonly property string browserVersion: "0.7.3" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []

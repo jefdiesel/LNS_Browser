@@ -2,7 +2,8 @@
 // PCM16 base64 parts for the game_audio core module.
 //   1. effectSamples: the fixture game's seven effects render, each trimmed, the death sound one step in;
 //   2. stepEffects: each event plays its effect, a stomp's bounce only the squish, bird or guy by sprite name;
-//   3. pcm16Base64 / pcmParts: exact bytes, clipping, parts no larger than the module takes (262144 base64 chars).
+//   3. pcm16Base64 / pcmParts: exact bytes, clipping, parts no larger than the module takes (262144 base64 chars);
+//   4. moduleRate and the driver: the device's own rate from game_audio 0.2.0 (at most 48000), 22050 for 0.1.0.
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import * as Sound from "../basecamp/qml/game/sound.mjs"
@@ -105,13 +106,86 @@ test("pcm16Base64: exact little-endian bytes, clipped, NaN silent; parts fit the
   assert.deepEqual(Sound.pcmParts(new Float32Array(0)), [""])
 })
 
-// a fake game_audio: answers like the 0.1.0 method list, later (async) or at once; refuses what `refuse` names
+test("pcmEncoder: the parts a piece at a time, each part the base64 of its own samples", () => {
+  const long = new Float32Array(3 * Sound.PART_BYTES / 2 + 5).map((_, i) => Math.sin(i / 5) * 0.6)
+  const per = Sound.PART_BYTES / 2
+  assert.equal(Sound.ENCODE_STEP % 3, 0, "pieces join: a multiple of 3 samples")
+  assert.equal(per % Sound.ENCODE_STEP, 0, "a part is whole pieces")
+  for (const x of [long, long.subarray(0, per), long.subarray(0, per + 1), long.subarray(0, 1), long.subarray(0, 2), new Float32Array(0)]) {
+    const want = []
+    for (let at = 0; at < x.length; at += per) want.push(Sound.pcm16Base64(x, at, at + per))
+    if (!want.length) want.push("")
+    for (const n of [1, 1000, Sound.ENCODE_STEP, 50000, 1 << 30]) {
+      const e = Sound.pcmEncoder(x)
+      let calls = 0
+      while (!e.done) { assert.ok(e.step(n) > 0); calls++ }
+      assert.deepEqual(e.parts, want, x.length + " samples, " + n + " a step")
+      if (n === 1) assert.equal(calls, countPieces(x.length, per), "one piece a step")
+    }
+    assert.deepEqual(Sound.pcmParts(x), want)
+  }
+  // a small part size: every part its own base64
+  const e = Sound.pcmEncoder(long.subarray(0, 7), 4)
+  e.step(1 << 30)
+  assert.deepEqual(e.parts, [0, 2, 4, 6].map((a) => Sound.pcm16Base64(long, a, Math.min(7, a + 2))))
+})
+function countPieces(len, per) {
+  let n = 0
+  for (let at = 0; at < len; at += per) n += Math.ceil(Math.min(per, len - at) / Sound.ENCODE_STEP)
+  return Math.max(1, n)
+}
+
+test("effectRenderer: a slice at a time gives effectSample's samples", () => {
+  const r = load3(T3.fixtureFiles("effects"))
+  for (const rate of [22050, 48000]) for (const n of Sound.SFX_NAMES) {
+    const e = Sound.effectRenderer(r.art, n, rate)
+    assert.ok(e && e.w.ok, n)
+    let slices = 0
+    while (!e.w.done) { e.w.render(Sound.RENDER_STEP); slices++ }
+    assert.ok(slices >= 1)
+    assert.deepEqual(Array.from(e.finish()), Array.from(Sound.effectSample(r.art, n, rate)), n + " at " + rate)
+  }
+  assert.equal(Sound.effectRenderer(r.art, "sfx_nothing", 22050), null)
+  assert.equal(Sound.effectRenderer(null, "sfx_coin", 22050), null)
+})
+
+test("moduleRate: the device's own rate from game_audio 0.2.0, held to 22050..48000; 22050 for 0.1.0 and anything odd", () => {
+  const v2 = (rate, version) => Sound.moduleRate({ version: version || "0.2.0", backend: "coreaudio", rate: rate })
+  assert.equal(Sound.RATE, 22050)
+  assert.equal(Sound.RATE_MAX, 48000)
+  assert.equal(v2("48000"), 48000)
+  assert.equal(v2("44100"), 44100)
+  assert.equal(v2("96000"), 48000, "a faster device resamples")
+  assert.equal(v2("192000"), 48000)
+  assert.equal(v2("384000"), 48000)
+  assert.equal(v2("32000"), 32000)
+  assert.equal(v2("22050"), 22050)
+  assert.equal(v2("16000"), 22050, "a slower device: the module brings 22050 down")
+  assert.equal(v2("8000"), 22050)
+  assert.equal(v2(44100), 44100, "a number works too")
+  assert.equal(v2("44100", "0.2.1"), 44100)
+  assert.equal(v2("44100", "0.10.0"), 44100)
+  assert.equal(v2("44100", "1.0.0"), 44100)
+  // game_audio 0.1.0 says "48000" whatever the device, resamples linearly and takes at most 48000
+  assert.equal(Sound.moduleRate({ version: "0.1.0", backend: "coreaudio", rate: "48000" }), 22050)
+  assert.equal(v2("44100", "0.1.9"), 22050)
+  assert.equal(v2("44100", "0.1"), 22050)
+  for (const bad of ["", "abc", "48000.0", "4.8e4", "048000", " 48000", "48000 ", "-48000", "0", "7999", "999999", "1000000", "48k", 48000.5, -1, NaN, Infinity, null, undefined, {}, [], true])
+    assert.equal(v2(bad), 22050, JSON.stringify(bad) + " (" + typeof bad + ")")
+  for (const bad of [null, undefined, "0.2.0", 2, {}, { rate: "48000" }, { version: 2, rate: "48000" }, { version: "", rate: "48000" }, { version: "x.y.z", rate: "48000" }])
+    assert.equal(Sound.moduleRate(bad), 22050, JSON.stringify(bad))
+})
+
+// a fake game_audio: answers like the 0.1.0 method list (or `version` / `rate`), later (async) or at once; refuses what
+// `refuse` names; counts the PCM samples each id receives
 function fakeAudio(opt) {
-  const o = opt || {}, calls = [], later = []
+  const o = opt || {}, calls = [], later = [], loaded = {}
   const answer = (m, a) => {
     if (o.missing) return null
-    if (m === "version") return { version: o.version || "0.1.0", backend: "null", rate: "48000" }
+    if (m === "version") return { version: o.version || "0.1.0", backend: "null", rate: o.rate || "48000" }
     if (o.refuse && o.refuse(m, a)) return { ok: false, why: "refused" }
+    if (m === "begin") loaded[a[0]] = { rate: a[1], samples: 0 }
+    if (m === "append" && loaded[a[0]]) loaded[a[0]].samples += Buffer.from(a[1], "base64").length / 2
     return { ok: true }
   }
   const call = (m, a, done) => {
@@ -121,7 +195,7 @@ function fakeAudio(opt) {
     if (o.async) later.push(() => done(r)); else done(r)
   }
   const flush = () => { while (later.length) later.shift()() }
-  return { call, calls, flush, names: () => calls.map((c) => c[0]) }
+  return { call, calls, flush, loaded, names: () => calls.map((c) => c[0]) }
 }
 function effectsWorld() {
   const files = T3.fixtureFiles("effects"), r = load3(files)
@@ -147,12 +221,12 @@ test("driver: version decides; a missing or old module means silence and no call
   assert.deepEqual(f.calls[1], ["volume", "lnsb", Sound.MASTER])
 })
 
-test("driver: effects render one a frame, are sent in parts, then play on their events", () => {
+test("driver: effects render a slice at a time, are sent in parts, then play on their events", () => {
   const f = fakeAudio({ async: true }), d = Sound.newDriver(f.call, "lnsb-2")
   d.start(); f.flush()
   const pack = effectsWorld()
   d.usePack(pack)
-  for (let i = 0; i < Sound.SFX_NAMES.length + 2; i++) { d.frame(true, null); f.flush() }
+  for (let i = 0; i < 400 && !Sound.SFX_NAMES.every((n) => d.fx[n] === "ok"); i++) { d.frame(true, null); f.flush() }
   for (const n of Sound.SFX_NAMES) assert.equal(d.fx[n], "ok", n)
   const begins = f.calls.filter((c) => c[0] === "begin")
   assert.equal(begins.length, Sound.SFX_NAMES.length)
@@ -175,6 +249,51 @@ test("driver: effects render one a frame, are sent in parts, then play on their 
   // not live (paused, hidden): queued effects drop
   d.noteStep(ws, 0, []); d.frame(false, null); d.frame(true, null)
   assert.equal(f.calls.filter((c) => c[0] === "play").length, 2, "dropped while paused")
+})
+
+test("driver: from game_audio 0.2.0 the effects and the song are rendered and sent at the device's rate; 0.1.0 keeps 22050", () => {
+  const pack = effectsWorld(), song = Sound.songNow(pack, 0)
+  assert.ok(song, "the effects fixture has a level with a song")
+  const cases = [["0.2.0", "48000", 48000], ["0.2.0", "44100", 44100], ["0.2.0", "96000", 48000], ["0.1.0", "48000", 22050], ["0.2.0", "48 kHz", 22050]]
+  for (const [version, rate, want] of cases) for (const async of [false, true]) {
+    const what = version + " at " + rate + (async ? ", slow" : "")
+    const f = fakeAudio({ version, rate, async }), d = Sound.newDriver(f.call, "lnsb-7")
+    assert.equal(d.rate, Sound.RATE, "22050 until version() answers")
+    d.start(); f.flush()
+    assert.ok(d.ready(), what)
+    assert.equal(d.rate, want, what)
+    d.usePack(pack)
+    let frames = 0
+    while (!f.names().includes("song") && frames < 4000) { d.frame(true, song); f.flush(); frames++ }
+    assert.ok(f.names().includes("song"), what + ": the song starts")
+    const begins = f.calls.filter((c) => c[0] === "begin")
+    assert.equal(begins.length, Sound.SFX_NAMES.length + 1, what + ": seven effects and the song")
+    for (const b of begins) assert.equal(b[2], String(want), what + ": " + b[1])
+    for (const n of Sound.SFX_NAMES) assert.equal(f.loaded["lnsb-7:fx.1." + n].samples, Sound.effectSample(pack, n, want).length, what + ": every sample of " + n)
+    const slot = f.calls.find((c) => c[0] === "song")[1]
+    assert.equal(f.loaded[slot].samples, Sound.songRenderer(song.bytes, want).samples.length, what + ": every sample of the song")
+    for (const c of f.calls.filter((c) => c[0] === "append")) assert.ok(c[2].length <= 262144, what + ": a part fits game_audio's append")
+    d.close()
+  }
+  // the same score is longer at a higher rate, by the rate
+  const a = Sound.songRenderer(song.bytes, 22050).samples.length, b = Sound.songRenderer(song.bytes, 48000).samples.length
+  assert.ok(Math.abs(b / a - 48000 / 22050) < 1e-3, a + " vs " + b)
+})
+
+test("driver: a frame's work stops after SLICE_MS; the effects and the song still all arrive", () => {
+  const pack = effectsWorld(), song = Sound.songNow(pack, 0)
+  let t = 0, reads = 0
+  const f = fakeAudio({ version: "0.2.0", rate: "48000" })
+  const d = Sound.newDriver(f.call, "lnsb-8", () => { reads++; return t++ }) // a clock 1 ms on at every read
+  d.start(); d.usePack(pack)
+  let frames = 0, most = 0
+  while (!f.names().includes("song") && frames < 5000) { reads = 0; d.frame(true, song); most = Math.max(most, reads); frames++ }
+  assert.ok(f.names().includes("song"), "the song starts")
+  assert.ok(most <= Sound.SLICE_MS + 3, "clock reads in one frame: " + most)
+  assert.ok(frames > 50, "spread over many frames: " + frames)
+  for (const n of Sound.SFX_NAMES) assert.equal(d.fx[n], "ok", n)
+  const slot = f.calls.find((c) => c[0] === "song")[1]
+  assert.equal(f.loaded[slot].samples, Sound.songRenderer(song.bytes, 48000).samples.length)
 })
 
 test("driver: the song renders in slices, is sent, loops, stops when not wanted; close unloads only this client", () => {
@@ -211,7 +330,7 @@ test("driver: a refused upload leaves that sound silent; a new pack drops the ol
   d.start()
   const pack = effectsWorld()
   d.usePack(pack)
-  for (let i = 0; i < 10; i++) d.frame(true, null)
+  for (let i = 0; i < 400 && (d.fxTodo.length || d.fxJob); i++) d.frame(true, null)
   assert.equal(d.fx.sfx_coin, "failed"); assert.equal(d.fx.sfx_jump, "ok")
   d.noteStep({ events: Sim.EV_COIN, status: Sim.ST_PLAYING, movers: [] }, 0, [])
   d.frame(true, null)
@@ -219,7 +338,7 @@ test("driver: a refused upload leaves that sound silent; a new pack drops the ol
   const g = fakeAudio({ async: true }), e = Sound.newDriver(g.call, "lnsb-5")
   e.start(); g.flush(); e.usePack(pack); e.frame(true, null) // one effect on its way
   e.usePack(pack); g.flush()
-  for (let i = 0; i < 12; i++) { e.frame(true, null); g.flush() }
+  for (let i = 0; i < 400 && !Sound.SFX_NAMES.every((n) => e.fx[n] === "ok"); i++) { e.frame(true, null); g.flush() }
   for (const n of Sound.SFX_NAMES) assert.equal(e.fx[n], "ok", n + " sent again for the new game")
   assert.ok(g.calls.some((c) => c[0] === "begin" && /fx\.2\./.test(c[1])))
   // a throwing host call never reaches the game
