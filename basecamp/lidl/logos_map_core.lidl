@@ -1,5 +1,5 @@
 module logos_map_core {
-  version "0.1.8"
+  version "0.1.12"
   method version() -> tstr description "Logos Map Core version."
   method maps() -> tstr description "Every map: those on this computer first, then those to get. [{id, title, here, bytes, mb, own}]"
   method open_map(id: tstr) -> tstr description "Opens a map: {id, box: [x0, y0, x1, y1], places, streets}. Coordinates are Web Mercator, 2^30 units a side, y south."
@@ -13,7 +13,8 @@ module logos_map_core {
   method remove_map(id: tstr) -> tstr description "Removes a map from this computer."
   method pins() -> tstr description "The saved pins, a JSON array."
   method save_pins(pins_json: tstr) -> tstr description "Saves the pins, a JSON array of at most 1 MiB."
-  method look(view: tstr, zoom: tstr) -> tstr description "Finds names and map blocks on LEZ around a view: {busy, error, stamp, cells, nubs: [{name, x, y, kind, title, by, card}]}. Returns at once; ask again while busy."
+  method look(view: tstr, zoom: tstr) -> tstr description "Finds names and map blocks on LEZ around a view: {busy, error, stamp, cells, nubs: [{name, x, y, kind, title, by, card}]}. At most 2,000 names and 1,000 photos: those in and around the view first, then ours. Returns at once; ask again while busy."
+  method find_names(query: tstr) -> tstr description "Names known here, in view or not, that start with query or have a word in their title that does: at most 8, as nubs in look. Asks nobody."
   method nub_card(name: tstr, by: tstr) -> tstr description "Facts and pictures of a name on the map, or null."
   method place(name: tstr) -> tstr description "The place a name is on the map, for other apps: {name, title, kind, x, y, lat, lon, by, id, card: {text, facts, sections, pics}}, or null. The account that dropped it holds the name. Treat every text as a stranger's."
   method place_map(name: tstr) -> tstr description "A still picture of the map around a name, for its page: {busy: true} while it is made (ask again in a second), then {busy: false, map: {src, width, height, x, y, words: [{t, x, y, k, a}], credit}}, or null when the name isn't on the map. src is a data: JPEG with a pin on the place; x and y are parts of its width and height. Show the credit."
@@ -25,9 +26,9 @@ module logos_map_core {
   method posts(place: tstr) -> tstr description "What people wrote about a place, newest first: [{by, name, at, text, photos, trusted}]. name is empty unless the account holds it."
   method post_photo(file: tstr) -> tstr description "One photo of a post, by its hash: {src}."
   method photo_preview(path: tstr) -> tstr description "A photo from this computer as it would go on LEZ, without camera data: {src, bytes}."
-  method prepare_post(place: tstr, name: tstr, text: tstr, photos: tstr, accounts: tstr) -> tstr description "The wallet calls that write about a place: {state: ready or not_given, by, calls, bytes}. photos is a JSON array of files or of hashes to keep."
+  method prepare_post(place: tstr, name: tstr, text: tstr, photos: tstr, accounts: tstr) -> tstr description "The wallet calls that write about a place: {state: ready or not_given, by, calls, bytes}. photos is a JSON array of files or of hashes to keep, or {photos, stored}: stored are the hashes of calls an earlier try sent, which are not made again."
   method prepare_unpost(place: tstr, account: tstr) -> tstr description "The wallet call that removes what an account wrote about a place."
-  method prepare_photo(path: tstr, x: tstr, y: tstr, name: tstr, caption: tstr, accounts: tstr) -> tstr description "The wallet calls that put a photo from this computer on the map at a point: {state: ready or not_given, by, calls, bytes}."
+  method prepare_photo(path: tstr, x: tstr, y: tstr, name: tstr, caption: tstr, accounts: tstr) -> tstr description "The wallet calls that put a photo from this computer on the map at a point: {state: ready, not_given or there, by, calls, bytes}. path is a file, or {file, stored} as in prepare_post; there: an earlier try did put it on the map."
   method prepare_unphoto(file: tstr, x: tstr, y: tstr, account: tstr) -> tstr description "The wallet call that takes one of an account's photos off the map."
   method refresh_nubs() -> tstr description "Forgets what was read, so a change shows at once."
 }

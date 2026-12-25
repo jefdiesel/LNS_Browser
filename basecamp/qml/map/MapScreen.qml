@@ -33,6 +33,8 @@ Item {
     property var results: []
     property bool searched: false
     property var place: null            // {t, d, s, x, y}
+    property var placeIdea: ({ name: "", state: "" })   // the LNS name offered for the open place: ask (waits for a click), checking, free, taken or unknown
+    property int placeAsk: 0
     property var card: null             // lib/logic.mjs nameCard
     property bool cardBusy: false
     property var nameLine: ({ kind: "", text: "" })
@@ -40,7 +42,8 @@ Item {
     property bool dropBusy: false
     property bool dropNeedsWallet: false
     property string requestId: ""
-    property var dropped: null          // the pin being written
+    property var dropped: null          // what the button asked for: Logic.dropForm
+    readonly property bool dropping: dropBusy || requestId !== ""   // the form is locked
     property var job: ({ state: "" })
     property var mapsLine: ({ kind: "", text: "" })
     property bool copied: false
@@ -83,6 +86,8 @@ Item {
             mapId = id
             mapTitle = m ? m.title : ""
             surface.spot = null
+            view = "" // the last map's: never asked about on this one
+            if (!Logic.asksLez(id)) { nubsBusy = false; nubsError = "" }
             surface.show(id, v.box)
             mapsLine = { kind: "", text: "" }
             searchField.text = ""
@@ -126,9 +131,9 @@ Item {
     property var unchecked: [] // cells whose map block came from someone we don't know
     // ── nubs on LEZ ──────────────────────────────────────────────────────────────────
     function askLez() {
-        if (view === "") return
+        if (view === "" || !Logic.asksLez(mapId)) return
         core("look", [view, viewZoom], function(v) {
-            nubsBusy = v.busy === true
+            nubsBusy = v.busy === true && Logic.asksLez(mapId)
             unchecked = v.unchecked || []
             nubsError = nubsBusy ? "" : v.error
             var text = JSON.stringify(v.nubs)
@@ -140,6 +145,7 @@ Item {
                     card = everyPin.filter(function(p) { return p.name === was.name })[0] || was
                     // opened before LEZ answered, or its card changed since
                     if ((page === "name" || page === "post") && (card.nub !== was.nub || card.card !== was.card)) loadFacts()
+                    else freshNear()
                 }
             }
             var seen = JSON.stringify(v.photos || [])
@@ -147,10 +153,10 @@ Item {
             if (v.stamp !== stamp) { if (stamp !== 0 && mapId === "world") surface.redraw(); stamp = v.stamp }
         }, function(e) { nubsBusy = false; nubsError = e })
     }
-    Timer { interval: root.nubsBusy ? 1500 : 30000; repeat: true; running: root.view !== "" && root.visible; onTriggered: root.askLez() }
+    Timer { interval: root.nubsBusy ? 1500 : 30000; repeat: true; running: root.view !== "" && root.visible && Logic.asksLez(root.mapId); onTriggered: root.askLez() }
     Timer { id: lookSoon; interval: 250; onTriggered: root.askLez() }
     readonly property var hero: page === "name" ? Logic.pictures(facts, "photo")[0] || null : null
-    readonly property string aboutText: facts ? String(facts.text || "") : card ? card.about : ""
+    readonly property string aboutText: facts ? String(facts.text || "").slice(0, 4000) : card ? card.about : ""
     property bool allText: false
     property var near: []               // names close to the open one
     property var thumbs: ({})           // their first photos, by name
@@ -161,15 +167,33 @@ Item {
         thumbs = {}
         thumb(near, 0)
     }
+    /// The core sends the names around the view, so those near a name far away arrive after going there.
+    function freshNear() {
+        if (page !== "name" || factsBusy || card.lat === null) return
+        var next = Logic.nearby(nubs, card, 8), key = function(l) { return l.map(function(n) { return n.name }).join(" ") }
+        if (key(next) === key(near)) return
+        near = next
+        thumb(near, 0)
+    }
     function thumb(list, i) {
-        if (list !== near || i >= list.length) return
-        if (list[i].card === "") { thumb(list, i + 1); return }
+        if (list !== near || i >= list.length || !Logic.asksLez(mapId)) return
+        if (list[i].card === "" || thumbs[list[i].name]) { thumb(list, i + 1); return }
         core("nub_card", [list[i].name, list[i].by], function(v) {
             if (list !== near) return
             var p = Logic.pictures(v, "photo")[0]
             if (p) { var t = Object.assign({}, thumbs); t[list[i].name] = picture(p.src); thumbs = t }
             thumb(list, i + 1)
         }, function() { thumb(list, i + 1) })
+    }
+    /// Calls that went through in a request that failed later: the next try hands them to the core, which checks each
+    /// against what it would send, so nothing is paid for twice.
+    property var sent: []
+    function keepSent(r) { sent = sent.concat(Logic.sentOf(r).filter(function(h) { return sent.indexOf(h) < 0 })).slice(-64) }
+    /// A failed request's line, with what is stored already.
+    function halfWay(line, r) {
+        keepSent(r)
+        var paid = Logic.paidSoFar(r)
+        return paid === "" ? line : { kind: line.kind, text: line.text + " " + paid + " Press the button again: only the rest is sent.", over: true }
     }
     // ── comments and photos ──────────────────────────────────────────────────────────
     property var posts: []
@@ -272,7 +296,8 @@ Item {
         postBusy = true
         postLine = { kind: "working", text: "Asking Names Wallet…" }
         askWallet("Post on places in Logos Map", function(accounts) {
-            core("prepare_post", [postPlace, who, postText.text, JSON.stringify(chosenPhotos.map(function(p) { return p.from })), accounts], function(p) {
+            var photos = chosenPhotos.map(function(p) { return p.from })
+            core("prepare_post", [postPlace, who, postText.text, JSON.stringify(sent.length > 0 ? { photos: photos, stored: sent } : photos), accounts], function(p) {
                 if (p.state === "not_given") { postFailed("None of the accounts you gave " + asker + " holds " + who + ". Give it the account that does, in Names Wallet."); return }
                 names("propose_calls", [JSON.stringify(p.calls), "Post on " + postPlace + " in Logos Map. Anyone can see it.", JSON.stringify({ prefer: "Public/" + p.by })], function(r) { postAsked(r, false) }, postFailed)
             }, postFailed)
@@ -297,7 +322,8 @@ Item {
             root.postLine = line
             if (!line.over) return
             root.postId = ""
-            if (line.kind !== "done") return
+            if (line.kind !== "done") { root.postLine = root.halfWay(line, r); return }
+            root.sent = []
             postText.text = ""
             root.chosenPhotos = []
             if (root.card && root.card.name === root.postPlace) { if (root.page === "post") root.page = "name"; root.loadPosts() }
@@ -449,8 +475,9 @@ Item {
         shotLine = { kind: "working", text: "Asking Names Wallet…" }
         var at = surface.spot, p = Logic.toLatLon(at.x, at.y)
         askWallet("Put photos on the map in Logos Map", function(accounts) {
-            core("prepare_photo", [newShot.from, Math.round(at.x), Math.round(at.y), who, shotCaption.text, accounts], function(r) {
+            core("prepare_photo", [sent.length > 0 ? JSON.stringify({ file: newShot.from, stored: sent }) : newShot.from, Math.round(at.x), Math.round(at.y), who, shotCaption.text, accounts], function(r) {
                 if (r.state === "not_given") { shotFailed("None of the accounts you gave " + asker + " holds " + who + ". Give it the account that does, in Names Wallet."); return }
+                if (r.state === "there") { shotBusy = false; shotRemoves = false; shotOver(); return }
                 names("propose_calls", [JSON.stringify(r.calls), "Put a photo on the map at " + p.lat.toFixed(5) + ", " + p.lon.toFixed(5) + ". Anyone can see it.", JSON.stringify({ prefer: "Public/" + r.by })], function(q) { shotAsked(q, false) }, shotFailed)
             }, shotFailed)
         }, shotFailed, function() {
@@ -476,32 +503,46 @@ Item {
                           : line.kind === "done" ? { kind: "done", text: root.shotRemoves ? "It's off the map." : "It's on the map. Everyone can see it now." } : line
             if (!line.over) return
             root.shotId = ""
-            if (line.kind !== "done") return
-            if (!root.shotRemoves) { root.newShot = null; shotCaption.text = ""; surface.spot = null }
-            root.myAccounts = []
-            root.core("refresh_nubs", [], function() { root.askLez() })
-            if (root.page === "newshot" || root.page === "shot") root.page = "home"
+            if (line.kind !== "done") { root.shotLine = root.halfWay(line, r); return }
+            root.shotOver()
         }, function() {})
+    }
+    /// A photo is on the map, or off it.
+    function shotOver() {
+        sent = []
+        if (!shotRemoves) { newShot = null; shotCaption.text = ""; surface.spot = null }
+        myAccounts = []
+        core("refresh_nubs", [], function() { askLez() })
+        if (page === "newshot" || page === "shot") page = "home"
     }
 
     // ── looking for places and names ─────────────────────────────────────────────────
     function search() {
         var q = searchField.text.trim(), mine = ++searchRound
         page = "home"
+        hits = []
         if (q === "") { results = []; searched = false; return }
+        // names the core knows, also those out of view
+        core("find_names", [q], function(v) { if (mine === searchRound) hits = v }, function() {})
         core("search", [mapId, q, Math.round(surface.cx), Math.round(surface.cy)], function(v) {
             if (mine !== searchRound) return
             results = v
             searched = true
         }, function() { if (mine === searchRound) { results = []; searched = true } })
     }
-    readonly property var foundNubs: searched ? Logic.findNubs(everyPin, searchField.text) : []
+    property var hits: []
+    readonly property var foundNubs: searched ? Logic.found(everyPin, hits, searchField.text) : []
+    /// Opens a name the search found: one out of view isn't among `nubs` yet.
+    function openFound(p) {
+        if (p.nub === true && !nubs.some(function(n) { return n.name === p.name })) nubs = nubs.concat([p])
+        openPin(p.name)
+    }
     function submitSearch() {
         var g = Logic.readGeo(searchField.text)
         if (g) {
             var w = Logic.toWorld(g.lat, g.lon)
             showPlace({ t: searchField.text.trim(), d: "", s: "", x: w.x, y: w.y })
-        } else if (foundNubs.length > 0) openPin(foundNubs[0].name)
+        } else if (foundNubs.length > 0) openFound(foundNubs[0])
         else if (results.length > 0) showPlace(results[0])
         else if (Logic.nameIn(searchField.text) !== "") findName(searchField.text)
     }
@@ -512,11 +553,38 @@ Item {
             return
         }
         place = p
+        checkPlaceName()
         surface.chosen = ""
         surface.spot = { x: p.x, y: p.y }
         surface.goTo(p.x, p.y, Logic.zoomFor(p.d, 16.5))
         page = "place"
     }
+    /// The name this place would have on LNS (glou-brooklyn-ny), and whether it is free; the next one when it is taken.
+    /// Looking a name up tells where the person looks, so on a downloaded map it waits for a click (`clicked`).
+    function checkPlaceName(clicked) {
+        var ask = ++placeAsk
+        var at = place ? Logic.toLatLon(place.x, place.y) : null
+        var list = place ? Logic.placeNames(place.t, place.s, at.lat, at.lon) : []
+        if (list.length === 0) { placeIdea = { name: "", state: "" }; return }
+        if (!Logic.asksLez(mapId) && clicked !== true) { placeIdea = { name: list[0], state: "ask" }; return }
+        var next = function(i, tries) {
+            if (ask !== placeAsk) return
+            if (i >= list.length) { placeIdea = { name: list[0], state: "taken" }; return }
+            placeIdea = { name: list[i], state: "checking" }
+            names("resolve", [list[i]], function(r) {
+                if (ask !== placeAsk) return
+                if (!r) placeIdea = { name: list[i], state: "free" }
+                else next(i + 1, 0)
+            }, function(e, missing) {
+                if (ask !== placeAsk) return
+                // Names Wallet answers "still …" while it catches up after starting: ask again, as askName does
+                if (!missing && tries < 10 && /still|busy|moment/i.test(String(e))) { placeLater.go = function() { next(i, tries + 1) }; placeLater.restart(); return }
+                placeIdea = { name: list[i], state: "unknown" }
+            })
+        }
+        next(0, 0)
+    }
+    Timer { id: placeLater; interval: 2000; property var go: null; onTriggered: if (go) go() }
     function findName(text) {
         var n = Logic.nameIn(text)
         if (n === "") return
@@ -580,6 +648,11 @@ Item {
         nameLine = { kind: "", text: "" }
         surface.spot = null
         showCard()
+        // a saved name out of view: the core may know what LEZ says about it
+        if (card.nub !== true) core("find_names", [name], function(v) {
+            var hit = Logic.found([], v, name)[0]
+            if (hit && hit.name === name && card && card.name === name && card.nub !== true) openFound(hit)
+        }, function() {})
     }
     function keepPins(next) {
         pins = next
@@ -617,19 +690,23 @@ Item {
     Timer { id: copyRest; interval: 1500; onTriggered: root.copied = false }
 
     // ── dropping a name ──────────────────────────────────────────────────────────────
-    function startDrop(x, y, name) {
-        if (requestId !== "") { page = "drop"; return }
+    function startDrop(x, y, name, title, kind) {
+        if (dropping) { surface.spot = { x: dropped.x, y: dropped.y }; page = "drop"; return }
         surface.chosen = ""
         surface.spot = { x: x, y: y }
         dropLine = { kind: "", text: "" }
         dropNeedsWallet = false
         if (name) dropName.text = name
+        if (title !== undefined) dropTitle.text = title
+        if (kind !== undefined) dropKind.value = kind
         page = "drop"
     }
-    function drop() {
-        var n = Logic.nameIn(dropName.text)
-        if (n === "") { dropLine = { kind: "problem", text: "Use letters a to z, numbers and hyphens, up to 32." }; return }
-        var at = Logic.toLatLon(surface.spot.x, surface.spot.y)
+    /// Puts a name on the map: what the form says, or, once the name is registered, what it said when that began.
+    function drop(began) {
+        var it = began || Logic.dropForm(dropName.text, dropTitle.text, dropKind.value, surface.spot, dropped)
+        if (it.problem) { dropLine = { kind: "problem", text: it.problem }; return }
+        var n = it.name
+        dropped = it
         dropBusy = true
         dropNeedsWallet = false
         dropLine = { kind: "working", text: "Asking Names Wallet…" }
@@ -640,13 +717,13 @@ Item {
         // a free name is registered first; then its holder's account puts it on the map
         var send = function(accounts) {
             var ids = accounts.filter(function(a) { return a.account_kind !== "private" }).map(function(a) { return a.account }).join(",")
-            core("prepare_drop", [n, Math.round(surface.spot.x), Math.round(surface.spot.y), dropKind.value || "other", dropTitle.text, ids], function(p) {
+            core("prepare_drop", [n, it.x, it.y, it.kind, it.title, ids], function(p) {
                 if (p.state === "not_given") {
                     dropBusy = false
                     dropLine = { kind: "problem", text: "None of the accounts you gave " + asker + " holds " + n + ". Give it the account that does, in Names Wallet." }
                     return
                 }
-                dropped = { name: n, title: dropTitle.text, about: "", lat: at.lat, lon: at.lon }
+                if (p.state === "free" && it.owned) { fail(n + " is yours, but LEZ doesn't show it yet. Press the button again in a minute."); return }
                 var asked = function(next) { return function(r) {
                     dropBusy = false
                     step = next
@@ -655,10 +732,10 @@ Item {
                     openWallet()
                 } }
                 if (p.state === "free")
-                    names("propose_set_text", [n, Logic.GEO_KEY, Logic.geoText(at.lat, at.lon), "Take the name " + n + " for the map.",
+                    names("propose_set_text", [n, Logic.GEO_KEY, Logic.geoText(it.lat, it.lon), "Take the name " + n + " for the map.",
                                                JSON.stringify({ register_if_free: true, term: "1y" })], asked("drop"), fail)
                 else
-                    names("propose_call_with", [p.program, JSON.stringify(p.accounts), p.instruction, "Put " + n + " on the map at " + at.lat.toFixed(5) + ", " + at.lon.toFixed(5) + ". Anyone can see it.",
+                    names("propose_call_with", [p.program, JSON.stringify(p.accounts), p.instruction, "Put " + n + " on the map at " + it.lat.toFixed(5) + ", " + it.lon.toFixed(5) + ". Anyone can see it.",
                                                 JSON.stringify({ prefer: "Public/" + p.by })], asked(null), fail)
             }, fail)
         }
@@ -679,7 +756,7 @@ Item {
         running: root.requestId !== ""
         onTriggered: root.names("request_status", [root.requestId], function(r) {
             if (root.requestId === "") return
-            var line = Logic.requestLine(root.dropped.name, r)
+            var line = Logic.afterDrop(Logic.requestLine(root.dropped.name, r), root.dropped)
             root.dropLine = line
             if (!line.over) return
             root.requestId = ""
@@ -687,8 +764,9 @@ Item {
             if (root.step === "drop") {
                 // registered; now its place, which the person approves too
                 root.step = null
-                root.dropLine = { kind: "working", text: root.dropped.name + " is yours. Now its place on the map…" }
-                root.drop()
+                var mine = Object.assign({}, root.dropped, { owned: true })
+                root.drop(mine)
+                root.dropLine = { kind: "working", text: mine.name + " is yours. Now its place on the map…" }
                 return
             }
             root.core("refresh_nubs", [], function() { root.askLez() })
@@ -736,6 +814,7 @@ Item {
             var line = Logic.requestLine("", r)
             if (line.kind === "working") line = { kind: "working", text: "Sharing the blocks… This takes a few minutes.", over: false }
             if (line.kind === "done") line = { kind: "done", text: "Shared. Anyone who opens this place on the World map gets these streets.", over: true }
+            if (line.kind === "problem" && Logic.paidSoFar(r) !== "") line = { kind: "problem", text: line.text + " " + Logic.paidSoFar(r) + " They aren't listed on the map yet, and sharing again stores them again.", over: true }
             root.shareLine = line
             if (line.over) root.shareId = ""
         }, function() {})
@@ -802,9 +881,9 @@ Item {
         look: root.look
         ask: root.core
         doubtful: root.mapId === "world" && root.viewZoom >= 11 && Logic.touches(root.view, root.unchecked)
-        pins: root.everyPin.concat(root.card && root.page === "name" && root.card.lat !== null && root.card.nub !== true && !root.saved(root.card.name) ? [root.card] : [])
+        pins: root.everyPin.concat(root.card && root.page === "name" && root.card.lat !== null && !root.everyPin.some(function(p) { return p.name === root.card.name }) ? [root.card] : [])
         panelWidth: panel.width
-        placing: (root.page === "drop" && root.requestId === "") || (root.page === "newshot" && root.shotId === "" && !root.shotBusy)
+        placing: (root.page === "drop" && !root.dropping) || (root.page === "newshot" && root.shotId === "" && !root.shotBusy)
         photos: root.shots
         pictures: root.shotPics
         openPhoto: root.page === "shot" && root.shot ? root.shot.file : ""
@@ -918,7 +997,7 @@ Item {
                             flag: true
                             first: modelData.name
                             second: modelData.title
-                            onPressed: root.openPin(modelData.name)
+                            onPressed: root.openFound(modelData)
                         }
                     }
                     Repeater {
@@ -972,7 +1051,39 @@ Item {
                     BackButton { look: root.look; label: "Back"; onPressed: { surface.spot = null; root.page = "home" } }
                     Head { text: root.place ? root.place.t : "" }
                     Words { visible: text !== ""; text: root.place ? [root.place.d, root.place.s].filter(function(s) { return !!s }).join(" · ") : "" }
-                    Action { look: root.look; strong: true; label: "Drop a name here"; onPressed: root.startDrop(root.place.x, root.place.y, "") }
+                    Text {
+                        objectName: "placeName"
+                        visible: root.placeIdea.state !== ""
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        text: root.placeIdea.name
+                        color: root.look.ink
+                        font.family: root.look.mono
+                        font.pixelSize: root.look.px(16)
+                    }
+                    Words {
+                        objectName: "placeNameLine"
+                        visible: root.placeIdea.state !== ""
+                        text: root.placeIdea.state === "checking" ? "Its LNS name. Checking whether it's free…"
+                            : root.placeIdea.state === "ask" ? "Its LNS name. Checking whether it's free asks LEZ about this place."
+                            : root.placeIdea.state === "free" ? "Its LNS name, free. Register it, and this place shows under it for everyone."
+                            : root.placeIdea.state === "taken" ? "Its LNS name is taken, and so are the others for this place (with its street)."
+                            : "Its LNS name. Register it, and this place shows under it for everyone."
+                    }
+                    Action {
+                        objectName: "takePlaceName"
+                        look: root.look
+                        strong: true
+                        visible: root.placeIdea.state !== "" && root.placeIdea.state !== "taken"
+                        label: root.placeIdea.state === "ask" ? "Check this name" : "Register this name"
+                        busyLabel: "Checking…"
+                        working: root.placeIdea.state === "checking"
+                        enabledNow: root.placeIdea.state !== "checking"
+                        onPressed: if (root.placeIdea.state === "ask") root.checkPlaceName(true); else root.startDrop(root.place.x, root.place.y, root.placeIdea.name, root.place.t, Logic.placeKind(root.place.d))
+                    }
+                    Action { look: root.look; strong: !(root.placeIdea.state !== "" && root.placeIdea.state !== "taken"); label: "Drop your name here"; onPressed: root.startDrop(root.place.x, root.place.y, "") }
                     Action { look: root.look; label: "Add a photo here"; onPressed: root.startShot({ x: root.place.x, y: root.place.y }) }
                     Action {
                         look: root.look
@@ -1328,9 +1439,9 @@ Item {
                     BackButton { look: root.look; label: "Back"; onPressed: { surface.spot = null; root.page = "home" } }
                     Head { text: "Drop a name" }
                     Words { text: "Click the map to move the marker to the right spot." }
-                    Field { id: dropName; objectName: "dropName"; look: root.look; Layout.fillWidth: true; size: 17; hint: "Your LNS name"; onAccepted: if (dropButton.live) root.drop() }
-                    Field { id: dropTitle; objectName: "dropTitle"; look: root.look; Layout.fillWidth: true; size: 17; hint: "What's here (optional)" }
-                    Select { id: dropKind; objectName: "dropKind"; look: root.look; name: "Kind of place"; placeholder: "Kind of place"; options: Logic.KINDS.map(function(k) { return { value: k, label: k.charAt(0).toUpperCase() + k.slice(1) } }); onPicked: function(v) { value = v } }
+                    Field { id: dropName; objectName: "dropName"; look: root.look; enabled: !root.dropping; opacity: enabled ? 1 : 0.6; Layout.fillWidth: true; size: 17; hint: "Your LNS name"; onAccepted: if (dropButton.live) root.drop() }
+                    Field { id: dropTitle; objectName: "dropTitle"; look: root.look; enabled: !root.dropping; opacity: enabled ? 1 : 0.6; Layout.fillWidth: true; size: 17; hint: "What's here (optional)" }
+                    Select { id: dropKind; objectName: "dropKind"; look: root.look; enabled: !root.dropping; opacity: enabled ? 1 : 0.6; name: "Kind of place"; placeholder: "Kind of place"; options: Logic.KINDS.map(function(k) { return { value: k, label: k.charAt(0).toUpperCase() + k.slice(1) } }); onPicked: function(v) { value = v } }
                     Words { text: "Everyone can see where a name is, so don't use your home. If the name is free, you register it for a year first: Names Wallet shows the price, then asks once more for its place." }
                     Action {
                         id: dropButton
@@ -1353,7 +1464,7 @@ Item {
                     spacing: 12
                     BackButton { look: root.look; label: "Back"; onPressed: root.page = "home" }
                     Head { text: "Maps" }
-                    Words { text: "The World map finds names and streets on LEZ, and keeps what you have seen. The other maps are kept whole on this computer, and nobody sees where you look in them." }
+                    Words { text: "The World map finds names and streets on LEZ, and keeps what you have seen. The other maps are kept whole on this computer, and nobody sees where you look in them: LEZ is asked only when you look up a name, open a name or a photo, or put something on the map." }
                     StatusLine { objectName: "jobStatus"; look: root.look; kind: Logic.jobLine(root.job).kind; text: Logic.jobLine(root.job).text; actionLabel: root.jobRuns ? "Stop" : ""; onAct: root.core("stop_job", [], function(j) { root.job = j }) }
                     StatusLine { look: root.look; kind: root.mapsLine.kind; text: root.mapsLine.text }
                     Repeater {

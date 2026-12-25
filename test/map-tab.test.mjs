@@ -3,18 +3,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../basecamp/qml/logic.mjs";
 
-test("the core's version decides whether the map can be shown (0.1.5 or later)", () => {
-  assert.equal(L.mapCoreState({ version: "0.1.8" }), "ok");
-  assert.equal(L.mapCoreState('{"version":"0.1.5"}'), "ok");
+test("the core's version decides whether the map can be shown (0.1.12 or later)", () => {
+  assert.equal(L.mapCoreState({ version: "0.1.13" }), "ok");
+  assert.equal(L.mapCoreState('{"version":"0.1.12"}'), "ok");
   assert.equal(L.mapCoreState({ version: "0.2.0" }), "ok");
   assert.equal(L.mapCoreState({ version: "1.0.0" }), "ok");
-  assert.equal(L.mapCoreState({ version: "0.1.4" }), "old");
+  assert.equal(L.mapCoreState({ version: "0.1.11" }), "old");
   assert.equal(L.mapCoreState("0.0.9"), "old");
   assert.equal(L.mapCoreState(null), "missing");
   assert.equal(L.mapCoreState({}), "missing");
   assert.equal(L.mapCoreState("not a version"), "missing");
   assert.equal(L.mapCoreLine("missing"), "Install Logos Map to see the map.");
-  assert.match(L.mapCoreLine("old"), /^Update Logos Map to 0\.1\.5 or later/);
+  assert.match(L.mapCoreLine("old"), /^Update Logos Map to 0\.1\.12 or later/);
   assert.equal(L.mapCoreLine("ok"), "");
 });
 

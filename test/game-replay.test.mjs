@@ -448,5 +448,5 @@ test("the browser version in Main.qml is metadata.json's (written into every rep
   const m = main.match(/readonly property string browserVersion: "([^"]+)"/)
   assert.ok(m, "Main.qml declares browserVersion")
   assert.equal(m[1], meta.version)
-  assert.equal(meta.version, "0.7.1")
+  assert.equal(meta.version, "0.7.2")
 })

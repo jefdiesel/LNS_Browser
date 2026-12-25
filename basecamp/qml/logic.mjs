@@ -10430,8 +10430,8 @@ export function mapOpenAnswer(a, b, c) {
 }
 
 // ── The Map tab: Logos Map's own screen (qml/map, copied by logos-map's tools/for-browser.sh) ──────────────────
-// Its core answers version() -> {"version":"0.1.8"}; the screen needs 0.1.5 or later.
-export const MAP_MIN_CORE = "0.1.5";
+// Its core answers version() -> {"version":"0.1.12"}; the screen needs 0.1.12 or later (find_names, and the fixes of 2026-12-24).
+export const MAP_MIN_CORE = "0.1.12";
 function versionParts(v) {
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || "").trim());
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;

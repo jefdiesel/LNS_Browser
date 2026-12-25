@@ -66,16 +66,16 @@ Item {
         }
 
         function test_2_an_old_core_says_update() {
-            top.mapVersion = "0.1.4"
+            top.mapVersion = "0.1.11"
             main.mapCore = ""
             main.openMapTab(null)
             compare(mapTabs(), 1, "the tab already showing the map is used again")
             tryCompare(main, "mapCore", "old", 3000)
-            compare(findByName(main, "lnsb.map.line").text, "Update Logos Map to 0.1.5 or later to see the map.")
+            compare(findByName(main, "lnsb.map.line").text, "Update Logos Map to 0.1.12 or later to see the map.")
         }
 
         function test_3_the_screen_is_made_once_embedded_and_shown_where_asked() {
-            top.mapVersion = "0.1.8"
+            top.mapVersion = "0.1.12"
             main.mapCore = ""
             main.openMapTab({ name: "NewYorkCity-NY" })
             tryCompare(main, "mapCore", "ok", 3000)

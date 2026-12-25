@@ -12,7 +12,7 @@ import "logic.mjs" as Logic
 Item {
     id: root
     readonly property bool bridgeReady: typeof logos !== "undefined" && logos !== null
-    readonly property string browserVersion: "0.7.1" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
+    readonly property string browserVersion: "0.7.2" // = metadata.json "version" (test/game-replay.test.mjs); written into game replays
 
     // Multi-tab native in-tab browser state
     property var tabs: []
@@ -1425,7 +1425,7 @@ Item {
 
     // ── The Map tab: Logos Map's own screen (qml/map, copied from logos-map by its tools/for-browser.sh: change it
     // there, not here). One screen for every tab, made the first time it is opened, shown only while its tab is in
-    // front (it asks LEZ every 30 s only while it is visible). It needs logos_map_core 0.1.5 or later.
+    // front (it asks LEZ every 30 s only while it is visible). It needs logos_map_core 0.1.12 or later.
     property string mapCore: ""          // "", "checking", "ok", "old", "missing"
     property var mapPending: null        // {name, at} to show once the screen is ready
     function openMapTab(params) {
