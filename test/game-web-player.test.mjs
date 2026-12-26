@@ -254,6 +254,7 @@ test("4c. M, pause and hiding the page stop the effects already sounding; a hidd
   const b = await startPlayer({ files })
   await jumpOnce(b)
   assert.equal(sounding(b), 1)
+  b.key("keydown", "KeyM"); b.key("keyup", "KeyM") // music off: the effects go on
   b.key("keydown", "KeyM"); b.key("keyup", "KeyM")
   assert.equal(b.game.sound().on, false)
   assert.equal(sounding(b), 0, "M stops it")
@@ -313,30 +314,34 @@ test("4e. M before any other key starts sound (not off), its notice has its own 
   a.key("keydown", "KeyM"); a.key("keyup", "KeyM")
   assert.deepEqual([a.game.sound().on, a.game.sound().started], [true, true], "M started it")
   assert.notEqual(a.store["lns-game-music"], "0", "and did not remember it as off")
-  assert.equal(a.game.state().soundNotice, "SOUND ON · M TURNS IT OFF")
+  assert.equal(a.game.state().soundNotice, "MUSIC AND SOUNDS ON · M: MUSIC OFF")
   assert.equal(a.game.state().title, true, "the fixture starts on the title screen")
   {
     a.log.texts.length = 0
     a.frames(2)
-    assert.ok(a.log.texts.includes("SOUND ON · M TURNS IT OFF"), "shown on the title screen")
+    assert.ok(a.log.texts.includes("MUSIC AND SOUNDS ON · M: MUSIC OFF"), "shown on the title screen")
   }
   a.key("keydown", "Space"); a.key("keyup", "Space")
   assert.equal(a.game.state().selecting, true, "then the character screen")
   {
     a.log.texts.length = 0
     a.frames(2)
-    assert.ok(a.log.texts.includes("SOUND ON · M TURNS IT OFF"), "shown on the character screen")
+    assert.ok(a.log.texts.includes("MUSIC AND SOUNDS ON · M: MUSIC OFF"), "shown on the character screen")
   }
   a.key("keydown", "KeyM"); a.key("keyup", "KeyM")
-  assert.deepEqual([a.game.sound().on, a.store["lns-game-music"], a.game.state().soundNotice], [false, "0", "SOUND OFF · M TURNS IT ON"])
+  assert.deepEqual([a.game.sound().on, a.game.sound().mode, a.store["lns-game-music"], a.game.state().soundNotice], [true, 1, "sounds", "MUSIC OFF, SOUNDS ON · M: ALL OFF"])
+  a.key("keydown", "KeyM"); a.key("keyup", "KeyM")
+  assert.deepEqual([a.game.sound().on, a.game.sound().mode, a.store["lns-game-music"], a.game.state().soundNotice], [false, 0, "0", "SOUND OFF · M: ALL ON"])
   // a game change (here, crossing into lab-1) leaves the sound notice alone
   await a.game.replay(qmlScript().inputs.slice(0, 545))
   assert.equal(a.game.state().level, "lab-1")
-  assert.equal(a.game.state().soundNotice, "SOUND OFF · M TURNS IT ON")
-  // the touch row's M button: the same, first tap starts sound, the next turns it off
+  assert.equal(a.game.state().soundNotice, "SOUND OFF · M: ALL ON")
+  // the touch row's M button: the same, first tap starts sound, the next ones step through the settings
   const b = await startPlayer({ files, buttons: ["ArrowLeft", "ArrowRight", "KeyM", "KeyC", "Space"] })
   b.btns.KeyM.tap()
   assert.deepEqual([b.game.sound().on, b.game.sound().started], [true, true])
+  b.btns.KeyM.tap()
+  assert.equal(b.game.sound().mode, 1, "music off, sounds on")
   b.btns.KeyM.tap()
   assert.equal(b.game.sound().on, false)
   b.btns.KeyM.tap()

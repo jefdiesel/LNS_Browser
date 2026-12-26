@@ -16,7 +16,7 @@
 // Fixed 60 steps/s from a requestAnimationFrame accumulator, catch-up capped at 4 steps a frame.
 // The playfield is composed in JS into one RGBA buffer (Art.drawWorld + bufferSink, "mode B"), put into a
 // 320x192 canvas, then drawn scaled by a whole number with no smoothing. HUD text is drawn at full size.
-// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · C characters · M music · R start over (after a run).
+// Keys: Left/Right or A/D move · Space/Up/W/Z/X jump · P pause · C characters · M sound · R start over (after a run).
 // Sound: each level's song (its score, rendered by score.mjs into one loop) and the pack's sound effects
 // (audio/effects/sfx_*: coin, stomp, death, win, exit, jump) on the sim's per-step events, from the first key
 // or tap on (browsers allow sound only after one); M turns all sound off and on, remembered in this browser.
@@ -322,7 +322,7 @@ function setPaused(v) { p.paused = !!v; if (g) g.acc = 0; fresh = true; dirty = 
 // songs: rendered a slice per frame (job), the last SONG_KEEP kept ({ key, buf }, newest last; buf null = cannot play)
 // effects: through their own volume control (sfxBus), the ones still sounding in `playing`; held: a step held for a
 // level still loading, whose effects play when it runs again ({ hold, s, frame, level, alive0 })
-const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, broken: false, sfxPack: null, sfx: {}, pending: {}, playing: [], held: null, log: [] }
+const music = { ctx: null, gain: null, sfxBus: null, src: null, key: "", songs: [], job: null, on: true, songOn: true, broken: false, sfxPack: null, sfx: {}, pending: {}, playing: [], held: null, log: [] }
 const SONG_KEEP = 2, SONG_SLICE_MS = 4, SONG_SLICE_MAX = 48000 // a frame renders at most 4 ms, or 48000 samples, of a song
 // which effect each event plays (EV_STOMP picks the bird or the guy by the stomped enemy's sprite name)
 const SFX_GAIN = { sfx_jump: 0.35 }
@@ -331,7 +331,15 @@ const SFX_NAMES = ["sfx_coin", "sfx_jump", "sfx_player_death", "sfx_guy_death", 
 const SFX_MAX_SECONDS = 8
 // the original game starts its death sound at the second step (players of it know five notes, not six)
 const SFX_SKIP_STEPS = { sfx_player_death: 1 }
-try { music.on = localStorage.getItem("lns-game-music") !== "0" } catch (e) {}
+// remembered: "1" music and sounds, "sounds" sounds without music, "0" all off
+try { const v = localStorage.getItem("lns-game-music"); music.on = v !== "0"; music.songOn = v !== "sounds" } catch (e) {}
+// the three settings and their words: the same as sound.mjs, which this page does not load (a test compares them)
+const MODE_OFF = 0, MODE_SOUNDS = 1, MODE_ALL = 2
+function soundMode() { return !music.on ? MODE_OFF : music.songOn ? MODE_ALL : MODE_SOUNDS }
+function nextMode(mode) { return mode === MODE_ALL ? MODE_SOUNDS : mode === MODE_SOUNDS ? MODE_OFF : MODE_ALL }
+function modeNotice(mode) {
+    return mode === MODE_ALL ? "MUSIC AND SOUNDS ON · M: MUSIC OFF" : mode === MODE_SOUNDS ? "MUSIC OFF, SOUNDS ON · M: ALL OFF" : "SOUND OFF · M: ALL ON"
+}
 /** Sound must never stop the game or eat a key: an error in it turns sound off for this page, once, with a notice. */
 function safely(fn) {
     if (music.broken) return
@@ -459,9 +467,10 @@ function musicUpdate() {
     const live = soundLive()
     music.sfxBus.gain.value = live ? 1 : 0
     if (!live && (music.playing.length || Object.keys(music.pending).length)) sfxSilence()
-    const playing = live && p.loaded && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
+    const playing = live && music.songOn && p.loaded && p.status !== Sim.ST_WON && p.status !== Sim.ST_GAMEOVER
     const song = playing ? currentSong() : null
     const key = song ? song.key : ""
+    if (!music.songOn) music.job = null // music off: a song still being made is dropped
     if (key === music.key) return
     if (music.src) { try { music.src.stop() } catch (e) {} music.src.disconnect(); music.src = null }
     music.key = key
@@ -504,17 +513,19 @@ function startSong(buf) {
     src.start(0)
     music.src = src
 }
-/** M: sound off or on, remembered in this browser. While sound is on but not started yet (no key or tap so far), M
- *  starts it instead of turning it off. The notice has its own slot (game notices don't wipe it) and shows on the
+/** M: the next sound setting (music and sounds, sounds only, off), remembered in this browser. While sound is on but
+ *  not started yet (no key or tap so far), M starts it instead. The notice has its own slot (game notices don't wipe it) and shows on the
  *  character screen too. */
 function toggleMusic() {
     if (music.on && !music.ctx && !music.broken && (window.AudioContext || window.webkitAudioContext)) safely(musicUnlock)
     else {
-        music.on = !music.on
-        try { localStorage.setItem("lns-game-music", music.on ? "1" : "0") } catch (e) {}
+        const m = nextMode(soundMode())
+        music.on = m !== MODE_OFF
+        music.songOn = m !== MODE_SOUNDS
+        try { localStorage.setItem("lns-game-music", m === MODE_ALL ? "1" : m === MODE_SOUNDS ? "sounds" : "0") } catch (e) {}
         safely(music.on ? musicUnlock : musicUpdate)
     }
-    p.soundNotice = music.broken ? "NO SOUND IN THIS BROWSER" : music.on ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+    p.soundNotice = music.broken ? "NO SOUND IN THIS BROWSER" : modeNotice(soundMode())
     p.soundNoticeUntil = performance.now() + 2500
     dirty = true
 }
@@ -967,7 +978,7 @@ window.lnsGame = {
     resume: function() { p.autoRun = true; fresh = true },
     /** Sound, for checks: on, started (the audio context exists), the song for now and whether it plays, the songs
      *  kept, the last effects started. */
-    sound: function() { return { on: music.on, started: !!music.ctx, song: music.key, playing: !!music.src, kept: music.songs.map(function(x) { return x.key }), effects: music.log.slice() } }
+    sound: function() { return { on: music.on, mode: soundMode(), started: !!music.ctx, song: music.key, playing: !!music.src, kept: music.songs.map(function(x) { return x.key }), effects: music.log.slice() } }
 }
 
 // ------------------------------------------------------------------ start

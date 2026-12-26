@@ -230,6 +230,13 @@ export const MODULE_MIN = "0.1.0"
 /** The client's master level while sound is on (the web player's master gain). */
 export const MASTER = "0.5"
 export const KEEPALIVE_MS = 1000
+/** The three sound settings M steps through: music and sounds, sounds without music, all off. */
+export const MODE_OFF = 0, MODE_SOUNDS = 1, MODE_ALL = 2
+export function nextMode(mode) { return mode === MODE_ALL ? MODE_SOUNDS : mode === MODE_SOUNDS ? MODE_OFF : MODE_ALL }
+/** The setting in words, and what M does next. */
+export function modeNotice(mode) {
+    return mode === MODE_ALL ? "MUSIC AND SOUNDS ON · M: MUSIC OFF" : mode === MODE_SOUNDS ? "MUSIC OFF, SOUNDS ON · M: ALL OFF" : "SOUND OFF · M: ALL ON"
+}
 /**
  * A frame spends at most this long, or SLICE_MAX samples of work, on the effects and the song: rendering them
  * RENDER_STEP samples at a time, then encoding them (pcmEncoder; an encoded sample counts a quarter, about what it
@@ -279,12 +286,13 @@ export function moduleRate(answer) {
  *   client: this player's own client name ([a-z0-9_-]{1,16}), so closing it never silences another player.
  *   now(): milliseconds (tests pass their own clock).
  * The player calls start() once, usePack(pack) when a game starts, noteStep(...) after each live step,
- * frame(live, song) every frame and whenever it may have to go quiet, setOn(on) for M, close() when it goes.
+ * frame(live, song) every frame and whenever it may have to go quiet, setOn(on) and setMusic(on) for M,
+ * close() when it goes.
  * Nothing here can stop the game: a missing module or a refused call only means silence.
  */
 export function newDriver(call, client, now) {
     const d = {
-        client: CLIENT_RE.test(client) ? client : "lnsb", state: "new", backend: "", rate: RATE, on: true, closed: false,
+        client: CLIENT_RE.test(client) ? client : "lnsb", state: "new", backend: "", rate: RATE, on: true, music: true, closed: false,
         pack: null, gen: 0, fx: {}, fxTodo: [], fxJob: null, pending: {}, uploads: [], busy: false,
         songWant: "", songOn: "", songs: [], job: null, nextSlot: 0, lastAlive: -1e9, live: false, played: []
     }
@@ -313,6 +321,9 @@ export function newDriver(call, client, now) {
         if (d.ready()) send("volume", [d.client, d.on ? MASTER : "0"])
         if (!d.on) d.quiet()
     }
+    /** The level songs on or off; the effects stay. Off drops a song still being made; the song stops, or starts, at
+     *  the next frame. */
+    d.setMusic = function(on) { d.music = !!on; if (!d.music) d.job = null }
     /** A new game (or the same game again): its effects are rendered and sent again, songs too. */
     d.usePack = function(pack) {
         d.gen++
@@ -401,7 +412,7 @@ export function newDriver(call, client, now) {
             send("play", [id("fx." + d.gen + "." + names[i]), String(effectLevel(names[i]))])
             d.played.push(names[i]); if (d.played.length > 200) d.played.shift()
         }
-        songWork(song ? song.key : "", song)
+        songWork(song && d.music ? song.key : "", song)
         const sj = d.job
         if (!sj) return
         if (sj.job.gen !== d.gen) { d.job = null; return }

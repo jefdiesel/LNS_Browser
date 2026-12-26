@@ -7,7 +7,7 @@ import "qml/game/sound.mjs" as Sound
 
 // GamePlayer's sound (sound.mjs) over a fake game_audio module (the 0.1.0 method list: every argument a string,
 // answers a little later): the effects fixture's seven effects are sent in parts at 22050 Hz, a jump plays sfx_jump at its
-// level, the level's song loops, P stops it, M turns sound off and on (the host hears soundToggled), replays and
+// level, the level's song loops, P stops it, M steps through music and sounds, sounds only, off (the host hears soundPicked), replays and
 // scripted steps stay silent, closing the player unloads its client. Without the module the game plays silent
 // and M says so. With game_audio 0.2.0 the effects and the song go at the device's own rate (48000 here).
 Item {
@@ -30,7 +30,7 @@ Item {
     function named(m) { var out = []; for (var i = 0; i < top.calls.length; i++) if (top.calls[i][0] === m) out.push(top.calls[i]); return out }
     function last() { return top.calls[top.calls.length - 1] }
 
-    property bool hostOn: true
+    property int hostMode: 2
     Component {
         id: playerC
         GamePlayer {
@@ -55,7 +55,7 @@ Item {
             var gp = createTemporaryObject(playerC, top)
             gp.levelLoader = top.levelLoader; gp.artLoader = top.artLoader
             gp.soundCall = top.fakeAudio
-            gp.soundToggled.connect(function(on) { top.hostOn = on })
+            gp.soundPicked.connect(function(m) { top.hostMode = m })
             gp.artBytes = top.files()["game.hpk"]
             gp.forceActiveFocus()
             tryVerify(function() { return gp.loaded && gp.g && gp.g.world.s }, 10000)
@@ -103,17 +103,29 @@ Item {
             keyClick(Qt.Key_P)
             tryVerify(function() { return named("song").length >= 2 }, 3000, "playing again: the kept song again")
             compare(named("begin").filter(function(c) { return /song/.test(c[1]) }).length, 1, "the song was sent once")
-            // M: off (volume 0, the host hears it), notice, then on again
+            // M: the music stops, the effects still play
             keyClick(Qt.Key_M)
-            verify(!gp.soundOn, "M: off (notice " + gp.soundNotice + ", state " + gp.snd.state + ")"); verify(!top.hostOn, "the host hears it")
+            compare(gp.soundMode, Sound.MODE_SOUNDS); verify(gp.soundOn); compare(top.hostMode, Sound.MODE_SOUNDS, "the host hears it")
+            compare(findByName(gp, "lnsGameSoundNotice").text, "MUSIC OFF, SOUNDS ON · M: ALL OFF")
+            tryVerify(function() { return named("stopSong").length >= 2 }, 2000, "music off: the song stops")
+            var songs0 = named("song").length
+            plays0 = named("play").length
+            gp.setHeld(Sim.IN_JUMP)
+            tryVerify(function() { return named("play").length > plays0 }, 5000, "music off: a jump still sounds")
+            gp.setHeld(0)
+            compare(named("song").length, songs0, "music off: no song starts")
+            // M again: all off (volume 0), then all on
+            keyClick(Qt.Key_M)
+            verify(!gp.soundOn, "M: off (notice " + gp.soundNotice + ", state " + gp.snd.state + ")"); compare(top.hostMode, Sound.MODE_OFF, "the host hears it")
             var vol = named("volume")
             compare(vol[vol.length - 1][2], "0")
-            compare(findByName(gp, "lnsGameSoundNotice").text, "SOUND OFF · M TURNS IT ON")
+            compare(findByName(gp, "lnsGameSoundNotice").text, "SOUND OFF · M: ALL ON")
             keyClick(Qt.Key_M)
-            verify(gp.soundOn, "M: on"); verify(top.hostOn, "the host hears it")
+            compare(gp.soundMode, Sound.MODE_ALL); compare(top.hostMode, Sound.MODE_ALL, "the host hears it")
+            tryVerify(function() { return named("song").length > songs0 }, 3000, "all on: the kept song again")
             vol = named("volume")
             compare(vol[vol.length - 1][2], Sound.MASTER)
-            compare(findByName(gp, "lnsGameSoundNotice").text, "SOUND ON · M TURNS IT OFF")
+            compare(findByName(gp, "lnsGameSoundNotice").text, "MUSIC AND SOUNDS ON · M: MUSIC OFF")
             // N still switches the render mode
             var m = gp.renderMode
             keyClick(Qt.Key_N)

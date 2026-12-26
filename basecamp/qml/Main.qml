@@ -37,7 +37,7 @@ Item {
     property var heldGame: null // a game that arrived in one tab while another tab's run was under way: its card's Play opens it
     property var pendingGameLeave: null // what the player's LEAVE runs next (Back, a tab's x, ...): askBeforeLeavingGame
     property var gameLooks: []        // [{key, look}] the character picked per game (core browser_state)
-    property bool gameSoundOn: true          // M in a game (this session): sound on or off
+    property int gameSoundMode: 2            // M in a game (this session): 2 music and sounds, 1 sounds only, 0 off (sound.mjs MODE_*)
     property string gameTestRoute: "page" // "page": a game opened as a page (the only route)
     property var gamePage: null // { split, bytes, loader, artLoader, title, root, name } of a game opened as a page
 
@@ -10646,7 +10646,7 @@ Item {
                                 else item.packBytes = gp.bytes
                             }
                             item.lookMemory = root.gameLooks
-                            item.soundOn = root.gameSoundOn
+                            item.soundMode = root.gameSoundMode
                             item.soundCall = root.callGameAudio
                             item.forceActiveFocus()
                             root.gameTitleFromPlayer(item) // a game loaded at once (later: onLoadedChanged)
@@ -10664,7 +10664,7 @@ Item {
                             if (typeof then === "function") then() // LEAVE after Back, a tab's x, ...: that goes on now
                         }
                         function onLeaveCancelled() { root.pendingGameLeave = null }
-                        function onSoundToggled(on) { root.gameSoundOn = on }
+                        function onSoundPicked(mode) { root.gameSoundMode = mode }
                         function onLoadedChanged() { root.gameTitleFromPlayer(gameTestLoader.item) }
                         // a won run's Finisher claim: hand it to the app that provides lez.game.finish (Logos Pioneers)
                         function onClaimRequested(serial, replay) { root.claimGameFinish(gameTestLoader.item, serial, replay) }

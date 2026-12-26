@@ -151,12 +151,13 @@ Item {
     // null)); null = no sound. The game never waits on it and never depends on it.
     property var soundCall: null
     property string soundClient: "lnsb"     // this player's own client name in game_audio
-    property bool soundOn: true             // M; the host remembers it (soundToggled)
-    property string soundNotice: ""         // "SOUND ON · M TURNS IT OFF", for 2.5 s
+    property int soundMode: Sound.MODE_ALL  // M: MODE_ALL (music and sounds), MODE_SOUNDS (no music), MODE_OFF; the host remembers it (soundPicked)
+    readonly property bool soundOn: soundMode !== Sound.MODE_OFF
+    property string soundNotice: ""         // Sound.modeNotice(soundMode), for 2.5 s
     property var snd: null                  // the driver (Sound.newDriver), made on the first load with soundCall
     // sound can be heard now: the game runs on screen (not paused, hidden, filming, at the title or the select)
     readonly property bool soundLive: loop.running && soundOn
-    signal soundToggled(bool on)
+    signal soundPicked(int mode)
     property int claimMaxBytes: Replay.MAX_BYTES // a longer replay is not sent ("Run too long to claim")
     property int runSerial: 0               // a new run (a game opening, restart()): an older claim's answer is dropped
     property var finish: null               // a won, claimable run: { steps, time, score, coins, lives, key, hash, gameId, title, replay ("" = not sendable) }
@@ -496,7 +497,7 @@ Item {
         if (!snd && typeof soundCall === "function") {
             var call = soundCall
             snd = Sound.newDriver(function(m, a, done) { call(m, a, done) }, soundClient)
-            snd.setOn(soundOn)
+            soundApply()
             snd.start()
         }
         if (snd && g) { g.sndHeld = null; snd.usePack(g.pack) }
@@ -509,18 +510,18 @@ Item {
         snd.frame(soundLive, song)
     }
     onSoundLiveChanged: soundFrame()
-    /** M: sound off or on (the host remembers it). Without game_audio it says so instead. */
+    function soundApply() { if (snd) { snd.setMusic(soundMode === Sound.MODE_ALL); snd.setOn(soundOn) } }
+    /** M: the next sound setting (the host remembers it). Without game_audio it says so instead. */
     function toggleSound() {
         if (!snd || snd.state === "none") soundNotice = "NO SOUND · INSTALL GAME AUDIO"
         else {
-            soundOn = !soundOn
-            snd.setOn(soundOn)
-            soundToggled(soundOn)
-            soundNotice = soundOn ? "SOUND ON · M TURNS IT OFF" : "SOUND OFF · M TURNS IT ON"
+            soundMode = Sound.nextMode(soundMode)
+            soundPicked(soundMode)
+            soundNotice = Sound.modeNotice(soundMode)
         }
         soundNoticeTimer.restart()
     }
-    onSoundOnChanged: if (snd) snd.setOn(soundOn)
+    onSoundModeChanged: soundApply()
     onSoundCallChanged: if (g && !snd) soundStart() // the host may hand it over after the game loaded
     function setPaused(p) { paused = !!p; if (!paused) pausedByHost = false; if (g) g.acc = 0 }
     // Paused because the host went to the back (another app in front, minimised): P or a click plays on.
@@ -1438,7 +1439,7 @@ Item {
                 color: "#ffdddd"; font.family: "Menlo"; font.pixelSize: 7
             }
         }
-        // M: sound on or off (its own slot: game notices don't wipe it)
+        // M: the sound setting (its own slot: game notices don't wipe it)
         Rectangle {
             visible: player.soundNotice !== ""
             anchors.horizontalCenter: parent.horizontalCenter

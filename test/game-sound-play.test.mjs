@@ -6,6 +6,7 @@
 //   4. moduleRate and the driver: the device's own rate from game_audio 0.2.0 (at most 48000), 22050 for 0.1.0.
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import * as Sound from "../basecamp/qml/game/sound.mjs"
 import * as Sim from "../basecamp/qml/game/sim.mjs"
 import * as Hpk from "../basecamp/qml/game/hpk.mjs"
@@ -345,4 +346,42 @@ test("driver: a refused upload leaves that sound silent; a new pack drops the ol
   const h = Sound.newDriver(() => { throw new Error("boom") }, "lnsb-6")
   h.start(); h.usePack(pack); h.frame(true, null); h.close()
   assert.equal(h.ready(), false)
+})
+
+test("driver: music off stops the song and drops one half made; the effects still play; on again: the song comes back", () => {
+  const f = fakeAudio(), d = Sound.newDriver(f.call, "lnsb-4")
+  d.start()
+  const pack = effectsWorld(), song = Sound.songNow(pack, 0), count = (m) => f.calls.filter((c) => c[0] === m).length
+  d.usePack(pack)
+  for (let i = 0; i < 2000 && !count("song"); i++) d.frame(true, song)
+  assert.equal(count("song"), 1)
+  d.setMusic(false); d.frame(true, song)
+  assert.equal(count("stopSong"), 1, "the song stops")
+  d.noteStep({ events: Sim.EV_COIN, status: Sim.ST_PLAYING, movers: [] }, 0, []); d.frame(true, song)
+  assert.equal(count("play"), 1, "a coin still sounds")
+  assert.equal(f.calls.filter((c) => c[0] === "volume" && c[2] === "0").length, 0, "the volume is untouched")
+  for (let i = 0; i < 50; i++) d.frame(true, song)
+  assert.equal(count("song"), 1, "no song while the music is off")
+  d.setMusic(true); d.frame(true, song)
+  assert.equal(count("song"), 2, "the kept song again")
+  // turned off while the song is being made: dropped, nothing of it is sent, and made whole when on again
+  const g = fakeAudio(), e = Sound.newDriver(g.call, "lnsb-5")
+  e.start(); e.usePack(pack)
+  for (let i = 0; i < 2000 && !e.job; i++) e.frame(true, song)
+  assert.ok(e.job, "being made")
+  e.setMusic(false)
+  for (let i = 0; i < 50; i++) e.frame(true, song)
+  assert.equal(e.job, null)
+  assert.equal(g.calls.filter((c) => /song/.test(String(c[1])) || c[0] === "song").length, 0, "nothing of it was sent")
+  e.setMusic(true)
+  for (let i = 0; i < 2000 && !g.names().includes("song"); i++) e.frame(true, song)
+  assert.ok(g.names().includes("song"), "then it plays")
+})
+
+test("the three sound settings: M goes round them, and the web player has the same settings and words", () => {
+  const { MODE_ALL, MODE_SOUNDS, MODE_OFF, nextMode, modeNotice } = Sound
+  assert.deepEqual([MODE_ALL, MODE_SOUNDS, MODE_OFF].map(nextMode), [MODE_SOUNDS, MODE_OFF, MODE_ALL])
+  const web = readFileSync(new URL("../web-game/player.mjs", import.meta.url), "utf8")
+  assert.ok(web.includes("const MODE_OFF = " + MODE_OFF + ", MODE_SOUNDS = " + MODE_SOUNDS + ", MODE_ALL = " + MODE_ALL))
+  for (const fn of [nextMode, modeNotice]) assert.ok(web.includes(String(fn)), fn.name + " differs")
 })
