@@ -199,7 +199,7 @@ Item {
         })
         var sendable = text !== "" && Replay.byteLength(text) <= claimMaxBytes
         finish = {
-            steps: g.rec.steps, time: Replay.timeText(g.rec.steps), score: s.score, coins: s.coins, lives: s.lives,
+            steps: g.rec.steps, time: Replay.timeText(g.rec.steps - g.rec.from), score: s.score, coins: s.coins, lives: s.lives,
             key: end.key, hash: end.hash, gameId: String(art.gameId), title: art.meta && art.meta.name ? String(art.meta.name).slice(0, 200) : "",
             replay: sendable ? text : ""
         }
@@ -567,7 +567,7 @@ Item {
         if (inStep !== true) Replay.markNext(g.rec, mode === "start" ? Sim.IN_START_OVER : Sim.IN_CONTINUE)
         g.ended = false; g.acc = 0; g.downFor = 0
         retries = g.world.retries
-        if (mode === "start") newBest = false
+        if (mode === "start") { newBest = false; g.rec.from = g.rec.steps } // the finish time is the winning run's alone, as the referee counts it
         keysTapped = ({})
         syncState()
         canvas.requestPaint()

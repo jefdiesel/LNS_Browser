@@ -24,12 +24,12 @@ export const MARKERS = Sim.IN_RETRY | Sim.IN_CONTINUE | Sim.IN_START_OVER
 export const MAX_RUNS = Math.floor(MAX_BYTES / 6) + 1
 
 /**
- * { runs: [[input, count], ...], steps, next (markers for the next step), over (too long: runs no longer kept),
+ * { runs: [[input, count], ...], steps, from (steps taken before the latest start over: the finish time leaves them out), next (markers for the next step), over (too long: runs no longer kept),
  * broken (two markers happened between the same two steps: their order can't be written, so no replay) }
  */
-export function newRecorder() { return { runs: [], steps: 0, next: 0, over: false, broken: false } }
+export function newRecorder() { return { runs: [], steps: 0, from: 0, next: 0, over: false, broken: false } }
 
-export function reset(rec) { rec.runs = []; rec.steps = 0; rec.next = 0; rec.over = false; rec.broken = false }
+export function reset(rec) { rec.runs = []; rec.steps = 0; rec.from = 0; rec.next = 0; rec.over = false; rec.broken = false }
 
 /** A marker (256 / 512 / 1024) that happened outside a step: it goes on the next recorded step. */
 export function markNext(rec, bits) {

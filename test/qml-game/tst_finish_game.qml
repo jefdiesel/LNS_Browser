@@ -229,6 +229,8 @@ Item {
             keyClick(Qt.Key_Space) // jump at game over: start over (1024 on the next step)
             compare(p.g.world.key, "swamp-1"); compare(p.status, Sim.ST_PLAYING)
             showcase(p)
+            verify(p.finish.steps > 1806, "the replay keeps the run that ended in GAME OVER")
+            compare(p.finish.time, Replay.timeText(1806), "the time is the winning run's alone, as on the NFT")
             var r = Replay.parseReplay(p.finish.replay)
             verify(r.ok, r.why)
             var retries = 0, overs = 0
