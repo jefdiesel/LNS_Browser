@@ -942,6 +942,11 @@ function drawSelect() {
  *  hold, then resolves with the end state. Normal play pauses while it runs. */
 function unrle(x) {
     if (typeof x !== "string") return x || []
+    const t = x.trim()
+    if (t.charAt(0) === "[") { // a JSON array given as text (not RLE): every input, first and last included
+        try { const a = JSON.parse(t); if (Array.isArray(a)) return a.map(function(v) { return Number(v) | 0 }) } catch (e) {}
+        return []
+    }
     const out = []
     for (const part of x.split(",")) {
         if (!part) continue
