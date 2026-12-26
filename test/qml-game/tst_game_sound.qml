@@ -109,6 +109,7 @@ Item {
             compare(findByName(gp, "lnsGameSoundNotice").text, "MUSIC OFF, SOUNDS ON · M: ALL OFF")
             tryVerify(function() { return named("stopSong").length >= 2 }, 2000, "music off: the song stops")
             var songs0 = named("song").length
+            tryVerify(function() { return gp.g.world.s.onGround }, 5000, "landed")
             plays0 = named("play").length
             gp.setHeld(Sim.IN_JUMP)
             tryVerify(function() { return named("play").length > plays0 }, 5000, "music off: a jump still sounds")

@@ -510,7 +510,8 @@ Item {
         snd.frame(soundLive, song)
     }
     onSoundLiveChanged: soundFrame()
-    function soundApply() { if (snd) { snd.setMusic(soundMode === Sound.MODE_ALL); snd.setOn(soundOn) } }
+    // (from soundMode itself: in onSoundModeChanged the soundOn binding can still hold the old value)
+    function soundApply() { if (snd) { snd.setMusic(soundMode === Sound.MODE_ALL); snd.setOn(soundMode !== Sound.MODE_OFF) } }
     /** M: the next sound setting (the host remembers it). Without game_audio it says so instead. */
     function toggleSound() {
         if (!snd || snd.state === "none") soundNotice = "NO SOUND · INSTALL GAME AUDIO"
