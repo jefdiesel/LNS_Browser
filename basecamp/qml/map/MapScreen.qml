@@ -128,14 +128,31 @@ Item {
         })
     }
 
+    property bool usesOsm: false // streets nobody shared come from OpenStreetMap
+    property bool osmAsked: true // the person chose, yes or no
+    function useOsm(on) {
+        core("use_osm", [on ? "1" : "0"], function(v) { usesOsm = v.osm === true; osmAsked = true; askLez() }, function(e) { mapsLine = { kind: "problem", text: e }; page = "maps" })
+    }
+    property bool localNames: false // names on those streets as on the signs there, not in English
+    function useLocalNames(on) {
+        core("use_local_names", [on ? "1" : "0"], function(v) { localNames = v.local === true; askLez() }, function(e) { mapsLine = { kind: "problem", text: e } })
+    }
     property var unchecked: [] // cells whose map block came from someone we don't know
     // ── nubs on LEZ ──────────────────────────────────────────────────────────────────
+    property string lookTag: ""         // which names and photos we have, in the core's words
     function askLez() {
         if (view === "" || !Logic.asksLez(mapId)) return
-        core("look", [view, viewZoom], function(v) {
+        core("look_again", [view, viewZoom, lookTag], function(v) {
             nubsBusy = v.busy === true && Logic.asksLez(mapId)
-            unchecked = v.unchecked || []
+            usesOsm = v.osm === true
+            osmAsked = v.osm_asked !== false
+            localNames = v.local === true
             nubsError = nubsBusy ? "" : v.error
+            if (v.stamp !== stamp) { if (stamp !== 0 && mapId === "world") surface.redraw(); stamp = v.stamp }
+            // the names are left out when they are the ones we have; an answer to an older question waits for the next one
+            if (v.nubs === undefined) { if (v.tag !== lookTag) lookSoon.restart(); return }
+            lookTag = v.tag || ""
+            unchecked = v.unchecked || []
             var text = JSON.stringify(v.nubs)
             if (text !== nubsText) {
                 nubsText = text
@@ -150,10 +167,9 @@ Item {
             }
             var seen = JSON.stringify(v.photos || [])
             if (seen !== photosText) { photosText = seen; rawPhotos = v.photos || []; readShots() }
-            if (v.stamp !== stamp) { if (stamp !== 0 && mapId === "world") surface.redraw(); stamp = v.stamp }
         }, function(e) { nubsBusy = false; nubsError = e })
     }
-    Timer { interval: root.nubsBusy ? 1500 : 30000; repeat: true; running: root.view !== "" && root.visible && Logic.asksLez(root.mapId); onTriggered: root.askLez() }
+    Timer { interval: root.nubsBusy ? 600 : 30000; repeat: true; running: root.view !== "" && root.visible && Logic.asksLez(root.mapId); onTriggered: root.askLez() }
     Timer { id: lookSoon; interval: 250; onTriggered: root.askLez() }
     readonly property var hero: page === "name" ? Logic.pictures(facts, "photo")[0] || null : null
     readonly property string aboutText: facts ? String(facts.text || "").slice(0, 4000) : card ? card.about : ""
@@ -685,6 +701,13 @@ Item {
     }
     onCardChanged: pageLine = ""
     function openWallet() { if (bridgeReady && logos.request) logos.request("basecamp.apps.launch", { app: "names_ui" }, function() {}) }
+    /// Opens a web page in the person's own browser; when Basecamp doesn't let it, the address is copied.
+    function openWeb(link) {
+        var opened = false
+        pageLine = ""
+        try { opened = Qt.openUrlExternally(link) } catch (e) { opened = false }
+        if (!opened) { copy(link); pageLine = "Basecamp didn't open it. The address is copied: paste it into your browser." }
+    }
     function copy(text) { clip.text = text; clip.selectAll(); clip.copy(); copied = true; copyRest.restart() }
     TextEdit { id: clip; visible: false }
     Timer { id: copyRest; interval: 1500; onTriggered: root.copied = false }
@@ -786,9 +809,9 @@ Item {
         var send = function(accounts) {
             core("prepare_publish", [mapId, view, 15, accounts.filter(function(a) { return a.account_kind !== "private" }).map(function(a) { return a.account }).join(",")], function(p) {
                 if (p.cells === 0) { shareBusy = false; shareLine = { kind: "done", text: "This part of the map is already shared, and nothing has changed." }; return }
-                var what = p.cells + (p.cells === 1 ? " block" : " blocks") + " of " + mapTitle
+                var what = p.cells + (p.cells === 1 ? " block" : " blocks") + (mapId === "world" ? " of streets" : " of " + mapTitle)
                 if (p.updates > 0) what += ", " + p.updates + " of them newer than what you shared before,"
-                names("propose_calls", [JSON.stringify(p.calls), "Share " + what + " (" + Math.round(p.bytes / 1000) + " KB) on LEZ, for everyone.",
+                names("propose_calls", [JSON.stringify(p.calls), "Share " + what + " (" + Math.round(p.bytes / 1000) + " KB) on LEZ, for everyone. It costs " + Logic.shareCost(p.bytes, p.cells) + " and takes " + Logic.stepsTime(p.calls.length) + ".",
                                         p.by ? JSON.stringify({ prefer: "Public/" + p.by }) : "{}"], function(r) {
                     shareBusy = false
                     shareId = String(r.request || "")
@@ -812,9 +835,9 @@ Item {
         running: root.shareId !== ""
         onTriggered: root.names("request_status", [root.shareId], function(r) {
             var line = Logic.requestLine("", r)
-            if (line.kind === "working") line = { kind: "working", text: "Sharing the blocks… This takes a few minutes.", over: false }
+            if (line.kind === "working") line = { kind: "working", text: Logic.shareProgress(r), over: false }
             if (line.kind === "done") line = { kind: "done", text: "Shared. Anyone who opens this place on the World map gets these streets.", over: true }
-            if (line.kind === "problem" && Logic.paidSoFar(r) !== "") line = { kind: "problem", text: line.text + " " + Logic.paidSoFar(r) + " They aren't listed on the map yet, and sharing again stores them again.", over: true }
+            if (line.kind === "problem" && Logic.paidSoFar(r) !== "") line = { kind: "problem", text: line.text + " " + Logic.paidSoFar(r) + " Squares that show on the map already stay there; share again for the rest.", over: true }
             root.shareLine = line
             if (line.over) root.shareId = ""
         }, function() {})
@@ -849,6 +872,40 @@ Item {
     }
     component Head: Words { color: root.look.ink; font.pixelSize: root.look.px(22); font.weight: Font.DemiBold; lineHeight: 1 }
     component Part: Words { color: root.look.ink; font.pixelSize: root.look.px(18); font.weight: Font.Bold; lineHeight: 1 }
+    component Toggle: Rectangle {
+        id: tog
+        property string title
+        property string words
+        property bool on
+        signal flip()
+        Layout.fillWidth: true
+        implicitHeight: togWords.implicitHeight + 20
+        radius: 6
+        color: togArea.containsMouse || activeFocus ? root.look.raised : "transparent"
+        border.width: 1
+        border.color: activeFocus ? root.look.brass : root.look.line
+        activeFocusOnTab: true
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: title
+        Accessible.checked: on
+        Keys.onReturnPressed: flip()
+        Keys.onSpacePressed: flip()
+        Column {
+            id: togWords
+            anchors { left: parent.left; right: togTrack.left; margins: 12; verticalCenter: parent.verticalCenter }
+            spacing: 3
+            Text { width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: tog.title; color: root.look.ink; font.family: root.look.sans; font.pixelSize: root.look.px(17); font.weight: Font.Medium }
+            Text { width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: tog.words; color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(14) }
+        }
+        Rectangle {
+            id: togTrack
+            anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+            width: 44; height: 24; radius: 12
+            color: tog.on ? root.look.brass : root.look.line
+            Rectangle { x: tog.on ? 23 : 3; y: 3; width: 18; height: 18; radius: 9; color: tog.on ? root.look.slate : root.look.ink }
+        }
+        MouseArea { id: togArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: tog.flip() }
+    }
     component Rule: Rectangle { Layout.fillWidth: true; Layout.leftMargin: -20; Layout.rightMargin: -19; implicitHeight: 1; color: root.look.line }
     component Row2: Rectangle {
         id: row2
@@ -895,6 +952,34 @@ Item {
         onPointPressed: function(x, y) {
             if (placing) spot = { x: x, y: y }
             else if (root.page === "place" || root.page === "name") { spot = null; chosen = ""; root.page = "home" }
+        }
+    }
+
+    // once, before anything is asked of OpenStreetMap: what it would see, and the choice
+    Rectangle {
+        objectName: "osmQuestion"
+        visible: root.mapId === "world" && !root.osmAsked && root.viewZoom >= 9 && root.page !== "maps"
+        z: 2
+        width: Math.min(root.look.px(430), root.width - panel.width - 32)
+        height: osmAsk.implicitHeight + 32
+        x: panel.width + (root.width - panel.width - width) / 2
+        y: root.height - height - 48
+        radius: 10
+        color: root.look.card
+        border.width: 1
+        border.color: root.look.line
+        MouseArea { anchors.fill: parent; hoverEnabled: true; onWheel: function(w) { w.accepted = true } }
+        ColumnLayout {
+            id: osmAsk
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+            spacing: 10
+            Part { text: "Get missing streets from OpenStreetMap?" }
+            Words { text: "Its server will see your IP address and the areas you look at. Without it, you see only the streets shared on LEZ. You can change this on the Maps page." }
+            RowLayout {
+                spacing: 10
+                Action { objectName: "osmYes"; look: root.look; strong: true; label: "Get streets"; onPressed: root.useOsm(true) }
+                Action { objectName: "osmNo"; look: root.look; label: "Use LEZ only"; onPressed: root.useOsm(false) }
+            }
         }
     }
 
@@ -1022,12 +1107,12 @@ Item {
                     StatusLine { objectName: "lezStatus"; look: root.look; visible: text !== "" && !root.searched; kind: root.nubsError !== "" ? "problem" : "working"; text: root.nubsError !== "" ? root.nubsError : root.nubsBusy ? "Looking for names and streets here on LEZ…" : "" }
                     Words { visible: !root.searched && root.mapId !== ""; Layout.topMargin: 6; text: "Put your LNS name where people can find you: a shop, a bar, a meetup. Or add a photo where you took it." }
                     ColumnLayout {
-                        visible: !root.searched && root.mapId !== "" && root.mapId !== "world"
+                        visible: !root.searched && root.mapId !== "" && (root.mapId !== "world" || root.viewZoom >= 13 || root.shareLine.text !== "")
                         Layout.fillWidth: true
                         Layout.topMargin: 10
                         spacing: 6
                         Action { objectName: "shareButton"; look: root.look; label: "Share these streets"; busyLabel: "Working…"; working: root.shareBusy; enabledNow: root.shareId === ""; onPressed: root.share() }
-                        Words { text: "Puts the blocks you're looking at on LEZ, so anyone can open them on the World map." }
+                        Words { text: root.mapId === "world" ? "Puts the streets you're looking at on LEZ for everyone, up to 15 squares at a time from the middle. Move the map to choose the area." : "Puts the blocks you're looking at on LEZ, so anyone can open them on the World map." }
                         StatusLine { objectName: "shareStatus"; look: root.look; kind: root.shareLine.kind; text: root.shareLine.text; actionLabel: root.shareLine.kind === "waiting" ? "Open Names Wallet" : ""; onAct: root.openWallet() }
                     }
                     Text { visible: !root.searched && root.pins.length > 0; Layout.topMargin: 16; textFormat: Text.PlainText; text: "Your names on the map · " + root.pins.length; color: root.look.ink; font.family: root.look.sans; font.pixelSize: root.look.px(18); font.weight: Font.Bold }
@@ -1151,7 +1236,7 @@ Item {
                         RoundAction {
                             objectName: "commentButton"
                             look: root.look; kind: "comment"; label: root.myPost ? "Change your post" : "Leave a comment"
-                            strong: root.card !== null && Logic.isPlace(root.card)
+                            strong: root.card !== null && Logic.isPlace(root.card) && Logic.webPage(root.facts) === ""
                             visible: root.card !== null && root.card.nub === true
                             onPressed: root.startPost(false)
                         }
@@ -1179,6 +1264,14 @@ Item {
                             look: root.look; kind: "page"; label: "Open page"
                             visible: !root.cardBusy && root.card !== null && root.card.nub === true
                             onPressed: root.openPage("lns://" + root.card.name)
+                        }
+                        RoundAction {
+                            objectName: "webButton"
+                            readonly property string link: Logic.webPage(root.facts)
+                            look: root.look; kind: "page"; strong: visible
+                            label: root.card !== null && root.card.kind === "event" ? "Event page" : "Web page"
+                            visible: !root.cardBusy && root.card !== null && link !== ""
+                            onPressed: root.openWeb(link)
                         }
                         RoundAction {
                             look: root.look; kind: "copy"; label: root.copied ? "Copied" : "Copy point"
@@ -1465,6 +1558,20 @@ Item {
                     BackButton { look: root.look; label: "Back"; onPressed: root.page = "home" }
                     Head { text: "Maps" }
                     Words { text: "The World map finds names and streets on LEZ, and keeps what you have seen. The other maps are kept whole on this computer, and nobody sees where you look in them: LEZ is asked only when you look up a name, open a name or a photo, or put something on the map." }
+                    Toggle {
+                        objectName: "osmSwitch"
+                        title: "Streets from OpenStreetMap"
+                        words: on ? "On. Its server sees your IP address and the areas you look at." : "Off. You see only the streets shared on LEZ."
+                        on: root.usesOsm
+                        onFlip: root.useOsm(!root.usesOsm)
+                    }
+                    Toggle {
+                        objectName: "englishSwitch"
+                        title: "Names in English"
+                        words: on ? "On. OpenStreetMap streets and places without an English name keep their local one." : "Off. Names on OpenStreetMap streets are as on the signs there."
+                        on: !root.localNames
+                        onFlip: root.useLocalNames(!root.localNames)
+                    }
                     StatusLine { objectName: "jobStatus"; look: root.look; kind: Logic.jobLine(root.job).kind; text: Logic.jobLine(root.job).text; actionLabel: root.jobRuns ? "Stop" : ""; onAct: root.core("stop_job", [], function(j) { root.job = j }) }
                     StatusLine { look: root.look; kind: root.mapsLine.kind; text: root.mapsLine.text }
                     Repeater {

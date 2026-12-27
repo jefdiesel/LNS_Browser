@@ -269,9 +269,26 @@ export function pinsInView(pins, chosen, cx, cy, zoom, w, h) {
     }
     return out
 }
-/** How close to go to a place of this kind. */
+/** Names Wallet sends one step, waits for its block, then sends the next: 15 steps took 25 minutes on 2026-12-25. */
+export function stepsTime(steps) {
+    const m = Math.max(1, Math.round(Number(steps) * 1.7))
+    return m < 2 ? "about a minute" : m < 55 ? "about " + m + " minutes" : m < 80 ? "about an hour" : "about " + (m / 60).toFixed(1).replace(".0", "") + " hours"
+}
+/** How far a share is. */
+export function shareProgress(r) {
+    const all = r && Array.isArray(r.items) ? r.items.length : 0
+    if (all === 0) return "Sharing the streets…"
+    const done = sentOf(r).length
+    return "Sharing the streets: " + done + " of " + all + " steps done, " + stepsTime(all - done) + " left. Keep Basecamp open."
+}
+/** What sharing map blocks costs, in words: about 21 LEZ a byte and 247,000 a block (measured on 450 blocks, 2026-12-24 and 25). */
+export function shareCost(bytes, cells) {
+    const n = Number(bytes) * 21 + Number(cells) * 247000
+    return "about " + (n < 1e6 ? "1 million" : n < 1e7 ? (n / 1e6).toFixed(1) + " million" : Math.round(n / 1e6) + " million") + " LEZ"
+}
+/** How close to go to a place of this kind. A city's first nine blocks take up half the map at 13.3; at 12 they were a stamp. */
 export function zoomFor(kind, other) {
-    return { country: 5, state: 6, capital: 12, city: 12, borough: 12.5, area: 14 }[kind] || other
+    return { country: 5, state: 6, capital: 13.3, city: 13.3, borough: 13.3, area: 14 }[kind] || other
 }
 /** Your own pins first, then the nubs that aren't among them. */
 export function allPins(own, nubs) {
@@ -321,6 +338,11 @@ export function facts(card, pin) {
     for (let i = 0; i < rest.length && out.length < 40; i++) if (Array.isArray(rest[i]) && clean(rest[i][0]) !== "" && clean(rest[i][1]) !== "") out.push({ k: clean(rest[i][0]).slice(0, 40), v: clean(rest[i][1]).slice(0, 240) })
     return out
 }
+/** The web page of a place, "" when it has none. The core passes it on for our own cards only. */
+export function webPage(card) {
+    const l = card ? String(card.link || "") : ""
+    return l.length <= 300 && /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9\-._~:\/?#&=%+,]*)?$/.test(l) ? l : ""
+}
 /** The parts of a place's article that its card carries: [{t, text}]. */
 export function sections(card) {
     return (card && Array.isArray(card.sections) ? card.sections : []).filter(function(s) { return Array.isArray(s) && clean(s[0]) !== "" && clean(s[1]) !== "" })
@@ -345,7 +367,7 @@ export function touches(view, cells) {
     return (cells || []).some(function(c) { return c[0] * side < v[2] && (c[0] + 1) * side > v[0] && c[1] * side < v[3] && (c[1] + 1) * side > v[1] })
 }
 
-const PLACES = { country: "Country", capital: "Capital city", city: "City", state: "State", borough: "Borough", area: "Neighborhood", sight: "Sight", museum: "Museum", park: "Park" }
+const PLACES = { country: "Country", capital: "Capital city", city: "City", state: "State", borough: "Borough", area: "Neighborhood", sight: "Sight", event: "Event", museum: "Museum", park: "Park" }
 /** A place on the map, not somebody: nobody is there to message or pay. */
 export function isPlace(pin) { return !!pin && PLACES[pin.kind] !== undefined }
 /** The line under a title: the LNS name, and what kind of place it is. */

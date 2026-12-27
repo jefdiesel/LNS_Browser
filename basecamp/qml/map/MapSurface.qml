@@ -153,7 +153,7 @@ Item {
         for (i = 0; i < need.length; i++) {
             var t = need[i], png = pngs[t.key]
             if (keep[t.key]) tiles.append({ key: t.key, tz: t.z, tx: t.x, ty: t.y, png: png || "" })
-            if (png === undefined) waiting.push(t)
+            if (png === undefined || again[t.key]) waiting.push(t) // new blocks may still be on their way to it
         }
         pump()
     }
@@ -467,7 +467,7 @@ Item {
         height: credit.implicitHeight + 8
         color: map.look.card
         opacity: 0.9
-        Text { id: credit; anchors.centerIn: parent; textFormat: Text.PlainText; text: map.mapId === "world" && map.zoom < 11 ? "Natural Earth" : map.doubtful ? "Some streets here are not checked · © OpenStreetMap contributors" : "© OpenStreetMap contributors"; color: map.look.dim; font.family: map.look.sans; font.pixelSize: map.look.px(12) }
+        Text { id: credit; anchors.centerIn: parent; textFormat: Text.PlainText; text: map.mapId === "world" && map.zoom < 9 ? "Natural Earth" : map.doubtful ? "Some streets here are not checked · © OpenStreetMap contributors" : "© OpenStreetMap contributors"; color: map.look.dim; font.family: map.look.sans; font.pixelSize: map.look.px(12) }
     }
     Keys.onPressed: function(e) {
         var step = 120 * unit
