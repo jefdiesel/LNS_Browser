@@ -1,7 +1,8 @@
 {
   "name": "lns_browser_core",
   "display_name": "LNS Browser Core",
-  "version": "0.4.11",
+  "author": "lns:nameswallet",
+  "version": "0.4.12",
   "type": "core",
   "interface": "cdylib",
   "category": "web",

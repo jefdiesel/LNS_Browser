@@ -1,0 +1,8 @@
+{
+  "name": "lns_browser",
+  "display_name": "LNS Browser",
+  "author": "lns:nameswallet",
+  "modules": ["lns_browser", "lns_browser_core"],
+  "description": "LNS Browser for Logos Basecamp. This file names the publisher (lns:nameswallet) for the LEZ Program Registry's repository check. The app's own metadata is basecamp/metadata.json and its core module's is basecamp-module/metadata.json.",
+  "repository": "https://github.com/jefdiesel/LNS_Browser"
+}
